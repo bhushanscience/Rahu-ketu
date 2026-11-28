@@ -1,18 +1,23 @@
 # Swiggy Palace
 
-Manual Swiggy-order coordination service. This project is isolated under `swiggy_palace/`; existing repository projects and DataSafe work are preserved.
+Manual Swiggy-order coordination service, isolated under `swiggy_palace/`. Existing repository projects are preserved.
 
-## Included foundation
-- PostgreSQL schema for customers, role-based admins, orders, quotation versions, separate order/service-charge payments, QR templates, payment proofs, chat, tickets, offers, reviews, tips, terms, audit logs and backup records.
-- Database constraints for one active order per customer, one open ticket per customer and unique UTR values.
-- Environment template with no real credentials.
-- Next implementation stage: Telegram persistent bottom keyboard, customer order workflow, admin controls and mobile dashboard with fixed bottom navigation.
+## Committed in this first implementation pass
+- PostgreSQL schema for customers, admins, orders, quotation versions, separate order/service-charge payment records, QR templates, payment proofs, conversations, tickets, reviews, offers, tips, terms, logs and backup records.
+- Telegram bot with a persistent bottom reply keyboard, customer registration, cart/address/quantity/instructions order intake, active-order duplicate constraint, My Orders, published Offers, basic Live Chat and Support entry points.
+- FastAPI service with health check, token-protected order/dashboard/offer reads and basic order status update endpoint.
+- Mobile dashboard shell with fixed bottom navigation: Home, Orders, Chat, Offers and Profile.
+- Render blueprint for a separate web service and a single Telegram worker.
 
-## Deployment requirements
-1. Create PostgreSQL and apply `schema.sql`.
-2. Configure values from `.env.example` as host secrets.
-3. Run one Telegram polling worker only; do not start duplicate getUpdates workers.
-4. Configure private object storage and encrypted backup destination before collecting customer files.
-5. Use a business payment account controlled by an appropriately authorized adult. Payment screenshots and QR images are not proof by themselves; an authorized admin must verify transaction records and UTR.
+## Setup
+1. Create PostgreSQL and run `psql "$DATABASE_URL" -f schema.sql` from this directory.
+2. Copy the keys in `.env.example` into Render environment settings. Set a strong random `ADMIN_API_TOKEN`.
+3. Deploy using this directory's `render.yaml`; add `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`, `OWNER_TELEGRAM_ID`, and dashboard token as required.
+4. Keep exactly one Telegram polling worker active to avoid Telegram getUpdates conflicts.
+5. Use private object storage and encrypted independent backups before collecting customer files.
+6. Use a business payment account controlled by an appropriately authorized adult. Payment screenshots and QR images alone are not proof; an authorized admin must verify the transaction and UTR.
 
-This is a committed foundation, not a claim that all requested flows have passed end-to-end tests or are deployed. Never use real customer data until authentication, file storage, backups and all workflow tests are complete.
+## Not yet complete / not yet validated
+Quotation negotiation, QR issuance/expiry, payment proof review and verification, full role-based admin permissions, synchronized WebSocket chat, support escalation, timed delivery auto-completion, review moderation, offer editing/version controls, tips, backup jobs/restore tests, file storage, and full terms-consent flow still need implementation. The current dashboard's Chat tab is a placeholder. No deployment or end-to-end test has been performed yet.
+
+Do not accept real orders or customer payments until the remaining workflows, authentication, storage, backups and tests are complete.
