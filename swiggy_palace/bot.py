@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 import asyncpg
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, filters
+from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, reject as admin_reject, proofs as admin_proofs, verifyproof as admin_verifyproof, track as admin_track
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("swiggy-palace")
@@ -88,6 +89,10 @@ async def got_instructions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         async with conn.transaction():
             user = await conn.fetchrow("SELECT id,is_blocked FROM users WHERE telegram_id=$1 FOR UPDATE", u.id)
+            paused = await conn.fetchval("SELECT COALESCE((value #>> '{}')::boolean,FALSE) FROM app_settings WHERE key='pause_new_orders'")
+            if paused:
+                await update.message.reply_text("New orders are temporarily paused. Existing orders are unaffected.", reply_markup=KEYBOARD)
+                return ConversationHandler.END
             if not user or user["is_blocked"]:
                 await update.message.reply_text("Orders are unavailable for this account.", reply_markup=KEYBOARD)
                 return ConversationHandler.END
@@ -222,6 +227,13 @@ def main():
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("orders", admin_orders))
+    app.add_handler(CommandHandler("quote", admin_quote))
+    app.add_handler(CommandHandler("quoteaccept", quoteaccept))
+    app.add_handler(CommandHandler("quotenegotiate", quotenegotiate))
+    app.add_handler(CommandHandler("reject", admin_reject))
+    app.add_handler(CommandHandler("proofs", admin_proofs))
+    app.add_handler(CommandHandler("verifyproof", admin_verifyproof))
+    app.add_handler(CommandHandler("track", admin_track))
     app.add_handler(CommandHandler("endchat", endchat))
     app.add_handler(order_flow)
     app.add_handler(MessageHandler(filters.Regex("^📦 My Orders$"), my_orders))
