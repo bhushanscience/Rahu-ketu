@@ -91,6 +91,8 @@ async def quote_decision(order_id:int,body:QuoteDecision,request:Request,telegra
         async with c.transaction():
             owner=await c.fetchval("SELECT u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1",order_id)
             if owner != telegram_user_id: raise HTTPException(403,"Not your order")
+            owner=await c.fetchval("SELECT u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1",order_id)
+            if owner != telegram_user_id: raise HTTPException(403,"Not your order")
             q=await c.fetchrow("SELECT * FROM quotations WHERE order_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE",order_id)
             if not q: raise HTTPException(404,"Quotation not found")
             if body.decision=="COUNTER":
