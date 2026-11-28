@@ -91,8 +91,6 @@ async def quote_decision(order_id:int,body:QuoteDecision,request:Request,telegra
         async with c.transaction():
             owner=await c.fetchval("SELECT u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1",order_id)
             if owner != telegram_user_id: raise HTTPException(403,"Not your order")
-            owner=await c.fetchval("SELECT u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1",order_id)
-            if owner != telegram_user_id: raise HTTPException(403,"Not your order")
             q=await c.fetchrow("SELECT * FROM quotations WHERE order_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE",order_id)
             if not q: raise HTTPException(404,"Quotation not found")
             if body.decision=="COUNTER":
@@ -115,6 +113,10 @@ async def issue_qr(order_id:int,body:QRIn,request:Request,x_admin_token:Optional
         async with c.transaction():
             o=await c.fetchrow("SELECT id,status,service_charge_required FROM orders WHERE id=$1 FOR UPDATE",order_id)
             if not o: raise HTTPException(404,"Order not found")
+            accepted=await c.fetchrow("SELECT food_amount,service_charge FROM quotations WHERE order_id=$1 AND status='ACCEPTED' ORDER BY version DESC LIMIT 1",order_id)
+            if not accepted: raise HTTPException(409,"Customer has not accepted a quotation")
+            expected=accepted["food_amount"] if body.kind=="SWIGGY_ORDER" else accepted["service_charge"]
+            if body.amount != expected: raise HTTPException(400,"QR amount must exactly match the accepted quotation component")
             if body.kind=="SERVICE_CHARGE" and not o["service_charge_required"]: raise HTTPException(400,"No service charge is required")
             if body.template_id:
                 t=await c.fetchrow("SELECT * FROM qr_templates WHERE id=$1 AND enabled=TRUE AND kind=$2",body.template_id,body.kind)
