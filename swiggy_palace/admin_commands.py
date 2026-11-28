@@ -112,8 +112,9 @@ async def track(update:Update,context:ContextTypes.DEFAULT_TYPE):
         async with c.transaction():
             o=await c.fetchrow("SELECT o.*,u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE",oid)
             if not o: await update.message.reply_text("Order not found."); return
+            payment_count=await c.fetchval("SELECT count(*) FROM payments WHERE order_id=$1 AND required=TRUE",oid)
             unpaid=await c.fetchval("SELECT count(*) FROM payments WHERE order_id=$1 AND required=TRUE AND status<>'VERIFIED'",oid)
-            if unpaid: await update.message.reply_text("Required payments are not verified."); return
+            if payment_count==0 or unpaid: await update.message.reply_text("Required payment records must exist and be verified."); return
             await c.execute("UPDATE orders SET tracking_url=$2,tracking_shared_at=now(),auto_complete_due_at=now()+interval '60 minutes',status='IN_PROGRESS' WHERE id=$1",oid,url)
             await c.execute("INSERT INTO delivery_reminders(order_id,reminder_type,scheduled_at) VALUES($1,'45_MIN',now()+interval '45 minutes') ON CONFLICT(order_id,reminder_type) DO UPDATE SET scheduled_at=EXCLUDED.scheduled_at,sent_at=NULL",oid)
     finally: await c.close()
