@@ -84,11 +84,13 @@ async def create_quote(order_id: int, body: QuoteIn, request: Request, x_admin_t
     return {"quotation_id":q["id"],"version":version,"food_amount":str(body.food_amount),"service_charge":str(body.service_charge),"total":str(total),"status":"PENDING"}
 
 @router.post("/orders/{order_id}/quote-decision")
-async def quote_decision(order_id:int,body:QuoteDecision,request:Request,x_admin_token:Optional[str]=Header(default=None)):
+async def quote_decision(order_id:int,body:QuoteDecision,request:Request,telegram_user_id:int):
     p=pool(request)
     if body.decision not in {"ACCEPT","REJECT","COUNTER"}: raise HTTPException(400,"Invalid decision")
     async with p.acquire() as c:
         async with c.transaction():
+            owner=await c.fetchval("SELECT u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1",order_id)
+            if owner != telegram_user_id: raise HTTPException(403,"Not your order")
             q=await c.fetchrow("SELECT * FROM quotations WHERE order_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE",order_id)
             if not q: raise HTTPException(404,"Quotation not found")
             if body.decision=="COUNTER":
