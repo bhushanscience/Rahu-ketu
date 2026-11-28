@@ -174,3 +174,9 @@ async def payment_proof_photo(update:Update,context:ContextTypes.DEFAULT_TYPE):
     finally: await c.close()
     if OWNER: await context.bot.send_message(OWNER,"Payment proof "+str(proof["id"])+" submitted for payment "+str(pid)+". Use /proofs then /verifyproof PROOF_ID yes|no.")
     await msg.reply_text("Payment proof submitted. It will be checked manually; a screenshot is not confirmation of payment.")
+
+async def handle_photo(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    if await _admin(update):
+        await qr_upload(update,context)
+    else:
+        await payment_proof_photo(update,context)
