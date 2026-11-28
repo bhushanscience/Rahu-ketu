@@ -4,7 +4,7 @@ from urllib.parse import urlparse
 import asyncpg
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, filters
-from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, reject as admin_reject, proofs as admin_proofs, verifyproof as admin_verifyproof, track as admin_track
+from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, reject as admin_reject, proofs as admin_proofs, verifyproof as admin_verifyproof, track as admin_track, qr_upload, payment_proof_photo
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("swiggy-palace")
@@ -247,6 +247,8 @@ def main():
     app.add_handler(CommandHandler("proofs", admin_proofs))
     app.add_handler(CommandHandler("verifyproof", admin_verifyproof))
     app.add_handler(CommandHandler("track", admin_track))
+    app.add_handler(MessageHandler(filters.PHOTO, qr_upload))
+    app.add_handler(MessageHandler(filters.PHOTO, payment_proof_photo))
     app.add_handler(CommandHandler("endchat", endchat))
     app.add_handler(order_flow)
     app.add_handler(MessageHandler(filters.Regex("^📦 My Orders$"), my_orders))
