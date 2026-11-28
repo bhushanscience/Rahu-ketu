@@ -119,3 +119,58 @@ async def track(update:Update,context:ContextTypes.DEFAULT_TYPE):
     finally: await c.close()
     await context.bot.send_message(o["telegram_id"],"Tracking link: "+url)
     await update.message.reply_text("Tracking sent. 45/60-minute workflow scheduled.")
+
+async def qr_upload(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    msg=update.message
+    if not await _admin(update) or not msg.photo: return
+    parts=(msg.caption or "").split()
+    if len(parts)!=4 or parts[0].upper()!="QR" or parts[2].upper() not in {"SWIGGY_ORDER","SERVICE_CHARGE"}:
+        await msg.reply_text("Admin QR upload format: send a QR photo with caption: QR ORDER_ID SWIGGY_ORDER|SERVICE_CHARGE AMOUNT")
+        return
+    try: oid=int(parts[1]); amount=float(parts[3])
+    except ValueError: await msg.reply_text("Invalid order ID/amount."); return
+    if amount<=0: await msg.reply_text("Amount must be greater than zero."); return
+    kind=parts[2].upper()
+    c=await asyncpg.connect(DB)
+    try:
+        async with c.transaction():
+            order=await c.fetchrow("SELECT o.id,o.order_code,u.telegram_id,o.service_charge_required FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE",oid)
+            if not order: await msg.reply_text("Order not found."); return
+            q=await c.fetchrow("SELECT food_amount,service_charge FROM quotations WHERE order_id=$1 AND status='ACCEPTED' ORDER BY version DESC LIMIT 1",oid)
+            if not q: await msg.reply_text("Customer has not accepted a quotation."); return
+            expected=q["food_amount"] if kind=="SWIGGY_ORDER" else q["service_charge"]
+            if amount != float(expected): await msg.reply_text("Amount must match accepted quote component: ₹"+str(expected)); return
+            if kind=="SERVICE_CHARGE" and not order["service_charge_required"]: await msg.reply_text("No service charge is due."); return
+            file_id=msg.photo[-1].file_id
+            await c.execute("INSERT INTO qr_templates(label,kind,file_id,enabled) VALUES($1,$2,$3,TRUE)",order["order_code"]+"-"+kind,kind,file_id)
+            expiry=int(os.environ.get("QR_EXPIRY_MINUTES","15"))
+            await c.execute("UPDATE payments SET status='EXPIRED' WHERE order_id=$1 AND kind=$2 AND status='PENDING'",oid,kind)
+            payment=await c.fetchrow("INSERT INTO payments(order_id,kind,amount,status,qr_file_id,qr_custom,expires_at,qr_expires_at) VALUES($1,$2,$3,'PENDING',$4,TRUE,now()+($5*interval '1 minute'),now()+($5*interval '1 minute')) RETURNING id",oid,kind,amount,file_id,expiry)
+    finally: await c.close()
+    await context.bot.send_photo(order["telegram_id"],file_id,caption="Payment QR for "+order["order_code"]+"\nType: "+kind+"\nAmount: ₹"+str(amount)+"\nExpires in "+str(expiry)+" minutes. After paying, send a screenshot with caption: PROOF "+str(payment["id"])+" UTR")
+    await msg.reply_text("QR issued for payment ID "+str(payment["id"])+". Expires in "+str(expiry)+" minutes.")
+
+async def payment_proof_photo(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    msg=update.message
+    if not msg.photo: return
+    parts=(msg.caption or "").split()
+    if len(parts)<2 or parts[0].upper()!="PROOF":
+        await msg.reply_text("To submit a payment screenshot, add caption: PROOF PAYMENT_ID UTR")
+        return
+    try: pid=int(parts[1])
+    except ValueError: await msg.reply_text("Invalid payment ID."); return
+    utr=parts[2] if len(parts)>2 else None
+    if utr and utr.upper()=="NONE": utr=None
+    c=await asyncpg.connect(DB)
+    try:
+        pay=await c.fetchrow("SELECT pay.*,o.user_id,u.telegram_id FROM payments pay JOIN orders o ON o.id=pay.order_id JOIN users u ON u.id=o.user_id WHERE pay.id=$1",pid)
+        if not pay or pay["telegram_id"]!=msg.from_user.id: await msg.reply_text("Payment not found for your account."); return
+        if pay["status"]!="PENDING" or (pay["expires_at"] and pay["expires_at"] < __import__("datetime").datetime.now(__import__("datetime").timezone.utc)):
+            await msg.reply_text("This QR has expired. Please ask admin for a fresh QR."); return
+        try:
+            proof=await c.fetchrow("INSERT INTO payment_proofs(payment_id,telegram_user_id,utr,screenshot_file_id) VALUES($1,$2,$3,$4) RETURNING id",pid,msg.from_user.id,utr,msg.photo[-1].file_id)
+        except asyncpg.UniqueViolationError:
+            await msg.reply_text("This UTR was already submitted."); return
+    finally: await c.close()
+    if OWNER: await context.bot.send_message(OWNER,"Payment proof "+str(proof["id"])+" submitted for payment "+str(pid)+". Use /proofs then /verifyproof PROOF_ID yes|no.")
+    await msg.reply_text("Payment proof submitted. It will be checked manually; a screenshot is not confirmation of payment.")
