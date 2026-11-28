@@ -11,6 +11,8 @@ services:
         sync: false
       - key: ADMIN_API_TOKEN
         sync: false
+      - key: CUSTOMER_API_SECRET
+        sync: false
   - type: worker
     name: swiggy-palace-telegram
     runtime: python
