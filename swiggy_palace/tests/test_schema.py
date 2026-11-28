@@ -24,6 +24,7 @@ async def test_schema_and_constraints():
             await conn.execute("INSERT INTO support_tickets(user_id,subject) VALUES($1,'Duplicate')",user)
         await conn.execute("INSERT INTO payments(order_id,kind,amount) VALUES($1,'SWIGGY_ORDER',100)",order)
         await conn.execute("DELETE FROM support_tickets WHERE id=$1",ticket)
+        await conn.execute("DELETE FROM payments WHERE order_id=$1",order)
         await conn.execute("DELETE FROM orders WHERE id=$1",order)
         await conn.execute("DELETE FROM users WHERE id=$1",user)
     finally:
