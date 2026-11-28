@@ -10,14 +10,21 @@ Manual Swiggy-order coordination service, isolated under `swiggy_palace/`. Exist
 - Render blueprint for a separate web service and a single Telegram worker.
 
 ## Setup
-1. Create PostgreSQL and run `psql "$DATABASE_URL" -f schema.sql` from this directory.
+1. Create PostgreSQL and run `psql "$DATABASE_URL" -f schema.sql`, then `psql "$DATABASE_URL" -f migrations/002_complete_workflows.sql` from this directory.
 2. Copy the keys in `.env.example` into Render environment settings. Set a strong random `ADMIN_API_TOKEN`.
 3. Deploy using this directory's `render.yaml`; add `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`, `OWNER_TELEGRAM_ID`, and dashboard token as required.
 4. Keep exactly one Telegram polling worker active to avoid Telegram getUpdates conflicts.
 5. Use private object storage and encrypted independent backups before collecting customer files.
 6. Use a business payment account controlled by an appropriately authorized adult. Payment screenshots and QR images alone are not proof; an authorized admin must verify the transaction and UTR.
 
-## Not yet complete / not yet validated
-Quotation negotiation, QR issuance/expiry, payment proof review and verification, full role-based admin permissions, synchronized WebSocket chat, support escalation, timed delivery auto-completion, review moderation, offer editing/version controls, tips, backup jobs/restore tests, file storage, and full terms-consent flow still need implementation. The current dashboard's Chat tab is a placeholder. No deployment or end-to-end test has been performed yet.
+## Implemented workflow pieces
+- Telegram commands: `/quote ORDER_ID FOOD_AMOUNT SERVICE_CHARGE`, `/quoteaccept ORDER_ID`, `/quotenegotiate ORDER_ID AMOUNT`, `/reject ORDER_ID [reason]`, `/proofs`, `/verifyproof PROOF_ID yes|no`, and `/track ORDER_ID HTTPS_URL`.
+- Admin sends a QR image with caption `QR ORDER_ID SWIGGY_ORDER|SERVICE_CHARGE AMOUNT`; customer sends payment screenshot with caption `PROOF PAYMENT_ID UTR` (or `NONE`). QR expires after configured minutes; proofs remain pending until manually reviewed.
+- API routes cover quote creation/decision, QR issue, payment proof, verification, tracking, support tickets, reviews, offers and pause-new-orders. Customer ownership is checked on customer API routes; use the Telegram bot for customer-facing interactions.
+- Delivery scheduler queues the 45-minute reminder and conditionally marks orders `AUTO_COMPLETED` at 60 minutes only when no open ticket or dispute is present. The Telegram worker dispatches queued reminders.
+- CI runs Python compilation and PostgreSQL schema/constraint tests.
+
+## Still incomplete / external setup required
+The dashboard is still a basic mobile shell; its Chat tab is a placeholder and it does not yet provide full CRUD controls for all workflows. Full role-based authorization (beyond owner Telegram command checks and a single dashboard API token), WebSocket chat synchronization, QR template manager, review moderation, tip workflow, terms acceptance, secure customer file storage, encrypted offsite backups/restore drills, customer photo/document chat, and end-to-end notification coverage still need implementation. CI validates compilation and selected database constraints only; it is not an end-to-end production test. No deployment has been performed.
 
 Do not accept real orders or customer payments until the remaining workflows, authentication, storage, backups and tests are complete.
