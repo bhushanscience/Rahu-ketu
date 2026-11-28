@@ -170,8 +170,9 @@ async def add_tracking(order_id:int,body:TrackIn,request:Request,x_admin_token:O
         async with c.transaction():
             o=await c.fetchrow("SELECT * FROM orders WHERE id=$1 FOR UPDATE",order_id)
             if not o: raise HTTPException(404,"Order not found")
+            pay_count=await c.fetchval("SELECT count(*) FROM payments WHERE order_id=$1 AND required=TRUE",order_id)
             unpaid=await c.fetchval("SELECT count(*) FROM payments WHERE order_id=$1 AND required=TRUE AND status<>'VERIFIED'",order_id)
-            if unpaid: raise HTTPException(409,"Cannot share tracking until all required payments are verified")
+            if pay_count == 0 or unpaid: raise HTTPException(409,"Cannot share tracking until required payment records exist and are verified")
             now=datetime.now(timezone.utc)
             await c.execute("UPDATE orders SET tracking_url=$2,tracking_shared_at=$3,auto_complete_due_at=$3+($4 * interval '1 minute'),status='IN_PROGRESS',updated_at=now() WHERE id=$1",order_id,str(body.url),now,AUTOCOMPLETE_MIN)
             await c.execute("INSERT INTO delivery_reminders(order_id,reminder_type,scheduled_at) VALUES($1,'45_MIN',$2) ON CONFLICT(order_id,reminder_type) DO UPDATE SET scheduled_at=EXCLUDED.scheduled_at,sent_at=NULL",order_id,now+timedelta(minutes=REMINDER_MIN))
