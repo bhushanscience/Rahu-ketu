@@ -19,6 +19,7 @@ Manual Swiggy-order coordination service, isolated under `swiggy_palace/`. Exist
 
 ## Implemented workflow pieces
 - Telegram commands: `/quote ORDER_ID FOOD_AMOUNT SERVICE_CHARGE`, `/quoteaccept ORDER_ID`, `/quotenegotiate ORDER_ID AMOUNT`, `/reject ORDER_ID [reason]`, `/proofs`, `/verifyproof PROOF_ID yes|no`, and `/track ORDER_ID HTTPS_URL`.
+- Customer payment screenshot: send photo with caption `PROOF PAYMENT_ID UTR` (use `NONE` if no UTR). Delivery reminder includes Delivered/Problem confirmation buttons.
 - Admin sends a QR image with caption `QR ORDER_ID SWIGGY_ORDER|SERVICE_CHARGE AMOUNT`; customer sends payment screenshot with caption `PROOF PAYMENT_ID UTR` (or `NONE`). QR expires after configured minutes; proofs remain pending until manually reviewed.
 - API routes cover quote creation/decision, QR issue, payment proof, verification, tracking, support tickets, reviews, offers and pause-new-orders. Customer ownership is checked on customer API routes; use the Telegram bot for customer-facing interactions.
 - Delivery scheduler queues the 45-minute reminder and conditionally marks orders `AUTO_COMPLETED` at 60 minutes only when no open ticket or dispute is present. The Telegram worker dispatches queued reminders.
