@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, HttpUrl
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 ADMIN_TOKEN = os.environ.get("ADMIN_API_TOKEN", "")
+CUSTOMER_SECRET = os.environ.get("CUSTOMER_API_SECRET", "")
 QR_EXPIRY = int(os.environ.get("QR_EXPIRY_MINUTES", "15"))
 REMINDER_MIN = int(os.environ.get("DELIVERY_REMINDER_MINUTES", "45"))
 AUTOCOMPLETE_MIN = int(os.environ.get("DELIVERY_AUTO_COMPLETE_MINUTES", "60"))
@@ -15,6 +16,10 @@ AUTOCOMPLETE_MIN = int(os.environ.get("DELIVERY_AUTO_COMPLETE_MINUTES", "60"))
 def admin(token: Optional[str]):
     if not ADMIN_TOKEN or token != ADMIN_TOKEN:
         raise HTTPException(401, "Admin authentication required")
+
+def customer(secret: Optional[str]):
+    if not CUSTOMER_SECRET or secret != CUSTOMER_SECRET:
+        raise HTTPException(401, "Customer API access is internal-only; use the Telegram bot")
 
 def pool(request: Request):
     return request.app.state.pool
@@ -84,8 +89,8 @@ async def create_quote(order_id: int, body: QuoteIn, request: Request, x_admin_t
     return {"quotation_id":q["id"],"version":version,"food_amount":str(body.food_amount),"service_charge":str(body.service_charge),"total":str(total),"status":"PENDING"}
 
 @router.post("/orders/{order_id}/quote-decision")
-async def quote_decision(order_id:int,body:QuoteDecision,request:Request,telegram_user_id:int):
-    p=pool(request)
+async def quote_decision(order_id:int,body:QuoteDecision,request:Request,telegram_user_id:int,x_customer_secret:Optional[str]=Header(default=None)):
+    customer(x_customer_secret); p=pool(request)
     if body.decision not in {"ACCEPT","REJECT","COUNTER"}: raise HTTPException(400,"Invalid decision")
     async with p.acquire() as c:
         async with c.transaction():
@@ -132,7 +137,8 @@ async def issue_qr(order_id:int,body:QRIn,request:Request,x_admin_token:Optional
     return {"payment_id":pay["id"],"amount":str(pay["amount"]),"qr_file_id":file_id,"expires_at":pay["expires_at"].isoformat()}
 
 @router.post("/payments/{payment_id}/proof")
-async def submit_proof(payment_id:int,body:ProofIn,request:Request,telegram_user_id:int):
+async def submit_proof(payment_id:int,body:ProofIn,request:Request,telegram_user_id:int,x_customer_secret:Optional[str]=Header(default=None)):
+    customer(x_customer_secret)
     if not body.utr and not body.screenshot_file_id: raise HTTPException(400,"UTR or screenshot is required")
     p=pool(request)
     async with p.acquire() as c:
@@ -179,7 +185,8 @@ async def add_tracking(order_id:int,body:TrackIn,request:Request,x_admin_token:O
     return {"ok":True,"tracking_url":str(body.url),"reminder_minutes":REMINDER_MIN,"auto_complete_minutes":AUTOCOMPLETE_MIN}
 
 @router.post("/orders/{order_id}/delivery-confirmation")
-async def delivery_confirmation(order_id:int,result:str,request:Request,telegram_user_id:int):
+async def delivery_confirmation(order_id:int,result:str,request:Request,telegram_user_id:int,x_customer_secret:Optional[str]=Header(default=None)):
+    customer(x_customer_secret)
     if result not in {"DELIVERED","PROBLEM"}: raise HTTPException(400,"Invalid result")
     p=pool(request)
     async with p.acquire() as c:
@@ -196,8 +203,8 @@ async def delivery_confirmation(order_id:int,result:str,request:Request,telegram
     return {"ok":True,"status":result}
 
 @router.post("/tickets")
-async def create_ticket(body:TicketIn,request:Request,telegram_user_id:int):
-    p=pool(request)
+async def create_ticket(body:TicketIn,request:Request,telegram_user_id:int,x_customer_secret:Optional[str]=Header(default=None)):
+    customer(x_customer_secret); p=pool(request)
     async with p.acquire() as c:
         user=await c.fetchrow("SELECT id FROM users WHERE telegram_id=$1",telegram_user_id)
         if not user: raise HTTPException(404,"Customer not registered")
@@ -216,8 +223,8 @@ async def update_ticket(ticket_id:int,body:TicketUpdate,request:Request,x_admin_
     return dict(row)
 
 @router.post("/orders/{order_id}/review")
-async def add_review(order_id:int,body:ReviewIn,request:Request,telegram_user_id:int):
-    p=pool(request)
+async def add_review(order_id:int,body:ReviewIn,request:Request,telegram_user_id:int,x_customer_secret:Optional[str]=Header(default=None)):
+    customer(x_customer_secret); p=pool(request)
     async with p.acquire() as c:
         o=await c.fetchrow("SELECT o.id,o.status,u.id user_id,u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1",order_id)
         if not o or o["telegram_id"]!=telegram_user_id: raise HTTPException(404,"Order not found")
