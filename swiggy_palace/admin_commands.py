@@ -156,7 +156,6 @@ async def payment_proof_photo(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not msg.photo: return
     parts=(msg.caption or "").split()
     if len(parts)<2 or parts[0].upper()!="PROOF":
-        await msg.reply_text("To submit a payment screenshot, add caption: PROOF PAYMENT_ID UTR")
         return
     try: pid=int(parts[1])
     except ValueError: await msg.reply_text("Invalid payment ID."); return
