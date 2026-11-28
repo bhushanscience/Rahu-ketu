@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: swiggy-palace-dashboard
+    runtime: python
+    rootDir: swiggy_palace
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_API_TOKEN
+        sync: false
+  - type: worker
+    name: swiggy-palace-telegram
+    runtime: python
+    rootDir: swiggy_palace
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: OWNER_TELEGRAM_ID
+        sync: false
+      - key: TERMS_VERSION
+        value: "1"
+      - key: BUSINESS_CONTACT
+        sync: false
