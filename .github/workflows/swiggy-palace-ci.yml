@@ -1,0 +1,41 @@
+name: Swiggy Palace CI
+on:
+  push:
+    paths:
+      - "swiggy_palace/**"
+  pull_request:
+    paths:
+      - "swiggy_palace/**"
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: swiggy_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d swiggy_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: swiggy_palace
+    env:
+      DATABASE_URL: postgresql://test:test@localhost:5432/swiggy_test
+      TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN_NOT_VALID"
+      OWNER_TELEGRAM_ID: "99112233"
+      ADMIN_API_TOKEN: "ci-test-token"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest pytest-asyncio
+      - run: python -m compileall -q .
+      - run: pytest -q
