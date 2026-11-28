@@ -2,8 +2,9 @@ import os
 import logging
 from urllib.parse import urlparse
 import asyncpg
-from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
-from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, filters
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, CallbackQueryHandler, filters
+from delivery_actions import delivery_callback
 from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, reject as admin_reject, proofs as admin_proofs, verifyproof as admin_verifyproof, track as admin_track, qr_upload, payment_proof_photo
 
 logging.basicConfig(level=logging.INFO)
@@ -218,7 +219,7 @@ async def dispatch_notifications(context: ContextTypes.DEFAULT_TYPE):
         rows=await conn.fetch("SELECT n.id,n.order_id,n.message,u.telegram_id FROM notifications n JOIN users u ON u.id=n.user_id WHERE n.sent_at IS NULL ORDER BY n.id LIMIT 30")
         for row in rows:
             try:
-                await context.bot.send_message(row["telegram_id"],f"Order {row['order_id']}: {row['message']}")
+                await context.bot.send_message(row["telegram_id"], "Order " + str(row["order_id"]) + ": " + row["message"], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Delivered ✅", callback_data="delivery:delivered:" + str(row["order_id"])), InlineKeyboardButton("Problem ❌", callback_data="delivery:problem:" + str(row["order_id"]))]]) if "Delivery reminder" in row["message"] else None)
                 await conn.execute("UPDATE notifications SET sent_at=now() WHERE id=$1",row["id"])
             except Exception:
                 log.exception("Could not deliver notification %s",row["id"])
@@ -250,6 +251,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO, qr_upload))
     app.add_handler(MessageHandler(filters.PHOTO, payment_proof_photo))
     app.add_handler(CommandHandler("endchat", endchat))
+    app.add_handler(CallbackQueryHandler(delivery_callback, pattern="^delivery:"))
     app.add_handler(order_flow)
     app.add_handler(MessageHandler(filters.Regex("^📦 My Orders$"), my_orders))
     app.add_handler(MessageHandler(filters.Regex("^(🎁 Offers|🔄 Refresh Offers)$"), offers))
