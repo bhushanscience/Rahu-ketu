@@ -1,0 +1,2 @@
+python-telegram-bot[job-queue,rate-limiter]>=22.7
+asyncpg>=0.29
