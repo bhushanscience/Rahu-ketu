@@ -16,16 +16,16 @@ async def delivery_scheduler():
         try:
             async with pool.acquire() as c:
                 # Reminders are queued only once and can be delivered by the Telegram worker.
-                await c.execute(\"\"\"INSERT INTO notifications(user_id,order_id,message)
+                await c.execute("""INSERT INTO notifications(user_id,order_id,message)
                     SELECT o.user_id,o.id,'Delivery reminder: please confirm Delivered or report a Problem.'
                     FROM orders o JOIN delivery_reminders d ON d.order_id=o.id
                     WHERE d.reminder_type='45_MIN' AND d.sent_at IS NULL AND d.scheduled_at<=now()
                     AND o.status='IN_PROGRESS' AND NOT EXISTS(SELECT 1 FROM support_tickets t WHERE t.user_id=o.user_id AND t.status='OPEN')
-                    ON CONFLICT DO NOTHING\"\"\")
-                await c.execute(\"UPDATE delivery_reminders SET sent_at=now() WHERE reminder_type='45_MIN' AND sent_at IS NULL AND scheduled_at<=now()\")
-                await c.execute(\"\"\"UPDATE orders o SET status='AUTO_COMPLETED',completion_type='AUTO_COMPLETED',completed_at=now(),auto_complete_due_at=NULL,updated_at=now()
+                    ON CONFLICT DO NOTHING""")
+                await c.execute("UPDATE delivery_reminders SET sent_at=now() WHERE reminder_type='45_MIN' AND sent_at IS NULL AND scheduled_at<=now()")
+                await c.execute("""UPDATE orders o SET status='AUTO_COMPLETED',completion_type='AUTO_COMPLETED',completed_at=now(),auto_complete_due_at=NULL,updated_at=now()
                     WHERE o.status='IN_PROGRESS' AND o.auto_complete_due_at<=now() AND o.dispute_open=FALSE
-                    AND NOT EXISTS(SELECT 1 FROM support_tickets t WHERE t.user_id=o.user_id AND t.status='OPEN')\"\"\")
+                    AND NOT EXISTS(SELECT 1 FROM support_tickets t WHERE t.user_id=o.user_id AND t.status='OPEN')""")
             await asyncio.sleep(30)
         except asyncio.CancelledError:
             raise
