@@ -212,6 +212,19 @@ async def post_init(app: Application):
         await conn.close()
     log.info("Swiggy Palace Telegram worker ready")
 
+async def dispatch_notifications(context: ContextTypes.DEFAULT_TYPE):
+    conn=await db()
+    try:
+        rows=await conn.fetch("SELECT n.id,n.order_id,n.message,u.telegram_id FROM notifications n JOIN users u ON u.id=n.user_id WHERE n.sent_at IS NULL ORDER BY n.id LIMIT 30")
+        for row in rows:
+            try:
+                await context.bot.send_message(row["telegram_id"],f"Order {row['order_id']}: {row['message']}")
+                await conn.execute("UPDATE notifications SET sent_at=now() WHERE id=$1",row["id"])
+            except Exception:
+                log.exception("Could not deliver notification %s",row["id"])
+    finally:
+        await conn.close()
+
 def main():
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     order_flow = ConversationHandler(
@@ -242,6 +255,8 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^🆘 Support$"), support))
     app.add_handler(MessageHandler(filters.Regex("^☎️ Contact$"), contact))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_chat))
+    if app.job_queue:
+        app.job_queue.run_repeating(dispatch_notifications, interval=15, first=10)
     app.run_polling(drop_pending_updates=False)
 
 if __name__ == "__main__":
