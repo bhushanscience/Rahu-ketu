@@ -1,6 +1,7 @@
 services:
   - type: web
-    name: swiggy-palace-dashboard
+    plan: free
+    name: doremoon-swiggy-dashboard
     runtime: python
     rootDir: swiggy_palace
     buildCommand: pip install -r requirements.txt
@@ -14,7 +15,8 @@ services:
       - key: CUSTOMER_API_SECRET
         sync: false
   - type: worker
-    name: swiggy-palace-telegram
+    plan: free
+    name: doremoon-swiggy-telegram
     runtime: python
     rootDir: swiggy_palace
     buildCommand: pip install -r requirements.txt
