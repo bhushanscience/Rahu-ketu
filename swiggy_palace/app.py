@@ -6,6 +6,9 @@ from db import SCHEMA, init_database
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
+import logging
+
+log = logging.getLogger('doremoon-swiggy')
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 ADMIN_API_TOKEN = os.environ.get("ADMIN_API_TOKEN", "")
@@ -44,11 +47,20 @@ async def startup():
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, server_settings={"search_path": SCHEMA})
     app.state.pool = pool
     app.state.delivery_task = asyncio.create_task(delivery_scheduler())
+    app.state.telegram_app = None
+    if os.environ.get("TELEGRAM_BOT_TOKEN"):
+        from bot import start_embedded_bot
+        app.state.telegram_app = await start_embedded_bot()
+    else:
+        log.warning("TELEGRAM_BOT_TOKEN is not configured; dashboard is running without Telegram polling")
 
 @app.on_event("shutdown")
 async def shutdown():
     if getattr(app.state, 'delivery_task', None):
         app.state.delivery_task.cancel()
+    if getattr(app.state, "telegram_app", None):
+        from bot import stop_embedded_bot
+        await stop_embedded_bot(app.state.telegram_app)
     if pool:
         await pool.close()
 
