@@ -7,6 +7,7 @@ from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboard
 from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, CallbackQueryHandler, filters
 from delivery_actions import delivery_callback
 from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, reject as admin_reject, proofs as admin_proofs, verifyproof as admin_verifyproof, track as admin_track, handle_photo
+from admin_panel import admin_menu, admin_callback, admin_reply, admin_broadcast, admin_tickets, close_ticket, block_customer, unblock_customer, refund_request, rate_order
 
 logging.basicConfig(level=logging.INFO)
 # Never log Telegram Bot API request URLs; they contain the bot token.
@@ -16,7 +17,7 @@ TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 OWNER_ID = int(os.environ.get("OWNER_TELEGRAM_ID", "0"))
 TERMS_VERSION = os.environ.get("TERMS_VERSION", "1")
 
-CART, ADDRESS, QUANTITY, INSTRUCTIONS = range(4)
+ADDRESS, CART, SCREENSHOT, QUANTITY, INSTRUCTIONS = range(5)
 MENU = [
     [KeyboardButton("🛒 Place Order"), KeyboardButton("📦 My Orders")],
     [KeyboardButton("🎁 Offers"), KeyboardButton("🔄 Refresh Offers")],
@@ -61,16 +62,40 @@ async def place_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Orders are unavailable for this account.", reply_markup=KEYBOARD)
         return ConversationHandler.END
     context.user_data.clear()
-    await update.message.reply_text("Send your Swiggy cart link:")
+    await update.message.reply_text("First send your Swiggy delivery address link:")
+    return ADDRESS
+
+def valid_link(value: str) -> bool:
+    return value.startswith(("https://", "http://")) and len(value) <= 2000
+
+async def got_address(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    value = update.message.text.strip()
+    if not valid_link(value):
+        await update.message.reply_text("Please send a valid HTTPS delivery-address link.")
+        return ADDRESS
+    context.user_data["address"] = value
+    await update.message.reply_text("Now send your Swiggy cart link:")
     return CART
 
 async def got_cart(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["cart"] = update.message.text.strip()
-    await update.message.reply_text("Now send your Swiggy delivery address link:")
-    return ADDRESS
+    value = update.message.text.strip()
+    if not valid_link(value):
+        await update.message.reply_text("Please send a valid HTTPS cart link.")
+        return CART
+    context.user_data["cart"] = value
+    await update.message.reply_text("Now upload your cart screenshot (photo). You can type SKIP if you cannot upload it.")
+    return SCREENSHOT
 
-async def got_address(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["address"] = update.message.text.strip()
+async def got_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message.photo:
+        await update.message.reply_text("Please upload the cart screenshot as a photo, or type SKIP.")
+        return SCREENSHOT
+    context.user_data["screenshot_file_id"] = update.message.photo[-1].file_id
+    await update.message.reply_text("How many items/units? Send a number (minimum 1):")
+    return QUANTITY
+
+async def skip_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["screenshot_file_id"] = None
     await update.message.reply_text("How many items/units? Send a number (minimum 1):")
     return QUANTITY
 
@@ -103,9 +128,9 @@ async def got_instructions(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not code:
                 code = "ORD-" + str(u.id) + "-" + str(int(update.message.date.timestamp()))
             order = await conn.fetchrow(
-                """INSERT INTO orders(order_code,user_id,cart_url,address_url,quantity,instructions,bulk_order)
-                   VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,order_code""",
-                code,user["id"],context.user_data["cart"],context.user_data["address"],
+                """INSERT INTO orders(order_code,user_id,cart_url,address_url,screenshot_file_id,quantity,instructions,bulk_order)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id,order_code""",
+                code,user["id"],context.user_data["cart"],context.user_data["address"],context.user_data.get("screenshot_file_id"),
                 context.user_data["quantity"],None if update.message.text.strip().upper()=="NONE" else update.message.text.strip(),
                 context.user_data["quantity"] >= 10
             )
@@ -117,6 +142,8 @@ async def got_instructions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     summary = f"New order {order['order_code']} | Customer: {u.full_name}\nCart: {context.user_data['cart']}\nAddress: {context.user_data['address']}\nQuantity: {context.user_data['quantity']}\nInstructions: {update.message.text}"
     if OWNER_ID:
         await context.bot.send_message(OWNER_ID, summary)
+        if context.user_data.get("screenshot_file_id"):
+            await context.bot.send_photo(OWNER_ID, context.user_data["screenshot_file_id"], caption=f"Cart screenshot for {order['order_code']}")
     await update.message.reply_text(f"Order submitted: {order['order_code']}\nAn admin will review it and send a quotation.", reply_markup=KEYBOARD)
     context.user_data.clear()
     return ConversationHandler.END
@@ -197,6 +224,31 @@ async def route_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(OWNER_ID, f"Live chat | {update.effective_user.full_name} | conversation {cid}\n{update.message.text}")
     await update.message.reply_text("Message sent to support.", reply_markup=KEYBOARD)
 
+async def route_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cid = context.user_data.get("conversation_id")
+    if not cid or not update.message:
+        return
+    msg = update.message
+    file_id = msg.photo[-1].file_id if msg.photo else (msg.document.file_id if msg.document else None)
+    if not file_id:
+        return
+    kind = "PHOTO" if msg.photo else "DOCUMENT"
+    caption = msg.caption or ""
+    conn = await db()
+    try:
+        user = await conn.fetchrow("SELECT id FROM users WHERE telegram_id=$1", update.effective_user.id)
+        await conn.execute("INSERT INTO customer_attachments(user_id,conversation_id,telegram_file_id,file_kind,caption) VALUES($1,$2,$3,$4,$5)", user["id"], cid, file_id, kind, caption)
+        await conn.execute("INSERT INTO messages(conversation_id,sender_id,sender_role,body,file_id,message_type) VALUES($1,$2,'CUSTOMER',$3,$4,$5)", cid, update.effective_user.id, caption or "["+kind+"]", file_id, kind)
+        await conn.execute("UPDATE conversations SET last_message_at=now() WHERE id=$1", cid)
+    finally:
+        await conn.close()
+    if OWNER_ID:
+        if kind == "PHOTO":
+            await context.bot.send_photo(OWNER_ID, file_id, caption=f"Customer attachment · conversation {cid}\n{caption}")
+        else:
+            await context.bot.send_document(OWNER_ID, file_id, caption=f"Customer attachment · conversation {cid}\n{caption}")
+    await msg.reply_text("Attachment sent to support.")
+
 async def admin_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
         return
@@ -234,8 +286,9 @@ def build_application():
     order_flow = ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^🛒 Place Order$"), place_order)],
         states={
-            CART:[MessageHandler(filters.TEXT & ~filters.COMMAND, got_cart)],
             ADDRESS:[MessageHandler(filters.TEXT & ~filters.COMMAND, got_address)],
+            CART:[MessageHandler(filters.TEXT & ~filters.COMMAND, got_cart)],
+            SCREENSHOT:[MessageHandler(filters.PHOTO, got_screenshot), MessageHandler(filters.Regex("(?i)^skip$"), skip_screenshot)],
             QUANTITY:[MessageHandler(filters.TEXT & ~filters.COMMAND, got_quantity)],
             INSTRUCTIONS:[MessageHandler(filters.TEXT & ~filters.COMMAND, got_instructions)],
         },
@@ -243,6 +296,16 @@ def build_application():
         allow_reentry=True,
     )
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("admin", admin_menu))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern="^panel:"))
+    app.add_handler(CommandHandler("reply", admin_reply))
+    app.add_handler(CommandHandler("broadcast", admin_broadcast))
+    app.add_handler(CommandHandler("tickets", admin_tickets))
+    app.add_handler(CommandHandler("closeticket", close_ticket))
+    app.add_handler(CommandHandler("block", block_customer))
+    app.add_handler(CommandHandler("unblock", unblock_customer))
+    app.add_handler(CommandHandler("refund", refund_request))
+    app.add_handler(CommandHandler("rate", rate_order))
     app.add_handler(CommandHandler("orders", admin_orders))
     app.add_handler(CommandHandler("quote", admin_quote))
     app.add_handler(CommandHandler("quoteaccept", quoteaccept))
@@ -251,7 +314,7 @@ def build_application():
     app.add_handler(CommandHandler("proofs", admin_proofs))
     app.add_handler(CommandHandler("verifyproof", admin_verifyproof))
     app.add_handler(CommandHandler("track", admin_track))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.PHOTO & filters.User(user_id=OWNER_ID), handle_photo))
     app.add_handler(CommandHandler("endchat", endchat))
     app.add_handler(CallbackQueryHandler(delivery_callback, pattern="^delivery:"))
     app.add_handler(order_flow)
@@ -260,6 +323,7 @@ def build_application():
     app.add_handler(MessageHandler(filters.Regex("^💬 Live Chat$"), live_chat))
     app.add_handler(MessageHandler(filters.Regex("^🆘 Support$"), support))
     app.add_handler(MessageHandler(filters.Regex("^☎️ Contact$"), contact))
+    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.ALL) & ~filters.User(user_id=OWNER_ID), route_media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_chat))
     if app.job_queue:
         app.job_queue.run_repeating(dispatch_notifications, interval=15, first=10)
