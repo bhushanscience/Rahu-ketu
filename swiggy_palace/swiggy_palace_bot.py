@@ -89,6 +89,8 @@ create table if not exists orders(id serial primary key, user_id bigint, address
   created timestamptz default now(), updated timestamptz default now(), track_at timestamptz);
 create table if not exists pending_order_edits(user_id bigint primary key, order_id int not null, field text not null,
   created timestamptz default now());
+create table if not exists admin_notifications(id bigserial primary key, admin_id bigint not null, category text not null,
+  body text not null, photo_id text, doc_id text, keyboard text, user_id bigint, ticket_id int, created timestamptz default now());
 create table if not exists events(id serial primary key, order_id int, text text, created timestamptz default now());
 create table if not exists payments(id serial primary key, order_id int, stage int, kind text, file_id text, file_uid text,
   utr text, state text default 'pending', created timestamptz default now());
@@ -361,17 +363,105 @@ async def tell(ctx, uid, text, kb=None, photo=None):
         log.warning("send to %s failed: %s", uid, e)
 
 
-async def notify_admins(ctx, text, kb=None, photo=None, doc=None):
+FOCUS_CATEGORIES = {
+    "orders": "🛒 Orders", "support": "🎫 Help / Support", "customers": "👤 Customers",
+    "payments": "💳 Payments", "corrections": "📍 Cart / Address", "delivery": "🚚 Delivery",
+    "reviews": "⭐ Reviews", "general": "🔔 General", "database": "🗄 Database / Backup",
+    "reminders": "⏰ Reminders", "security": "🔐 Security",
+}
+
+async def focus_muted(category):
+    if category == "system" or await setting("focus_master", "0") != "1":
+        return False
+    until = await setting("focus_until", "")
+    if until:
+        try:
+            if datetime.now(timezone.utc) >= datetime.fromisoformat(until): return False
+        except ValueError: pass
+    return await setting(f"focus_mute_{category}", "1") == "1"
+
+
+async def _send_admin_notification(ctx, aid, body, photo=None, doc=None, keyboard=None, user_id=None, ticket_id=None):
+    kb = IM.de_json(json.loads(keyboard), ctx.bot) if keyboard else None
+    if photo: m = await ctx.bot.send_photo(aid, photo, caption=body, reply_markup=kb)
+    elif doc: m = await ctx.bot.send_document(aid, doc, caption=body, reply_markup=kb)
+    else: m = await ctx.bot.send_message(aid, body, reply_markup=kb)
+    if user_id and ticket_id:
+        await q("insert into msgmap(admin_id,msg_id,user_id,ticket_id) values($1,$2,$3,$4) on conflict do nothing",
+                aid, m.message_id, user_id, ticket_id, exe=True)
+    return m
+
+
+async def notify_admins(ctx, text, kb=None, photo=None, doc=None, category="general", user_id=None, ticket_id=None):
     out = []
+    keyboard = json.dumps(kb.to_dict()) if kb else None
+    muted = await focus_muted(category)
     for aid in await admin_ids():
         try:
-            if photo: m = await ctx.bot.send_photo(aid, photo, caption=text, reply_markup=kb)
-            elif doc: m = await ctx.bot.send_document(aid, doc, caption=text, reply_markup=kb)
-            else: m = await ctx.bot.send_message(aid, text, reply_markup=kb)
-            out.append((aid, m))
+            if muted:
+                duplicate = await q("select 1 from admin_notifications where admin_id=$1 and category=$2 and body=$3 and created>now()-interval '10 seconds'",
+                                    aid, category, text, val=True)
+                if not duplicate:
+                    await q("insert into admin_notifications(admin_id,category,body,photo_id,doc_id,keyboard,user_id,ticket_id) values($1,$2,$3,$4,$5,$6,$7,$8)",
+                            aid, category, text, photo, doc, keyboard, user_id, ticket_id, exe=True)
+            else:
+                m = await _send_admin_notification(ctx, aid, text, photo, doc, keyboard, user_id, ticket_id)
+                out.append((aid, m))
         except TelegramError as e:
-            log.warning("admin %s unreachable: %s", aid, e)
+            log.warning("admin %s notification failed: %s", aid, e)
     return out
+
+
+async def flush_admin_notifications(ctx, aid, limit=50):
+    rows = await q("select * from admin_notifications where admin_id=$1 order by id limit $2", aid, limit)
+    if not rows: return 0, 0
+    total = await q("select count(*) from admin_notifications where admin_id=$1", aid, val=True)
+    try: await ctx.bot.send_message(aid, f"🔔 Focus summary: {total} muted notifications. Sending {len(rows)}.")
+    except TelegramError: return 0, total
+    sent = 0
+    for row in rows:
+        try:
+            await _send_admin_notification(ctx, aid, row["body"], row["photo_id"], row["doc_id"], row["keyboard"], row["user_id"], row["ticket_id"])
+            await q("delete from admin_notifications where id=$1", row["id"], exe=True)
+            sent += 1
+            await asyncio.sleep(0.12)
+        except TelegramError as e:
+            log.warning("queued notification %s failed: %s", row["id"], e)
+            break
+    remain = await q("select count(*) from admin_notifications where admin_id=$1", aid, val=True)
+    return sent, remain
+
+
+async def focus_screen(target, aid):
+    master = await setting("focus_master", "0") == "1"
+    until = await setting("focus_until", "")
+    pending = await q("select count(*) from admin_notifications where admin_id=$1", aid, val=True)
+    lines = [f"Master: <b>{'ON' if master else 'OFF'}</b>", f"Duration: <b>{until or 'Unlimited / manual OFF'}</b>",
+             f"Queued alerts: <b>{pending}</b>", "Sub-switch ON = category muted while Master is ON."]
+    kb = [[B("🔴 Focus OFF" if master else "🟢 Focus ON", "ad:focusmaster", "danger" if master else "success")]]
+    for key, label in FOCUS_CATEGORIES.items():
+        muted = await setting(f"focus_mute_{key}", "1") == "1"
+        kb.append([B(f"{'🔕' if muted else '🔔'} {label}", f"ad:focuscat:{key}", "danger" if muted else "success")])
+    kb.extend([[B("15 min", "ad:focusdur:15"), B("30 min", "ad:focusdur:30"), B("60 min", "ad:focusdur:60"), B("120 min", "ad:focusdur:120")],
+               [B("♾ Unlimited", "ad:focusdur:0"), B(f"📨 Send queued ({pending})", "ad:focusflush", "success")],
+               [B("⬅️ Panel", "ad:panel")]])
+    await target.reply_text("🔕 <b>Smart Admin Control Center</b>\n\n" + "\n".join(lines) +
+                            "\n\n🚨 System / emergency errors always bypass Focus Mode.", reply_markup=IM(kb))
+
+
+async def focus_expiry_job(ctx):
+    if await setting("focus_master", "0") != "1": return
+    until = await setting("focus_until", "")
+    if not until: return
+    try: expired = datetime.now(timezone.utc) >= datetime.fromisoformat(until)
+    except ValueError: expired = False
+    if expired:
+        await set_setting("focus_master", "0")
+        await set_setting("focus_until", "")
+        for aid in await admin_ids():
+            await flush_admin_notifications(ctx, aid)
+            try: await ctx.bot.send_message(aid, "⏱ Focus timer complete. Normal notifications restored.")
+            except TelegramError: pass
 
 
 async def get_order(oid):
