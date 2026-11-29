@@ -484,7 +484,7 @@ async def start(update: Update, ctx):
     u = update.effective_user
     ctx.user_data.clear()
     if await upsert_user(u):
-        await notify_admins(ctx, f"🆕 <b>New customer</b>: {esc(u.full_name)} (<code>{u.id}</code>) @{u.username or '-'}")
+        await notify_admins(ctx, f"🆕 <b>New customer</b>: {esc(u.full_name)} (<code>{u.id}</code>) @{u.username or '-'}", category="customers")
     adm = await is_admin(u.id)
     txt = await setting("welcome", "👑 <b>Welcome to Swiggy Palace</b>\n\nBina login ke seedha order karo.\nNeeche menu se option chuno 👇")
     await update.message.reply_text(txt, reply_markup=main_kb(adm))
@@ -554,7 +554,7 @@ async def support(update, ctx):
     await update.message.reply_text(
         f"🎫 <b>Ticket #{t} open ho gaya</b>\nAb apna message (text/photo) bhejo – live chat chalu hai.",
         reply_markup=IM([[B("🔒 Close ticket", "tk:close", "danger")]]))
-    await notify_admins(ctx, f"🎫 <b>New ticket #{t}</b> from {esc(u.full_name)} (<code>{u.id}</code>)",
+    await notify_admins(ctx, f"🎫 <b>New ticket #{t}</b> from {esc(u.full_name)} (<code>{u.id}</code>)", category="support",
                         IM([[B("📂 Open ticket", f"ad:tk:{t}", "danger")]]))
 
 
@@ -629,7 +629,7 @@ async def send_palace_qr(ctx, uid, caption, kb=None):
     qr = await setting("palace_qr")
     if qr: return await tell(ctx, uid, caption, kb, photo=qr)
     await tell(ctx, uid, caption + "\n\n⚠️ Palace QR abhi set nahi hai, admin jald bhejega.", kb)
-    await notify_admins(ctx, "⚠️ Palace QR set nahi hai! Photo bhejo caption <code>/setpalaceqr</code> ke saath.")
+    await notify_admins(ctx, "⚠️ Palace QR set nahi hai! Photo bhejo caption <code>/setpalaceqr</code> ke saath.", category="general")
 
 
 async def proceed_after_accept(ctx, o):
@@ -646,7 +646,7 @@ async def proceed_after_accept(ctx, o):
         await ev(oid, "Customer accepted price (no palace charge)")
         await tell(ctx, o["user_id"], f"✅ Order #{oid} confirmed. Admin jald Swiggy QR bhejega.")
         o = await get_order(oid)
-        await notify_admins(ctx, f"📲 Order #{oid}: price accepted – Swiggy QR upload karo.", admin_kb(o))
+        await notify_admins(ctx, f"📲 Order #{oid}: price accepted – Swiggy QR upload karo.", admin_kb(o), category="orders")
 
 
 async def send_quote(ctx, o):
@@ -692,7 +692,7 @@ async def save_proof(update, ctx, oid, pst):
     kb = IM([[B("✅ Verify", f"ad:pv:{pid}:ok", "success"), B("❌ Reject", f"ad:pv:{pid}:no", "danger")],
              [B("⏳ Pending", f"ad:pv:{pid}:pend", "primary")]])
     cap = f"💳 <b>Payment {pst} proof</b> – Order #{oid}\nUTR: <code>{utr or '-'}</code>"
-    await notify_admins(ctx, cap, kb, photo=fid if kind == "photo" else None, doc=fid if kind == "doc" else None)
+    await notify_admins(ctx, cap, kb, photo=fid if kind == "photo" else None, doc=fid if kind == "doc" else None, category="payments")
 
 
 async def forward_ticket(update, ctx, t):
@@ -750,7 +750,7 @@ async def user_stage(update, ctx, st):
         o = await get_order(oid)
         return await notify_admins(ctx, f"🤝 Order #{oid}: customer offer <b>₹{f(v[0])}</b> (admin price ₹{f(o['price'])})",
                                    IM([[B("✅ Accept offer", f"ad:ctr:{oid}:{v[0]:g}", "success"),
-                                        B("💰 New price", f"ad:price:{oid}", "primary")]]))
+                                        B("💰 New price", f"ad:price:{oid}", "primary")]]), category="orders")
     if st == "review":
         await q("update reviews set text=$2 where id=$1", ctx.user_data["rid"], txt[:500], exe=True)
         ctx.user_data.clear()
@@ -760,7 +760,7 @@ async def user_stage(update, ctx, st):
         ctx.user_data.clear()
         await m.reply_text("🙏 Tip ke liye shukriya!")
         return await notify_admins(ctx, f"💝 Tip ₹{aid} proof from <code>{update.effective_user.id}</code>: {esc(txt)}",
-                                   photo=m.photo[-1].file_id if m.photo else None)
+                                   photo=m.photo[-1].file_id if m.photo else None, category="payments")
     ctx.user_data.clear()
 
 
@@ -775,7 +775,7 @@ async def create_order(update, ctx, qty):
     ctx.user_data.clear()
     await update.message.reply_text(f"✅ <b>Order #{oid} submit ho gaya!</b>\nAdmin review karke price bhejega.")
     o = await get_order(oid)
-    await notify_admins(ctx, "🆕 <b>New order</b>\n" + card(o), admin_kb(o), photo=d.get("shot"))
+    await notify_admins(ctx, "🆕 <b>New order</b>\n" + card(o), admin_kb(o), photo=d.get("shot"), category="orders")
     if d.get("shot"): pass
 
 
@@ -989,7 +989,7 @@ async def maintenance(ctx):
         size = await db_size_mb()
         if size > DB_LIMIT_MB * 0.85:
             await purge(15)
-            await notify_admins(ctx, f"⚠️ DB size {size:.0f} MB (limit {DB_LIMIT_MB} MB). 15+ din purane finished orders archive kar diye.")
+            await notify_admins(ctx, f"⚠️ DB size {size:.0f} MB (limit {DB_LIMIT_MB} MB). 15+ din purane finished orders archive kar diye.", category="database")
         last = await setting("last_backup")
         if not last: await set_setting("last_backup", now.isoformat())
         elif now - datetime.fromisoformat(last) >= timedelta(days=float(await setting("backup_days", SET_DEF["backup_days"]))):
@@ -1208,7 +1208,7 @@ async def on_msg(update: Update, ctx):
                     await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
                     await ev(oid, "Customer replaced cart link and screenshot")
                     o = await get_order(oid)
-                    await notify_admins(ctx, f"🛒 <b>Updated cart received – Order #{oid}</b>\n{card(o)}", admin_kb(o), photo=fid)
+                    await notify_admins(ctx, f"🛒 <b>Updated cart received – Order #{oid}</b>\n{card(o)}", admin_kb(o), photo=fid, category="corrections")
                     return await m.reply_text(f"✅ Naya cart link aur screenshot mil gaya. Order #{oid} admin ko bhej diya.")
                 await q("update pending_order_edits set field='cart_file', created=now() where user_id=$1", u.id, exe=True)
                 return await m.reply_text("✅ Cart link mil gaya. Ab naye cart ka screenshot bhejo, ya Skip dabao.",
@@ -1217,7 +1217,7 @@ async def on_msg(update: Update, ctx):
             await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
             await ev(oid, "Customer updated address after admin request")
             o = await get_order(oid)
-            await notify_admins(ctx, f"📍 <b>Updated address received – Order #{oid}</b>\n{card(o)}", admin_kb(o))
+            await notify_admins(ctx, f"📍 <b>Updated address received – Order #{oid}</b>\n{card(o)}", admin_kb(o), category="corrections")
             return await m.reply_text(f"✅ Address update ho gaya. Order #{oid} admin ko bhej diya.")
         if field == "cart_file":
             if not m.photo: return await m.reply_text("📸 Naye cart ka screenshot photo ke roop mein bhejo, ya Skip dabao.")
@@ -1258,7 +1258,7 @@ async def cb(update: Update, ctx):
         await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
         await ev(int(d[1]), "Customer skipped replacement cart screenshot")
         o = await get_order(int(d[1]))
-        if o: await notify_admins(ctx, f"ℹ️ <b>Cart screenshot skipped – Order #{d[1]}</b>\n{card(o)}", admin_kb(o))
+        if o: await notify_admins(ctx, f"ℹ️ <b>Cart screenshot skipped – Order #{d[1]}</b>\n{card(o)}", admin_kb(o), category="corrections")
         return await msg.reply_text("ℹ️ Screenshot skip ho gaya. Admin ko update mil gaya.")
     if k == "rate":
         rid = await q("insert into reviews(user_id,stars,verified) values($1,$2,exists(select 1 from orders where user_id=$1 and status='delivered')) "
@@ -1273,7 +1273,7 @@ async def cb(update: Update, ctx):
         return
     if k == "tk":
         t = await q("update tickets set status='closed', closed_at=now() where user_id=$1 and status='open' returning id", u.id, val=True)
-        if t: await notify_admins(ctx, f"🔒 Ticket #{t} customer ne close kiya.")
+        if t: await notify_admins(ctx, f"🔒 Ticket #{t} customer ne close kiya.", category="support")
         return await msg.reply_text("🔒 Ticket close ho gaya.")
     if k == "rv":
         if d[1] == "refresh":
@@ -1298,7 +1298,7 @@ async def cb(update: Update, ctx):
         return await msg.reply_text("🤝 Apna offer (amount ₹) likho:")
     if k == "qc" and o["status"] in DIRECT_CANCEL:
         await q("update orders set status='cancelled' where id=$1", oid, exe=True); await ev(oid, "Cancelled by customer")
-        await notify_admins(ctx, f"🚫 Order #{oid} customer ne cancel kiya.")
+        await notify_admins(ctx, f"🚫 Order #{oid} customer ne cancel kiya.", category="orders")
         return await msg.reply_text("🚫 Order cancel ho gaya.")
     if k == "cr":
         await q("update orders set cancel_req=true where id=$1", oid, exe=True); await ev(oid, "Cancel requested")
