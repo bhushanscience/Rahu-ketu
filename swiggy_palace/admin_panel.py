@@ -201,3 +201,55 @@ async def rate_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         await c.close()
     await update.message.reply_text("Thank you for your feedback." if review else "A review already exists for this order.")
+
+
+async def cancel_order_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 1:
+        await update.message.reply_text("Usage: /cancelorder ORDER_ID [reason]")
+        return
+    try: oid = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("Invalid order ID.")
+        return
+    reason = " ".join(context.args[1:]).strip() or "Customer requested cancellation"
+    c = await connect()
+    try:
+        async with c.transaction():
+            order = await c.fetchrow("SELECT o.id,o.order_code,o.user_id,o.status,u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE", oid)
+            if not order or order["telegram_id"] != update.effective_user.id:
+                await update.message.reply_text("Order not found for your account.")
+                return
+            if order["status"] in {"DELIVERED","AUTO_COMPLETED","CANCELLED","REJECTED"}:
+                await update.message.reply_text("This order can no longer be cancelled.")
+                return
+            await c.execute("UPDATE orders SET status='CANCEL_REQUESTED',customer_cancel_reason=$2,updated_at=now() WHERE id=$1", oid, reason)
+            await c.execute("INSERT INTO support_tickets(user_id,order_id,subject,priority) VALUES($1,$2,$3,'HIGH') ON CONFLICT DO NOTHING", order["user_id"], oid, "Cancellation request: "+reason)
+    finally:
+        await c.close()
+    await update.message.reply_text("Cancellation request submitted. Admin will review it.")
+    if OWNER:
+        await context.bot.send_message(OWNER, f"Cancellation requested for {order['order_code']}: {reason}")
+
+async def tip_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.message.reply_text("Usage: /tip ORDER_ID AMOUNT")
+        return
+    try: oid = int(context.args[0]); amount = float(context.args[1])
+    except ValueError:
+        await update.message.reply_text("Invalid order ID or amount.")
+        return
+    if amount <= 0 or amount > 100000:
+        await update.message.reply_text("Enter an amount greater than zero and no more than ₹100000.")
+        return
+    c = await connect()
+    try:
+        order = await c.fetchrow("SELECT o.id,o.order_code,o.user_id,u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1", oid)
+        if not order or order["telegram_id"] != update.effective_user.id:
+            await update.message.reply_text("Order not found for your account.")
+            return
+        row = await c.fetchrow("INSERT INTO tips(order_id,user_id,amount) VALUES($1,$2,$3) RETURNING id", oid, order["user_id"], amount)
+    finally:
+        await c.close()
+    await update.message.reply_text(f"Tip request #{row['id']} for ₹{amount:.2f} submitted. Admin will confirm the payment method.")
+    if OWNER:
+        await context.bot.send_message(OWNER, f"Tip request #{row['id']} | {order['order_code']} | ₹{amount:.2f}")
