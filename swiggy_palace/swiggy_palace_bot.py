@@ -303,7 +303,7 @@ async def gate(update, ctx):
         if not allow(u.id, "strike", 2, 600):                        # 3rd burst in 10 min -> mute 10 min
             MUTED[u.id] = now + 600
             await notify_admins(ctx, f"🚨 <b>Spam</b>: {esc(u.full_name)} (<code>{u.id}</code>) 10 min ke liye mute hua.",
-                                IM([[B("🚫 Block user", f"ad:cub:{u.id}", "danger")]]))
+                                IM([[B("🚫 Block user", f"ad:cub:{u.id}", "danger")]]), category="security")
             await tell(ctx, u.id, "🚫 Bahut zyada requests – 10 minute ke liye mute kiya gaya.")
         elif update.callback_query: await update.callback_query.answer("⏳ Thoda dheere", show_alert=False)
         elif update.message: await update.message.reply_text("⏳ Thoda dheere, bahut jaldi messages aa rahe hain.")
@@ -412,10 +412,10 @@ async def notify_admins(ctx, text, kb=None, photo=None, doc=None, category="gene
     return out
 
 
-async def flush_admin_notifications(ctx, aid, limit=50):
-    rows = await q("select * from admin_notifications where admin_id=$1 order by id limit $2", aid, limit)
+async def flush_admin_notifications(ctx, aid, limit=50, category=None):
+    rows = await q("select * from admin_notifications where admin_id=$1 and ($3::text is null or category=$3) order by id limit $2", aid, limit, category)
     if not rows: return 0, 0
-    total = await q("select count(*) from admin_notifications where admin_id=$1", aid, val=True)
+    total = await q("select count(*) from admin_notifications where admin_id=$1 and ($2::text is null or category=$2)", aid, category, val=True)
     try: await ctx.bot.send_message(aid, f"🔔 Focus summary: {total} muted notifications. Sending {len(rows)}.")
     except TelegramError: return 0, total
     sent = 0
@@ -428,7 +428,7 @@ async def flush_admin_notifications(ctx, aid, limit=50):
         except TelegramError as e:
             log.warning("queued notification %s failed: %s", row["id"], e)
             break
-    remain = await q("select count(*) from admin_notifications where admin_id=$1", aid, val=True)
+    remain = await q("select count(*) from admin_notifications where admin_id=$1 and ($2::text is null or category=$2)", aid, category, val=True)
     return sent, remain
 
 
@@ -993,7 +993,7 @@ async def maintenance(ctx):
         if created and (now - datetime.fromisoformat(created)).days >= DB_EXPIRY_DAYS - 5 and await setting("expiry_alert") != str(now.date()):
             await set_setting("expiry_alert", str(now.date()))
             await notify_admins(ctx, "⏰ <b>Render free DB jaldi expire hone wala hai!</b>\nNaya Postgres banao → DATABASE_URL badlo → redeploy → "
-                                     "neeche wali backup file bhejo caption <code>/restore</code> ke saath.")
+                                     "neeche wali backup file bhejo caption <code>/restore</code> ke saath.", category="database")
             await auto_backup(ctx, "💾 Latest backup (expiry se pehle)")
             await set_setting("last_backup", now.isoformat())
     except Exception:
@@ -1222,7 +1222,7 @@ async def on_msg(update: Update, ctx):
             await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
             await ev(oid, "Customer replaced cart link and screenshot")
             o = await get_order(oid)
-            await notify_admins(ctx, f"🛒 <b>Updated cart received – Order #{oid}</b>\n{card(o)}", admin_kb(o), photo=fid)
+            await notify_admins(ctx, f"🛒 <b>Updated cart received – Order #{oid}</b>\n{card(o)}", admin_kb(o), photo=fid, category="corrections")
             return await m.reply_text(f"✅ Naya cart screenshot mil gaya. Order #{oid} admin ko bhej diya.")
     if st: return await user_stage(update, ctx, st)
     t = await q("select id from tickets where user_id=$1 and status='open'", u.id, one=True)
@@ -1299,7 +1299,7 @@ async def cb(update: Update, ctx):
         await q("update orders set cancel_req=true where id=$1", oid, exe=True); await ev(oid, "Cancel requested")
         await msg.reply_text("📨 Cancellation request admin ko bhej di.")
         return await notify_admins(ctx, f"🚫 Order #{oid}: customer ne <b>cancellation request</b> ki.",
-                                   IM([[B("✅ Approve", f"ad:cok:{oid}", "success"), B("❌ Deny", f"ad:cno:{oid}", "danger")]]))
+                                   IM([[B("✅ Approve", f"ad:cok:{oid}", "success"), B("❌ Deny", f"ad:cno:{oid}", "danger")]]), category="orders")
     if k == "pf" and o["status"] == f"awaiting_pay{d[2]}":
         ctx.user_data.update(stage="proof", oid=oid, pst=int(d[2]))
         return await msg.reply_text("📤 Payment ka <b>screenshot</b> ya <b>UTR</b> bhejo:")
@@ -1353,7 +1353,7 @@ async def admin_cb(c, ctx, d):
         status = "unmuted" if old else "muted"
         await alog(aid, "focus_category", f"{key}={status}")
         if old and await setting("focus_master", "0") == "1":
-            results = [await flush_admin_notifications(ctx, target_id) for target_id in await admin_ids()]
+            results = [await flush_admin_notifications(ctx, target_id, category=key) for target_id in await admin_ids()]
             sent = sum(x[0] for x in results)
             remain = sum(x[1] for x in results)
             await msg.reply_text(f"🔔 {FOCUS_CATEGORIES[key]} unmuted. {sent} delivered; {remain} remain across admins.")
