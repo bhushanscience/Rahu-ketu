@@ -792,6 +792,7 @@ async def panel_send(target):
              [B("⚙️ Settings", "ad:settings", "primary"), B("🗄 Storage", "ad:storage", "primary")],
              [B("📤 Export CSV", "ad:export", "success"), B("💾 Backup", "ad:backup", "success")],
              [B("🔎 Find order", "ad:find", "primary"), B("📈 Stats", "ad:stats", "primary")],
+             [B("🔕 Smart Focus", "ad:focus", "success")],
              [B("❓ Admin Guide", "ad:guide", "primary")]])
     await target.reply_text("🛠 <b>Admin Dashboard</b>\nHelp: /help", reply_markup=kb)
 
@@ -926,7 +927,7 @@ async def cust_view(target, uid):
 
 
 # ---- storage / retention / backup / restore
-BACKUP_TABLES = ("users", "admins", "settings", "orders", "events", "payments", "tickets", "reviews", "tips", "archive", "tmsgs", "pending_order_edits")
+BACKUP_TABLES = ("users", "admins", "settings", "orders", "events", "payments", "tickets", "reviews", "tips", "archive", "tmsgs", "pending_order_edits", "admin_notifications")
 TS_COLS = {"created", "updated", "track_at", "closed_at"}
 FINISHED = "('delivered','rejected','cancelled','refunded')"
 
@@ -1337,6 +1338,38 @@ async def admin_cb(c, ctx, d):
         await load_cache(); return await menu_key(msg, d[1])
     if a == "mpush": return await push_menu(ctx, msg)
     if a == "settings": return await settings_screen(msg)
+    if a == "focus": return await focus_screen(msg, aid)
+    if a == "focusmaster":
+        active = await setting("focus_master", "0") == "1"
+        await set_setting("focus_master", "0" if active else "1")
+        if active:
+            await set_setting("focus_until", "")
+            sent, remain = await flush_admin_notifications(ctx, aid)
+            await msg.reply_text(f"🔔 Focus OFF. {sent} alerts delivered; {remain} remain.")
+        await alog(aid, "focus_master", "OFF" if active else "ON")
+        return await focus_screen(msg, aid)
+    if a == "focuscat":
+        key = d[1]
+        if key not in FOCUS_CATEGORIES: return
+        old = await setting(f"focus_mute_{key}", "1") == "1"
+        await set_setting(f"focus_mute_{key}", "0" if old else "1")
+        status = "unmuted" if old else "muted"
+        await alog(aid, "focus_category", f"{key}={status}")
+        if old and await setting("focus_master", "0") == "1":
+            sent, remain = await flush_admin_notifications(ctx, aid)
+            await msg.reply_text(f"🔔 {FOCUS_CATEGORIES[key]} unmuted. {sent} delivered; {remain} remain.")
+        return await focus_screen(msg, aid)
+    if a == "focusdur":
+        mins = int(d[1])
+        await set_setting("focus_master", "1")
+        until = (datetime.now(timezone.utc)+timedelta(minutes=mins)).isoformat() if mins else ""
+        await set_setting("focus_until", until)
+        await alog(aid, "focus_duration", f"{mins} minutes" if mins else "unlimited")
+        return await focus_screen(msg, aid)
+    if a == "focusflush":
+        sent, remain = await flush_admin_notifications(ctx, aid)
+        await msg.reply_text(f"📨 Delivered {sent}; {remain} remain in queue.")
+        return await focus_screen(msg, aid)
     if a == "set":
         ud.update(stage="a_set", key=d[1])
         extra = "\n(Number likho)" if SETTING_KEYS[d[1]][1] == "num" else "\n(Plain text likho)"
