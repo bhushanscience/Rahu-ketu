@@ -184,6 +184,7 @@ LABELS = {
     "new": ("🛒 New Order", "success"), "orders": ("📦 My Orders", "primary"), "offer": ("🎁 Today's Offer", "primary"),
     "hist": ("📜 History", "primary"), "support": ("💬 Support", "danger"), "rate": ("⭐ Rate Us", "success"),
     "tip": ("💝 Tip", "success"), "contact": ("📞 Contact", "primary"), "help": ("ℹ️ Help", "primary"),
+    "spy": ("🕵️ Spy", "primary"),
     "cancel": ("❌ Cancel", "danger"), "admin": ("🛠 Admin Panel", "danger")}
 STYLES = [None, "primary", "success", "danger"]
 LBL, LBLREV, BLOCKED = {}, {}, set()
@@ -197,14 +198,14 @@ async def load_cache():
     for k, (t, st) in LABELS.items():
         text = raw.get(f"lbl:{k}", t)
         LBL[k] = {"t": text, "s": (raw.get(f"sty:{k}", st or "") or None),
-                  "h": raw.get(f"hid:{k}") == "1" and k not in ("cancel", "admin")}
+                  "h": raw.get(f"hid:{k}", "1" if k == "spy" else "0") == "1" and k not in ("cancel", "admin")}
         LBLREV[text] = k
     BLOCKED.clear()
     BLOCKED.update(r["id"] for r in await q("select id from users where blocked"))
 
 
 def main_kb(admin=False):
-    btns = [K(LBL[k]["t"], LBL[k]["s"]) for k in LABELS if k != "admin" and not LBL[k]["h"]]
+    btns = [K(LBL[k]["t"], LBL[k]["s"]) for k in LABELS if k != "admin" and (admin or not LBL[k]["h"])]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     if admin: rows.append([K(LBL["admin"]["t"], LBL["admin"]["s"])])
     return RM(rows, resize_keyboard=True, is_persistent=True, input_field_placeholder="Swiggy Palace 🍽")
@@ -246,6 +247,7 @@ HELP_ADMIN = ("🛠 <b>Admin Guide</b>\n\n<b>Order flow</b>\n"
 async def menu_router(update, ctx):
     key = LBLREV.get(update.message.text)
     if key is None or (key == "admin" and not await is_admin(update.effective_user.id)): return
+    if LBL[key]["h"] and not await is_admin(update.effective_user.id): return
     if key != "cancel": ctx.user_data.clear()
     await MENU_FUNCS[key](update, ctx)
 
@@ -518,6 +520,45 @@ async def rate(update, ctx):
     await send_review_card(update.message)
 
 
+async def spy_verify_target(target, ctx):
+    ctx.user_data.clear()
+    ctx.user_data["stage"] = "spy_contact"
+    kb = RM([[KB("📱 Share my own number", request_contact=True)]], resize_keyboard=True, one_time_keyboard=True)
+    await target.reply_text(
+        "🕵️ <b>Spy — Consent-based number check</b>\n\n"
+        "Continue karne par sirf apna Telegram phone contact share karein. "
+        "Bot confirm karega ki shared contact aapke hi Telegram account ka hai. "
+        "Kisi doosre vyakti ka number ya third-party account lookup nahi hota; number save bhi nahi kiya jayega.\n\n"
+        "Aage badhne ke liye apna contact share karein, ya Cancel dabayein.",
+        reply_markup=kb)
+
+
+async def spy_verify(update, ctx):
+    return await spy_verify_target(update.message, ctx)
+
+
+async def handle_spy_contact(update, ctx):
+    m, u = update.message, update.effective_user
+    contact = m.contact
+    if not contact:
+        return await m.reply_text("⚠️ Telegram ka Share my own number button use karein. Kisi aur ka number accept nahi hoga.")
+    if not contact.user_id or contact.user_id != u.id:
+        ctx.user_data.clear()
+        return await m.reply_text("❌ Verification nahi hui. Sirf apne Telegram account ka contact share kar sakte hain.", reply_markup=main_kb(await is_admin(u.id)))
+    digits = re.sub(r"\\D", "", contact.phone_number or "")
+    if len(digits) < 7:
+        ctx.user_data.clear()
+        return await m.reply_text("❌ Contact number verify nahi ho saka.", reply_markup=main_kb(await is_admin(u.id)))
+    masked = ("+" + digits[:2] + "•" * max(0, len(digits) - 6) + digits[-4:]) if len(digits) > 6 else "••••"
+    ctx.user_data.clear()
+    await alog(u.id, "spy_self_contact_verified", "Telegram self-contact match; number not stored") if await is_admin(u.id) else None
+    return await m.reply_text(
+        f"✅ <b>Self-number check successful</b>\\nVerified contact: <code>{esc(masked)}</code>\\n\\n"
+        "Number database mein save nahi hua. Ye check sirf Telegram contact ownership confirm karta hai; "
+        "Instagram/WhatsApp ya kisi platform par account existence check nahi karta.",
+        reply_markup=main_kb(await is_admin(u.id)))
+
+
 async def tip(update, ctx):
     kb = IM([[B(f"₹{a}", f"tip:{a}", "success") for a in (10, 20, 50)], [B("₹100", "tip:100", "success"), B("Custom", "tip:0", "primary")]])
     await update.message.reply_text("💝 <b>Tip</b> dene ke liye amount chuno (optional, bahut shukriya!)", reply_markup=kb)
@@ -686,6 +727,7 @@ async def panel_send(target):
              [B(f"❌ Rejected ({c['rej']})", "ad:list:rej", "danger"), B(f"🎫 Tickets ({tk})", "ad:tickets", "danger")],
              [B("👥 Customers", "ad:cust:0", "primary"), B("📊 Reports", "ad:reps", "primary")],
              [B("📢 Broadcast", "ad:bc", "primary"), B("🎁 Offer", "ad:offer", "primary")],
+             [B("🕵️ Spy (consent test)", "ad:spy", "primary")],
              [B("🖼 Palace QR", "ad:pqr", "primary"), B("✏️ Edit Menu", "ad:menu", "primary")],
              [B("⚙️ Settings", "ad:settings", "primary"), B("🗄 Storage", "ad:storage", "primary")],
              [B("📤 Export CSV", "ad:export", "success"), B("💾 Backup", "ad:backup", "success")],
@@ -1086,8 +1128,12 @@ async def on_msg(update: Update, ctx):
             try: oid = int(cap.split()[1])
             except (IndexError, ValueError): return await m.reply_text("Use: caption <code>/swiggyqr ORDER_ID</code>")
             return await m.reply_text(await do_swqr(ctx, oid, m.photo[-1].file_id, u.id))
+        if st == "spy_contact":
+            return await handle_spy_contact(update, ctx)
         if st and st.startswith("a_"): return await admin_stage(update, ctx, st)
         if m.reply_to_message and await admin_reply(update, ctx): return
+    if st == "spy_contact":
+        return await handle_spy_contact(update, ctx)
     if st: return await user_stage(update, ctx, st)
     t = await q("select id from tickets where user_id=$1 and status='open'", u.id, one=True)
     if t: return await forward_ticket(update, ctx, t)
@@ -1173,6 +1219,7 @@ async def admin_cb(c, ctx, d):
     if a == "export": return await send_export(msg)
     if a == "backup": return await send_backup_to(msg)
     if a == "guide": return await msg.reply_text(HELP_ADMIN)
+    if a == "spy": return await spy_verify_target(msg, ctx)
     if a == "menu": return await menu_screen(msg)
     if a == "mk": return await menu_key(msg, d[1])
     if a == "mr":
@@ -1485,7 +1532,7 @@ async def c_logs(u, c):
 
 
 MENU_FUNCS = {"new": new_order, "orders": my_orders, "offer": offer, "hist": history, "support": support, "rate": rate,
-              "tip": tip, "contact": contact, "help": help_cmd, "cancel": do_cancel, "admin": admin_panel}
+              "tip": tip, "contact": contact, "help": help_cmd, "spy": spy_verify, "cancel": do_cancel, "admin": admin_panel}
 
 
 # ---------------------------------------------------------------- RUNTIME
@@ -1540,7 +1587,7 @@ def main(serve_health=True):
     app.add_handler(MessageHandler(MenuFilter(), menu_router))
     app.add_handler(MessageHandler(filters.Document.FileExtension("json") & filters.CaptionRegex(r"^/restore"), do_restore))
     app.add_handler(CallbackQueryHandler(cb))
-    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.IMAGE) & ~filters.COMMAND, on_msg))
+    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.IMAGE | filters.CONTACT) & ~filters.COMMAND, on_msg))
     app.add_error_handler(on_error)
     app.job_queue.run_repeating(auto_deliver, interval=60, first=30)
     app.job_queue.run_repeating(maintenance, interval=3600, first=120)
