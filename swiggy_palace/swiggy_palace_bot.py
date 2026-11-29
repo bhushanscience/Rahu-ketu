@@ -1358,7 +1358,7 @@ def main():
     app.add_error_handler(on_error)
     app.job_queue.run_repeating(auto_deliver, interval=60, first=30)
     app.job_queue.run_repeating(maintenance, interval=3600, first=120)
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, stop_signals=())
 
 
 if __name__ == "__main__":
