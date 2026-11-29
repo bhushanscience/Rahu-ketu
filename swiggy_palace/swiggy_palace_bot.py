@@ -204,6 +204,8 @@ async def load_cache():
         LBL[k] = {"t": text, "s": (raw.get(f"sty:{k}", st or "") or None),
                   "h": raw.get(f"hid:{k}", "0") == "1" and k not in ("cancel", "admin")}
         LBLREV[text] = k
+        marker = {"primary": "🔵", "success": "🟢", "danger": "🔴"}.get(LBL[k]["s"], "🟣")
+        LBLREV[f"{marker} {text}"] = k
     BLOCKED.clear()
     BLOCKED.update(r["id"] for r in await q("select id from users where blocked"))
 
@@ -1108,13 +1110,21 @@ async def on_msg(update: Update, ctx):
                 return await m.reply_text("⚠️ Sahi https:// link bhejo. Request cancel karne ke liye Cancel dabao.")
             if field == "cart_link":
                 await q("update orders set cart_link=$2, cart_file=null where id=$1", oid, txt, exe=True)
+                if m.photo:
+                    if (m.photo[-1].file_size or 0) > MAX_FILE: return await m.reply_text("⚠️ Screenshot 10MB se chhota bhejo.")
+                    fid = m.photo[-1].file_id
+                    await q("update orders set cart_file=$2 where id=$1", oid, fid, exe=True)
+                    await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
+                    await ev(oid, "Customer replaced cart link and screenshot")
+                    o = await get_order(oid)
+                    await notify_admins(ctx, f"🛒 <b>Updated cart received – Order #{oid}</b>\\n{card(o)}", admin_kb(o), photo=fid)
+                    return await m.reply_text(f"✅ Naya cart link aur screenshot mil gaya. Order #{oid} admin ko bhej diya.")
                 await q("update pending_order_edits set field='cart_file', created=now() where user_id=$1", u.id, exe=True)
                 return await m.reply_text("✅ Cart link mil gaya. Ab naye cart ka screenshot bhejo, ya Skip dabao.",
                                            reply_markup=IM([[B("⏭ Skip screenshot", f"edit_skip:{oid}", "primary")]]))
             await q("update orders set address=$2 where id=$1", oid, txt, exe=True)
             await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
             await ev(oid, "Customer updated address after admin request")
-            await alog(u.id, "customer_address_update", str(oid))
             o = await get_order(oid)
             await notify_admins(ctx, f"📍 <b>Updated address received – Order #{oid}</b>\n{card(o)}", admin_kb(o))
             return await m.reply_text(f"✅ Address update ho gaya. Order #{oid} admin ko bhej diya.")
