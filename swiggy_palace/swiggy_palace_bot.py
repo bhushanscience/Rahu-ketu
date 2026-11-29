@@ -525,11 +525,14 @@ async def spy_verify_target(target, ctx):
     ctx.user_data["stage"] = "spy_contact"
     kb = RM([[KB("📱 Share my own number", request_contact=True)]], resize_keyboard=True, one_time_keyboard=True)
     await target.reply_text(
-        "🕵️ <b>Spy — Consent-based number check</b>\n\n"
-        "Continue karne par sirf apna Telegram phone contact share karein. "
-        "Bot confirm karega ki shared contact aapke hi Telegram account ka hai. "
-        "Kisi doosre vyakti ka number ya third-party account lookup nahi hota; number save bhi nahi kiya jayega.\n\n"
-        "Aage badhne ke liye apna contact share karein, ya Cancel dabayein.",
+        "🕵️ <b>Self Account Discovery</b>\n\n"
+        "Ye consent-based self-check hai. Sirf apna Telegram contact share karein; "
+        "bot verify karega ki contact aapke Telegram account se match karta hai. "
+        "Phone number database mein save nahi hoga.\n\n"
+        "⚠️ Abhi bot ke paas Instagram, WhatsApp, Meesho ya doosre platforms ke official account-verification connections configured nahi hain. "
+        "Isliye un platforms ka Registered/Not registered result abhi available nahi hai. "
+        "Koi guessed ya fabricated result nahi dikhaya jayega.\n\n"
+        "Apna contact share karke continue karein, ya Cancel dabayein.",
         reply_markup=kb)
 
 
@@ -554,9 +557,16 @@ async def handle_spy_contact(update, ctx):
     if await is_admin(u.id):
         await alog(u.id, "spy_self_contact_verified", "Telegram self-contact match; number not stored")
     return await m.reply_text(
-        f"✅ <b>Self-number check successful</b>\\nVerified contact: <code>{esc(masked)}</code>\\n\\n"
-        "Number database mein save nahi hua. Ye check sirf Telegram contact ownership confirm karta hai; "
-        "Instagram/WhatsApp ya kisi platform par account existence check nahi karta.",
+        f"🕵️ <b>Self Account Discovery Result</b>\\n\\n"
+        f"📱 Your number: <code>{esc(masked)}</code>\\n"
+        "━━━━━━━━━━━━━━━━━━\\n"
+        "🟢 Telegram — <b>Verified</b> (your shared contact matches your Telegram user)\\n"
+        "⚪ Instagram — <b>Unable to check</b> (official authorization not configured)\\n"
+        "⚪ WhatsApp — <b>Unable to check</b> (official authorization not configured)\\n"
+        "⚪ Meesho — <b>Unable to check</b> (official authorization not configured)\\n"
+        "━━━━━━━━━━━━━━━━━━\\n"
+        "✅ Number database mein save nahi hua. Sirf Telegram ownership verify hui hai; "
+        "baaki platforms ke account hone ya na hone ka koi claim nahi kiya ja raha.",
         reply_markup=main_kb(await is_admin(u.id)))
 
 
