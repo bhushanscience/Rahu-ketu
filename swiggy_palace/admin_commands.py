@@ -98,7 +98,8 @@ async def verifyproof(update:Update,context:ContextTypes.DEFAULT_TYPE):
             if approved:
                 await c.execute("UPDATE payments SET status='VERIFIED',verified_by=$2,verified_at=now() WHERE id=$1",p["payment_id"],OWNER)
                 remaining=await c.fetchval("SELECT count(*) FROM payments WHERE order_id=$1 AND required=TRUE AND status<>'VERIFIED'",p["order_id"])
-                if remaining==0: await c.execute("UPDATE orders SET status='PAID' WHERE id=$1",p["order_id"])
+                if remaining==0: await c.execute("UPDATE orders SET status='PAID',updated_at=now() WHERE id=$1",p["order_id"])
+            await c.execute("INSERT INTO notifications(user_id,order_id,message) SELECT user_id,$1,$2 FROM orders WHERE id=$1",p["order_id"],"Payment proof "+("verified." if approved else "rejected.")+" Please contact support if you need help.")
     finally: await c.close()
     await update.message.reply_text("Proof "+("verified." if approved else "rejected."))
 
