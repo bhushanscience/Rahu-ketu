@@ -337,3 +337,47 @@ async def issue_template_qr(template_id:int,body:QRIssueIn,request:Request,x_adm
               f"Payment QR for {order['order_code']} · {body.kind} · ₹{body.amount}. QR expires in {body.expiry_minutes} minutes. Submit payment proof with caption: PROOF {payment['id']} UTR (or NONE).",
               template["file_id"])
     return {"ok":True,"payment_id":payment["id"],"order_code":order["order_code"],"expires_in_minutes":body.expiry_minutes}
+
+
+class ReviewModerationIn(BaseModel):
+    approved: bool
+    note: str = Field(default="", max_length=1000)
+
+class TipUpdateIn(BaseModel):
+    status: str
+    note: str = Field(default="", max_length=1000)
+
+@router.get("/reviews")
+async def list_reviews(request:Request,approved:Optional[bool]=None,x_admin_token:Optional[str]=Header(default=None)):
+    authorize(x_admin_token); p=dbpool(request)
+    async with p.acquire() as c:
+        rows=await c.fetch("""SELECT r.*,o.order_code,u.full_name FROM reviews r JOIN orders o ON o.id=r.order_id
+          JOIN users u ON u.id=r.user_id WHERE ($1::boolean IS NULL OR r.approved=$1) ORDER BY r.created_at DESC LIMIT 200""",approved)
+    return [dict(r) for r in rows]
+
+@router.patch("/reviews/{review_id}")
+async def moderate_review(review_id:int,body:ReviewModerationIn,request:Request,x_admin_token:Optional[str]=Header(default=None)):
+    authorize(x_admin_token); p=dbpool(request)
+    async with p.acquire() as c:
+        row=await c.fetchrow("UPDATE reviews SET approved=$1,moderation_note=$2 WHERE id=$3 RETURNING id,order_id,user_id,approved",body.approved,body.note,review_id)
+        if not row: raise HTTPException(404,"Review not found")
+        await c.execute("INSERT INTO notifications(user_id,order_id,message) VALUES($1,$2,$3)",row["user_id"],row["order_id"],"Thank you. Your review has been "+("approved." if body.approved else "rejected."))
+    return dict(row)
+
+@router.get("/tips")
+async def list_tips(request:Request,status:Optional[str]=None,x_admin_token:Optional[str]=Header(default=None)):
+    authorize(x_admin_token); p=dbpool(request)
+    async with p.acquire() as c:
+        rows=await c.fetch("""SELECT t.*,u.full_name,o.order_code FROM tips t JOIN users u ON u.id=t.user_id
+          LEFT JOIN orders o ON o.id=t.order_id WHERE ($1::text IS NULL OR t.status=$1) ORDER BY t.created_at DESC LIMIT 200""",status)
+    return [dict(r) for r in rows]
+
+@router.patch("/tips/{tip_id}")
+async def update_tip(tip_id:int,body:TipUpdateIn,request:Request,x_admin_token:Optional[str]=Header(default=None)):
+    authorize(x_admin_token); p=dbpool(request)
+    if body.status not in {"PENDING","VERIFIED","REJECTED","PAID"}: raise HTTPException(400,"Invalid tip status")
+    async with p.acquire() as c:
+        row=await c.fetchrow("UPDATE tips SET status=$1 WHERE id=$2 RETURNING id,user_id,order_id,amount,status",body.status,tip_id)
+        if not row: raise HTTPException(404,"Tip request not found")
+        await c.execute("INSERT INTO notifications(user_id,order_id,message) VALUES($1,$2,$3)",row["user_id"],row["order_id"],"Tip request #"+str(tip_id)+" status: "+body.status+". "+body.note)
+    return dict(row)
