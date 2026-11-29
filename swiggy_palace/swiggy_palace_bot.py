@@ -1336,7 +1336,8 @@ async def post_init(app):
 
 
 def main():
-    if os.getenv("BOT_HEALTH_SERVER", "0") == "1":\n        threading.Thread(target=health_server, daemon=True).start()
+    if os.getenv("BOT_HEALTH_SERVER", "0") == "1":
+        threading.Thread(target=health_server, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).defaults(Defaults(parse_mode=ParseMode.HTML)).post_init(post_init).build()
     T = filters.Text
     app.add_handler(CommandHandler("start", start))
