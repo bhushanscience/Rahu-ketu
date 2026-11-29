@@ -554,8 +554,8 @@ async def support(update, ctx):
     await update.message.reply_text(
         f"🎫 <b>Ticket #{t} open ho gaya</b>\nAb apna message (text/photo) bhejo – live chat chalu hai.",
         reply_markup=IM([[B("🔒 Close ticket", "tk:close", "danger")]]))
-    await notify_admins(ctx, f"🎫 <b>New ticket #{t}</b> from {esc(u.full_name)} (<code>{u.id}</code>)", category="support",
-                        IM([[B("📂 Open ticket", f"ad:tk:{t}", "danger")]]))
+    await notify_admins(ctx, f"🎫 <b>New ticket #{t}</b> from {esc(u.full_name)} (<code>{u.id}</code>)",
+                        IM([[B("📂 Open ticket", f"ad:tk:{t}", "danger")]]), category="support")
 
 
 def stars(n):
