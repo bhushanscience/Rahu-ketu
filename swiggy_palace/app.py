@@ -2,6 +2,7 @@ import os
 import asyncpg
 import asyncio
 from workflows import router as workflows_router
+from admin_api import router as admin_router
 from db import SCHEMA, init_database
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
@@ -69,6 +70,7 @@ def require_admin(token: str | None):
         raise HTTPException(status_code=401, detail="Admin authentication required")
 
 app.include_router(workflows_router)
+app.include_router(admin_router)
 
 @app.get("/health")
 async def health():
