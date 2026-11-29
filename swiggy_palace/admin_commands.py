@@ -128,8 +128,17 @@ async def qr_upload(update:Update,context:ContextTypes.DEFAULT_TYPE):
     msg=update.message
     if not await _admin(update) or not msg.photo: return
     parts=(msg.caption or "").split()
+    if len(parts)>=3 and parts[0].upper()=="SAVEQR" and parts[1].upper() in {"SWIGGY_ORDER","SERVICE_CHARGE"}:
+        label=" ".join(parts[2:])[:100]
+        c=await connect()
+        try:
+            row=await c.fetchrow("INSERT INTO qr_templates(label,kind,file_id,enabled) VALUES($1,$2,$3,TRUE) RETURNING id",label,parts[1].upper(),msg.photo[-1].file_id)
+        finally:
+            await c.close()
+        await msg.reply_text("QR template saved. Template ID: "+str(row["id"])+". Use it in the admin dashboard.")
+        return
     if len(parts)!=4 or parts[0].upper()!="QR" or parts[2].upper() not in {"SWIGGY_ORDER","SERVICE_CHARGE"}:
-        await msg.reply_text("Admin QR upload format: send a QR photo with caption: QR ORDER_ID SWIGGY_ORDER|SERVICE_CHARGE AMOUNT")
+        await msg.reply_text("Upload a QR for an order with: QR ORDER_ID SWIGGY_ORDER|SERVICE_CHARGE AMOUNT\nOr save a reusable template with: SAVEQR SWIGGY_ORDER|SERVICE_CHARGE LABEL")
         return
     try: oid=int(parts[1]); amount=float(parts[3])
     except ValueError: await msg.reply_text("Invalid order ID/amount."); return
