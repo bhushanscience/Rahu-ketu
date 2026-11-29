@@ -1,0 +1,54 @@
+name: Migrate PostgreSQL Database
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    container: postgres:17
+
+    steps:
+      - name: Validate connection secrets
+        env:
+          OLD_URL: ${{ secrets.OLD_URL }}
+          NEW_URL: ${{ secrets.NEW_URL }}
+        run: |
+          set -euo pipefail
+          test -n "${OLD_URL:-}" || { echo "OLD_URL secret is missing"; exit 1; }
+          test -n "${NEW_URL:-}" || { echo "NEW_URL secret is missing"; exit 1; }
+
+      - name: Check database connections
+        env:
+          OLD_URL: ${{ secrets.OLD_URL }}
+          NEW_URL: ${{ secrets.NEW_URL }}
+        run: |
+          set -euo pipefail
+          psql "$OLD_URL" -v ON_ERROR_STOP=1 -c "SELECT current_database(), current_user;"
+          psql "$NEW_URL" -v ON_ERROR_STOP=1 -c "SELECT current_database(), current_user;"
+
+      - name: Dump source database
+        env:
+          OLD_URL: ${{ secrets.OLD_URL }}
+        run: |
+          set -euo pipefail
+          pg_dump "$OLD_URL" --no-owner --no-acl --format=custom --file=backup.dump
+          pg_restore --list backup.dump > /tmp/backup-contents.txt
+          test -s /tmp/backup-contents.txt
+
+      - name: Restore into Neon
+        env:
+          NEW_URL: ${{ secrets.NEW_URL }}
+        run: |
+          set -euo pipefail
+          pg_restore --dbname="$NEW_URL" --no-owner --no-acl --exit-on-error backup.dump
+
+      - name: Verify restored tables
+        env:
+          NEW_URL: ${{ secrets.NEW_URL }}
+        run: |
+          set -euo pipefail
+          psql "$NEW_URL" -v ON_ERROR_STOP=1 -c "\\dt"
