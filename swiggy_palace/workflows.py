@@ -78,13 +78,14 @@ async def create_quote(order_id: int, body: QuoteIn, request: Request, x_admin_t
     admin(x_admin_token); p=pool(request)
     async with p.acquire() as c:
         async with c.transaction():
-            o=await c.fetchrow("SELECT id,status FROM orders WHERE id=$1 FOR UPDATE",order_id)
+            o=await c.fetchrow("SELECT id,status,user_id,order_code FROM orders WHERE id=$1 FOR UPDATE",order_id)
             if not o: raise HTTPException(404,"Order not found")
             version=await c.fetchval("SELECT COALESCE(MAX(version),0)+1 FROM quotations WHERE order_id=$1",order_id)
             total=body.food_amount+body.service_charge
             q=await c.fetchrow("""INSERT INTO quotations(order_id,version,food_amount,service_charge,total,status,created_by)
                 VALUES($1,$2,$3,$4,$5,'PENDING',$6) RETURNING *""",order_id,version,body.food_amount,body.service_charge,total,0)
             await c.execute("UPDATE orders SET status='QUOTED',service_charge_required=$2,updated_at=now() WHERE id=$1",order_id,body.service_charge>0)
+            await c.execute("INSERT INTO notifications(user_id,order_id,message) VALUES($1,$2,$3)",o["user_id"],order_id,f"Quotation for {o['order_code']}: food ₹{body.food_amount}, service charge ₹{body.service_charge}, total ₹{total}. Reply /quoteaccept {order_id} to accept or /quotenegotiate {order_id} AMOUNT to counter.")
             await audit(c,0,"ADMIN","QUOTE_CREATED","ORDER",order_id,{"quotation_id":q["id"],"version":version,"message":body.message})
     return {"quotation_id":q["id"],"version":version,"food_amount":str(body.food_amount),"service_charge":str(body.service_charge),"total":str(total),"status":"PENDING"}
 
@@ -174,7 +175,7 @@ async def add_tracking(order_id:int,body:TrackIn,request:Request,x_admin_token:O
     admin(x_admin_token);p=pool(request)
     async with p.acquire() as c:
         async with c.transaction():
-            o=await c.fetchrow("SELECT * FROM orders WHERE id=$1 FOR UPDATE",order_id)
+            o=await c.fetchrow("SELECT o.*,u.id AS customer_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE OF o",order_id)
             if not o: raise HTTPException(404,"Order not found")
             pay_count=await c.fetchval("SELECT count(*) FROM payments WHERE order_id=$1 AND required=TRUE",order_id)
             unpaid=await c.fetchval("SELECT count(*) FROM payments WHERE order_id=$1 AND required=TRUE AND status<>'VERIFIED'",order_id)
@@ -182,6 +183,7 @@ async def add_tracking(order_id:int,body:TrackIn,request:Request,x_admin_token:O
             now=datetime.now(timezone.utc)
             await c.execute("UPDATE orders SET tracking_url=$2,tracking_shared_at=$3,auto_complete_due_at=$3+($4 * interval '1 minute'),status='IN_PROGRESS',updated_at=now() WHERE id=$1",order_id,str(body.url),now,AUTOCOMPLETE_MIN)
             await c.execute("INSERT INTO delivery_reminders(order_id,reminder_type,scheduled_at) VALUES($1,'45_MIN',$2) ON CONFLICT(order_id,reminder_type) DO UPDATE SET scheduled_at=EXCLUDED.scheduled_at,sent_at=NULL",order_id,now+timedelta(minutes=REMINDER_MIN))
+            await c.execute("INSERT INTO notifications(user_id,order_id,message) VALUES($1,$2,$3)",o["user_id"],order_id,"Your order is being processed. Tracking link: "+str(body.url))
     return {"ok":True,"tracking_url":str(body.url),"reminder_minutes":REMINDER_MIN,"auto_complete_minutes":AUTOCOMPLETE_MIN}
 
 @router.post("/orders/{order_id}/delivery-confirmation")
