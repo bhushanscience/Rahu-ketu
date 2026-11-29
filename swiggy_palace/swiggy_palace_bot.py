@@ -39,7 +39,7 @@ from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           MessageHandler, ContextTypes, Defaults, filters)
 
 # ----------------------------------------------------------------- CONFIG
-BOT_TOKEN = os.getenv("BOT_TOKEN") or os.environ["TELEGRAM_BOT_TOKEN"]
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 ADMIN_IDS_RAW = os.getenv("ADMIN_IDS") or os.getenv("OWNER_TELEGRAM_ID", "")
 SUPER_ADMINS = {int(x) for x in ADMIN_IDS_RAW.replace(" ", "").split(",") if x}
