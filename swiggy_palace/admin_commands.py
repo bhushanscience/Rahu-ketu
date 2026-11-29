@@ -40,9 +40,11 @@ async def quoteaccept(update:Update,context:ContextTypes.DEFAULT_TYPE):
         q=await c.fetchrow("SELECT * FROM quotations WHERE order_id=$1 ORDER BY version DESC LIMIT 1",oid)
         if not q or q["status"]!="PENDING": await update.message.reply_text("No pending quote."); return
         await c.execute("UPDATE quotations SET status='ACCEPTED' WHERE id=$1",q["id"])
-        await c.execute("UPDATE orders SET status='PAYMENT_PENDING' WHERE id=$1",oid)
+        await c.execute("UPDATE orders SET status='PAYMENT_PENDING',accepted_at=now(),updated_at=now() WHERE id=$1",oid)
     finally: await c.close()
     await update.message.reply_text("Quote accepted. Admin will issue the payment QR.")
+    if OWNER:
+        await context.bot.send_message(OWNER, "Customer accepted the quotation for order "+str(oid)+". Issue the required payment QR.")
 
 async def quotenegotiate(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if len(context.args)<2: await update.message.reply_text("Use /quotenegotiate ORDER_ID AMOUNT"); return
