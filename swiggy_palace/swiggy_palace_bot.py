@@ -702,14 +702,9 @@ async def forward_ticket(update, ctx, t):
     if not allow(u.id, "tk", 5, 60): return await m.reply_text("⏳ Thoda ruko, bahut jaldi messages aa rahe hain.")
     await q("insert into tmsgs(ticket_id,sender,text) values($1,'user',$2)", t["id"], ("[photo] " if m.photo else "") + body, exe=True)
     head = f"🎫 <b>Ticket #{t['id']}</b> – {esc(u.full_name)} (<code>{u.id}</code>)\n"
-    for aid in await admin_ids():
-        try:
-            if m.photo: s = await ctx.bot.send_photo(aid, m.photo[-1].file_id, caption=head + esc(m.caption or ""))
-            else: s = await ctx.bot.send_message(aid, head + esc(m.text or "[unsupported message]"))
-            await q("insert into msgmap(admin_id,msg_id,user_id,ticket_id) values($1,$2,$3,$4) on conflict do nothing",
-                    aid, s.message_id, u.id, t["id"], exe=True)
-        except TelegramError as e:
-            log.warning("ticket fwd fail %s", e)
+    await notify_admins(ctx, head + esc(m.caption or m.text or "[unsupported message]"),
+                        photo=m.photo[-1].file_id if m.photo else None, category="support",
+                        user_id=u.id, ticket_id=t["id"])
     await q("update tickets set unanswered=true where id=$1", t["id"], exe=True)
 
 
@@ -1025,7 +1020,7 @@ async def do_restore(update, ctx):
                 ph = ",".join(f"${i + 1}" for i in range(len(cols)))
                 await q(f"insert into {t}({','.join(cols)}) values({ph}) on conflict do nothing", *[conv(c, r[c]) for c in cols], exe=True)
                 n += 1
-        for t in ("orders", "events", "payments", "tickets", "reviews", "tips", "tmsgs"):
+        for t in ("orders", "events", "payments", "tickets", "reviews", "tips", "tmsgs", "admin_notifications"):
             await q(f"select setval(pg_get_serial_sequence('{t}','id'), (select greatest(coalesce(max(id),1),1) from {t}))", val=True)
         await load_cache()
         await m.reply_text(f"✅ Restore complete: {n} rows.")
@@ -1344,8 +1339,10 @@ async def admin_cb(c, ctx, d):
         await set_setting("focus_master", "0" if active else "1")
         if active:
             await set_setting("focus_until", "")
-            sent, remain = await flush_admin_notifications(ctx, aid)
-            await msg.reply_text(f"🔔 Focus OFF. {sent} alerts delivered; {remain} remain.")
+            results = [await flush_admin_notifications(ctx, target_id) for target_id in await admin_ids()]
+            sent = sum(x[0] for x in results)
+            remain = sum(x[1] for x in results)
+            await msg.reply_text(f"🔔 Focus OFF. {sent} alerts delivered; {remain} remain across admins.")
         await alog(aid, "focus_master", "OFF" if active else "ON")
         return await focus_screen(msg, aid)
     if a == "focuscat":
@@ -1356,8 +1353,10 @@ async def admin_cb(c, ctx, d):
         status = "unmuted" if old else "muted"
         await alog(aid, "focus_category", f"{key}={status}")
         if old and await setting("focus_master", "0") == "1":
-            sent, remain = await flush_admin_notifications(ctx, aid)
-            await msg.reply_text(f"🔔 {FOCUS_CATEGORIES[key]} unmuted. {sent} delivered; {remain} remain.")
+            results = [await flush_admin_notifications(ctx, target_id) for target_id in await admin_ids()]
+            sent = sum(x[0] for x in results)
+            remain = sum(x[1] for x in results)
+            await msg.reply_text(f"🔔 {FOCUS_CATEGORIES[key]} unmuted. {sent} delivered; {remain} remain across admins.")
         return await focus_screen(msg, aid)
     if a == "focusdur":
         mins = int(d[1])
@@ -1695,10 +1694,7 @@ async def on_error(update, ctx):
     if isinstance(ctx.error, Conflict):
         return log.warning("Polling conflict: another instance is running")
     log.exception("Unhandled error", exc_info=ctx.error)
-    for aid in SUPER_ADMINS:
-        try: await ctx.bot.send_message(aid, f"⚠️ System alert: {esc(str(ctx.error)[:300])}")
-        except TelegramError: pass
-        break
+    await notify_admins(ctx, f"⚠️ System alert: {esc(str(ctx.error)[:300])}", category="system")
 
 
 async def post_init(app):
@@ -1736,6 +1732,7 @@ def main(serve_health=True):
     app.add_error_handler(on_error)
     app.job_queue.run_repeating(auto_deliver, interval=60, first=30)
     app.job_queue.run_repeating(maintenance, interval=3600, first=120)
+    app.job_queue.run_repeating(focus_expiry_job, interval=30, first=30)
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, stop_signals=None)
 
 
