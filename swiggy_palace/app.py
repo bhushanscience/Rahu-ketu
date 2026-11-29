@@ -11,7 +11,7 @@ _bot_thread = None
 async def startup():
     global _bot_thread
     from swiggy_palace_bot import main as run_telegram_bot
-    _bot_thread = threading.Thread(target=run_telegram_bot, name="telegram-bot", daemon=True)
+    _bot_thread = threading.Thread(target=run_telegram_bot, kwargs={"serve_health": False}, name="telegram-bot", daemon=True)
     _bot_thread.start()
 
 @app.get("/", response_class=PlainTextResponse)
