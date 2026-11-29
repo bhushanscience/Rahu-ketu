@@ -747,8 +747,11 @@ async def user_stage(update, ctx, st):
                                    IM([[B("✅ Accept offer", f"ad:ctr:{oid}:{v[0]:g}", "success"),
                                         B("💰 New price", f"ad:price:{oid}", "primary")]]), category="orders")
     if st == "review":
-        await q("update reviews set text=$2 where id=$1", ctx.user_data["rid"], txt[:500], exe=True)
+        rid = ctx.user_data["rid"]
+        await q("update reviews set text=$2 where id=$1", rid, txt[:500], exe=True)
+        review = await q("select stars from reviews where id=$1", rid, one=True)
         ctx.user_data.clear()
+        await notify_admins(ctx, f"⭐ <b>New customer review</b>\nRating: {review['stars'] if review else '-'} / 5\nCustomer: <code>{u.id}</code>\n{esc(txt[:500])}", category="reviews")
         return await m.reply_text("🙏 Review ke liye shukriya!")
     if st == "tipproof":
         aid = ctx.user_data.get("tip")
@@ -1514,6 +1517,7 @@ async def mark_delivered(ctx, oid, aid=None):
     if not o or o["status"] not in ("tracking", "processing"): return
     await q("update orders set status='delivered' where id=$1", oid, exe=True); await ev(oid, "Delivered")
     if aid: await alog(aid, "delivered", str(oid))
+    else: await notify_admins(ctx, f"🚚 <b>Order #{oid} auto-marked delivered</b>", category="delivery")
     await tell(ctx, o["user_id"], f"✅ <b>Order #{oid} delivered!</b>\nEnjoy 🍽 – ⭐ Rate Us dabake feedback do.")
 
 
