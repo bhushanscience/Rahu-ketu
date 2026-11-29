@@ -33,7 +33,7 @@ async def quoteaccept(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not context.args: return
     try: oid=int(context.args[0])
     except ValueError: return
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try:
         owner=await c.fetchval("SELECT u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1",oid)
         if owner!=update.effective_user.id: await update.message.reply_text("Not your order."); return
@@ -48,7 +48,7 @@ async def quotenegotiate(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if len(context.args)<2: await update.message.reply_text("Use /quotenegotiate ORDER_ID AMOUNT"); return
     try: oid=int(context.args[0]); amount=float(context.args[1])
     except ValueError: await update.message.reply_text("Invalid amount."); return
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try:
         owner=await c.fetchval("SELECT u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1",oid)
         if owner!=update.effective_user.id: await update.message.reply_text("Not your order."); return
@@ -65,7 +65,7 @@ async def reject(update:Update,context:ContextTypes.DEFAULT_TYPE):
     try: oid=int(context.args[0])
     except ValueError: return
     reason=" ".join(context.args[1:]) or "No reason supplied"
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try:
         row=await c.fetchrow("UPDATE orders SET status='REJECTED',rejection_reason=$2 WHERE id=$1 RETURNING order_code,user_id",oid,reason)
         if row: uid=await c.fetchval("SELECT telegram_id FROM users WHERE id=$1",row["user_id"])
@@ -76,7 +76,7 @@ async def reject(update:Update,context:ContextTypes.DEFAULT_TYPE):
 
 async def proofs(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if not await _admin(update): return
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try: rows=await c.fetch("SELECT pp.id,pp.utr,p.order_id,p.kind,p.amount FROM payment_proofs pp JOIN payments p ON p.id=pp.payment_id WHERE pp.status='SUBMITTED' ORDER BY pp.id")
     finally: await c.close()
     await update.message.reply_text("\n".join("Proof "+str(x["id"])+" | Order "+str(x["order_id"])+" | "+x["kind"]+" ₹"+str(x["amount"])+" | UTR "+str(x["utr"] or "-") for x in rows) or "No pending proofs.")
@@ -87,7 +87,7 @@ async def verifyproof(update:Update,context:ContextTypes.DEFAULT_TYPE):
     try: pid=int(context.args[0])
     except ValueError: return
     approved=context.args[1].lower() in {"yes","y","approve"}
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try:
         async with c.transaction():
             p=await c.fetchrow("SELECT pp.*,pay.id payment_id,pay.order_id FROM payment_proofs pp JOIN payments pay ON pay.id=pp.payment_id WHERE pp.id=$1 FOR UPDATE OF pp,pay",pid)
@@ -107,7 +107,7 @@ async def track(update:Update,context:ContextTypes.DEFAULT_TYPE):
     except ValueError: return
     url=context.args[1]
     if not url.startswith("https://"): await update.message.reply_text("Use HTTPS tracking link."); return
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try:
         async with c.transaction():
             o=await c.fetchrow("SELECT o.*,u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE",oid)
@@ -132,7 +132,7 @@ async def qr_upload(update:Update,context:ContextTypes.DEFAULT_TYPE):
     except ValueError: await msg.reply_text("Invalid order ID/amount."); return
     if amount<=0: await msg.reply_text("Amount must be greater than zero."); return
     kind=parts[2].upper()
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try:
         async with c.transaction():
             order=await c.fetchrow("SELECT o.id,o.order_code,u.telegram_id,o.service_charge_required FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE",oid)
@@ -161,7 +161,7 @@ async def payment_proof_photo(update:Update,context:ContextTypes.DEFAULT_TYPE):
     except ValueError: await msg.reply_text("Invalid payment ID."); return
     utr=parts[2] if len(parts)>2 else None
     if utr and utr.upper()=="NONE": utr=None
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try:
         pay=await c.fetchrow("SELECT pay.*,o.user_id,u.telegram_id FROM payments pay JOIN orders o ON o.id=pay.order_id JOIN users u ON u.id=o.user_id WHERE pay.id=$1",pid)
         if not pay or pay["telegram_id"]!=msg.from_user.id: await msg.reply_text("Payment not found for your account."); return
