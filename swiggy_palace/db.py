@@ -19,8 +19,10 @@ async def init_database():
         await conn.execute(f'SET search_path TO {SCHEMA}')
         base = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         migration = (Path(__file__).parent / "migrations" / "002_complete_workflows.sql").read_text(encoding="utf-8")
+        migration_003 = (Path(__file__).parent / "migrations" / "003_admin_complete.sql").read_text(encoding="utf-8")
         await conn.execute(base)
         await conn.execute(migration)
+        await conn.execute(migration_003)
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version TEXT")
         await conn.execute("SELECT pg_advisory_unlock(781204119)")
     finally:
