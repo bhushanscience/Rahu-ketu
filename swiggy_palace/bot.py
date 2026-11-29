@@ -227,8 +227,8 @@ async def dispatch_notifications(context: ContextTypes.DEFAULT_TYPE):
     finally:
         await conn.close()
 
-def main():
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+def build_application():
+    app = Application.builder().token(TOKEN).build()
     order_flow = ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^🛒 Place Order$"), place_order)],
         states={
@@ -261,6 +261,28 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_chat))
     if app.job_queue:
         app.job_queue.run_repeating(dispatch_notifications, interval=15, first=10)
+    return app
+
+async def start_embedded_bot():
+    telegram_app = build_application()
+    await telegram_app.initialize()
+    await post_init(telegram_app)
+    await telegram_app.start()
+    if telegram_app.updater is None:
+        raise RuntimeError("Telegram updater is unavailable")
+    await telegram_app.updater.start_polling(drop_pending_updates=False)
+    log.info("Doremoon Swiggy Telegram polling started")
+    return telegram_app
+
+async def stop_embedded_bot(telegram_app):
+    if telegram_app.updater and telegram_app.updater.running:
+        await telegram_app.updater.stop()
+    if telegram_app.running:
+        await telegram_app.stop()
+    await telegram_app.shutdown()
+
+def main():
+    app = build_application()
     app.run_polling(drop_pending_updates=False)
 
 if __name__ == "__main__":
