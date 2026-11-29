@@ -1,9 +1,9 @@
 import os
 import asyncpg
+from db import connect
 from telegram import Update
 from telegram.ext import ContextTypes
 
-DB=os.environ["DATABASE_URL"]
 OWNER=int(os.environ.get("OWNER_TELEGRAM_ID","0"))
 
 async def _admin(update):
@@ -16,7 +16,7 @@ async def quote(update:Update,context:ContextTypes.DEFAULT_TYPE):
     try: oid=int(context.args[0]); food=float(context.args[1]); fee=float(context.args[2])
     except ValueError: await update.message.reply_text("Invalid numbers."); return
     if food<0 or fee<0: await update.message.reply_text("Amounts cannot be negative."); return
-    c=await asyncpg.connect(DB)
+    c=await connect()
     try:
         async with c.transaction():
             o=await c.fetchrow("SELECT o.order_code,o.id,u.telegram_id,u.full_name FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE",oid)
