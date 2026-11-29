@@ -1,4 +1,4 @@
-# Swiggy Palace
+# Doremoon Swiggy
 
 Manual Swiggy-order coordination service, isolated under `swiggy_palace/`. Existing repository projects are preserved.
 
@@ -10,7 +10,8 @@ Manual Swiggy-order coordination service, isolated under `swiggy_palace/`. Exist
 - Render blueprint for a separate web service and a single Telegram worker.
 
 ## Setup
-1. Create PostgreSQL and run `psql "$DATABASE_URL" -f schema.sql`, then `psql "$DATABASE_URL" -f migrations/002_complete_workflows.sql` from this directory.
+1. Set `DATABASE_URL` to the existing PostgreSQL connection. The application creates and uses its own `doremoon_swiggy` schema; it does not drop or modify tables in the existing `public` schema.
+2. The Telegram worker and dashboard run the idempotent schema bootstrap from `db.py` on startup.
 2. Copy the keys in `.env.example` into Render environment settings. Set a strong random `ADMIN_API_TOKEN`.
 3. Deploy using this directory's `render.yaml`; add `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`, `OWNER_TELEGRAM_ID`, and dashboard token as required.
 4. Keep exactly one Telegram polling worker active to avoid Telegram getUpdates conflicts.
