@@ -274,11 +274,15 @@ async def post_init(app: Application):
 async def dispatch_notifications(context: ContextTypes.DEFAULT_TYPE):
     conn=await db()
     try:
-        rows=await conn.fetch("SELECT n.id,n.order_id,n.message,u.telegram_id FROM notifications n JOIN users u ON u.id=n.user_id WHERE n.sent_at IS NULL ORDER BY n.id LIMIT 30")
+        rows=await conn.fetch("SELECT n.id,n.order_id,n.message,n.file_id,n.message_type,u.telegram_id FROM notifications n JOIN users u ON u.id=n.user_id WHERE n.sent_at IS NULL ORDER BY n.id LIMIT 30")
         for row in rows:
             try:
                 prefix = ("Order " + str(row["order_id"]) + ": ") if row["order_id"] else ""
-                await context.bot.send_message(row["telegram_id"], prefix + row["message"], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Delivered ✅", callback_data="delivery:delivered:" + str(row["order_id"])), InlineKeyboardButton("Problem ❌", callback_data="delivery:problem:" + str(row["order_id"]))]]) if row["order_id"] and "Delivery reminder" in row["message"] else None)
+                markup = InlineKeyboardMarkup([[InlineKeyboardButton("Delivered ✅", callback_data="delivery:delivered:" + str(row["order_id"])), InlineKeyboardButton("Problem ❌", callback_data="delivery:problem:" + str(row["order_id"]))]]) if row["order_id"] and "Delivery reminder" in row["message"] else None
+                if row["file_id"] and row["message_type"] == "PHOTO":
+                    await context.bot.send_photo(row["telegram_id"], row["file_id"], caption=prefix + row["message"], reply_markup=markup)
+                else:
+                    await context.bot.send_message(row["telegram_id"], prefix + row["message"], reply_markup=markup)
                 await conn.execute("UPDATE notifications SET sent_at=now() WHERE id=$1",row["id"])
             except Exception:
                 log.exception("Could not deliver notification %s",row["id"])
