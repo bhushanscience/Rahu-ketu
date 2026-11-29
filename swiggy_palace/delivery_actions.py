@@ -1,4 +1,5 @@
 import asyncpg
+from db import connect
 from telegram import Update
 from telegram.ext import ContextTypes
 
@@ -11,7 +12,7 @@ async def delivery_callback(update:Update,context:ContextTypes.DEFAULT_TYPE):
     except Exception:
         return
     result="DELIVERED" if choice=="delivered" else "PROBLEM"
-    c=await asyncpg.connect(__import__("os").environ["DATABASE_URL"])
+    c=await connect()
     try:
         async with c.transaction():
             row=await c.fetchrow("SELECT o.id,o.order_code,u.id user_id,u.telegram_id FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1 FOR UPDATE",oid)
