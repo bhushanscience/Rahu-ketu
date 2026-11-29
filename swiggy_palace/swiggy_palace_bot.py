@@ -551,7 +551,8 @@ async def handle_spy_contact(update, ctx):
         return await m.reply_text("❌ Contact number verify nahi ho saka.", reply_markup=main_kb(await is_admin(u.id)))
     masked = ("+" + digits[:2] + "•" * max(0, len(digits) - 6) + digits[-4:]) if len(digits) > 6 else "••••"
     ctx.user_data.clear()
-    await alog(u.id, "spy_self_contact_verified", "Telegram self-contact match; number not stored") if await is_admin(u.id) else None
+    if await is_admin(u.id):
+        await alog(u.id, "spy_self_contact_verified", "Telegram self-contact match; number not stored")
     return await m.reply_text(
         f"✅ <b>Self-number check successful</b>\\nVerified contact: <code>{esc(masked)}</code>\\n\\n"
         "Number database mein save nahi hua. Ye check sirf Telegram contact ownership confirm karta hai; "
