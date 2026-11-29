@@ -87,6 +87,8 @@ create table if not exists orders(id serial primary key, user_id bigint, address
   qty int default 1, notes text, status text default 'pending', price double precision, charge double precision default 0,
   swiggy_qr text, tracking text, priority int default 0, assigned bigint, cancel_req boolean default false,
   created timestamptz default now(), updated timestamptz default now(), track_at timestamptz);
+create table if not exists pending_order_edits(user_id bigint primary key, order_id int not null, field text not null,
+  created timestamptz default now());
 create table if not exists events(id serial primary key, order_id int, text text, created timestamptz default now());
 create table if not exists payments(id serial primary key, order_id int, stage int, kind text, file_id text, file_uid text,
   utr text, state text default 'pending', created timestamptz default now());
@@ -177,7 +179,10 @@ def B(text, data, style=None):
 
 
 def K(text, style=None):
-    return KB(text)
+    # Telegram ReplyKeyboard buttons cannot have native background colours.
+    # Use clear colour markers while retaining the persistent bottom keyboard.
+    marker = {"primary": "🔵", "success": "🟢", "danger": "🔴"}.get(style, "🟣")
+    return KB(f"{marker} {text}")
 
 
 LABELS = {
@@ -253,10 +258,11 @@ async def menu_router(update, ctx):
 
 async def do_cancel(update, ctx):
     had = ctx.user_data.get("stage")
+    pending = await q("delete from pending_order_edits where user_id=$1 returning order_id", update.effective_user.id, val=True)
     ctx.user_data.clear()
     t = await q("select id from tickets where user_id=$1 and status='open'", update.effective_user.id, val=True)
     kb = IM([[B("🔒 Close ticket", "tk:close", "danger")]]) if t else None
-    await update.message.reply_text("❌ Cancel ho gaya. Menu se dobara chuno 👇" if had else "ℹ️ Abhi kuch pending nahi tha.",
+    await update.message.reply_text("❌ Cancel ho gaya. Menu se dobara chuno 👇" if (had or pending) else "ℹ️ Abhi kuch pending nahi tha.",
                                     reply_markup=kb)
 
 
@@ -326,6 +332,7 @@ def admin_kb(o):
     r.append([B("📝 Note", f"ad:note:{i}", "primary"), B("💬 Message user", f"ad:msg:{i}", "primary")])
     r.append([B("🔼 Priority", f"ad:prio:{i}", "primary"), B("📜 History", f"ad:hist:{i}", "primary")])
     r.append([B("✏️ Edit", f"ad:edit:{i}", "primary"), B("👤 Assign", f"ad:asg:{i}", "primary")])
+    r.append([B("📍 Request address", f"ad:reqaddr:{i}", "primary"), B("🛒 Request new cart", f"ad:reqcart:{i}", "success")])
     r.append([B("🗑 Delete", f"ad:del:{i}", "danger")])
     return IM(r)
 
@@ -827,7 +834,7 @@ async def cust_view(target, uid):
 
 
 # ---- storage / retention / backup / restore
-BACKUP_TABLES = ("users", "admins", "settings", "orders", "events", "payments", "tickets", "reviews", "tips", "archive", "tmsgs")
+BACKUP_TABLES = ("users", "admins", "settings", "orders", "events", "payments", "tickets", "reviews", "tips", "archive", "tmsgs", "pending_order_edits")
 TS_COLS = {"created", "updated", "track_at", "closed_at"}
 FINISHED = "('delivered','rejected','cancelled','refunded')"
 
@@ -849,6 +856,7 @@ async def purge(days):
     await q("delete from msgmap where ticket_id in (select id from tickets where status='closed' and closed_at < now() - make_interval(days => $1))", days, exe=True)
     await q("delete from tmsgs where ticket_id in (select id from tickets where status='closed' and closed_at < now() - make_interval(days => $1))", days, exe=True)
     await q("delete from tickets where status='closed' and closed_at < now() - make_interval(days => $1)", days, exe=True)
+    await q("delete from pending_order_edits p where not exists(select 1 from orders o where o.id=p.order_id)", exe=True)
 
 
 async def storage_screen(target):
@@ -1091,6 +1099,35 @@ async def on_msg(update: Update, ctx):
             return await m.reply_text(await do_swqr(ctx, oid, m.photo[-1].file_id, u.id))
         if st and st.startswith("a_"): return await admin_stage(update, ctx, st)
         if m.reply_to_message and await admin_reply(update, ctx): return
+    pending = await q("select * from pending_order_edits where user_id=$1", u.id, one=True)
+    if pending:
+        oid, field = pending["order_id"], pending["field"]
+        txt = (m.text or m.caption or "").strip()
+        if field in ("address", "cart_link"):
+            if not URL_RE.match(txt):
+                return await m.reply_text("⚠️ Sahi https:// link bhejo. Request cancel karne ke liye Cancel dabao.")
+            if field == "cart_link":
+                await q("update orders set cart_link=$2, cart_file=null where id=$1", oid, txt, exe=True)
+                await q("update pending_order_edits set field='cart_file', created=now() where user_id=$1", u.id, exe=True)
+                return await m.reply_text("✅ Cart link mil gaya. Ab naye cart ka screenshot bhejo, ya Skip dabao.",
+                                           reply_markup=IM([[B("⏭ Skip screenshot", f"edit_skip:{oid}", "primary")]]))
+            await q("update orders set address=$2 where id=$1", oid, txt, exe=True)
+            await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
+            await ev(oid, "Customer updated address after admin request")
+            await alog(u.id, "customer_address_update", str(oid))
+            o = await get_order(oid)
+            await notify_admins(ctx, f"📍 <b>Updated address received – Order #{oid}</b>\n{card(o)}", admin_kb(o))
+            return await m.reply_text(f"✅ Address update ho gaya. Order #{oid} admin ko bhej diya.")
+        if field == "cart_file":
+            if not m.photo: return await m.reply_text("📸 Naye cart ka screenshot photo ke roop mein bhejo, ya Skip dabao.")
+            if (m.photo[-1].file_size or 0) > MAX_FILE: return await m.reply_text("⚠️ Screenshot 10MB se chhota bhejo.")
+            fid = m.photo[-1].file_id
+            await q("update orders set cart_file=$2 where id=$1", oid, fid, exe=True)
+            await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
+            await ev(oid, "Customer replaced cart link and screenshot")
+            o = await get_order(oid)
+            await notify_admins(ctx, f"🛒 <b>Updated cart received – Order #{oid}</b>\n{card(o)}", admin_kb(o), photo=fid)
+            return await m.reply_text(f"✅ Naya cart screenshot mil gaya. Order #{oid} admin ko bhej diya.")
     if st: return await user_stage(update, ctx, st)
     t = await q("select id from tickets where user_id=$1 and status='open'", u.id, one=True)
     if t: return await forward_ticket(update, ctx, t)
@@ -1114,6 +1151,13 @@ async def cb(update: Update, ctx):
     if k == "skip":
         ctx.user_data["stage"] = "qty"
         return await msg.reply_text("🔢 <b>Step 4/4</b> – Quantity / bulk (number, 1-500)?")
+    if k == "edit_skip":
+        pending = await q("select order_id, field from pending_order_edits where user_id=$1", u.id, one=True)
+        if not pending or pending["order_id"] != int(d[1]) or pending["field"] != "cart_file": return
+        await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
+        await ev(int(d[1]), "Customer skipped replacement cart screenshot")
+        await notify_admins(ctx, f"ℹ️ Order #{d[1]}: customer ne updated cart screenshot skip kiya.")
+        return await msg.reply_text("ℹ️ Screenshot skip ho gaya. Admin ko update mil gaya.")
     if k == "rate":
         rid = await q("insert into reviews(user_id,stars,verified) values($1,$2,exists(select 1 from orders where user_id=$1 and status='delivered')) "
                       "on conflict (user_id) do update set stars=$2, created=now(), verified=reviews.verified or excluded.verified "
@@ -1289,8 +1333,18 @@ async def admin_cb(c, ctx, d):
     if a == "prio":
         await q("update orders set priority=(priority+1)%4 where id=$1", oid, exe=True)
         return await msg.reply_text(f"🔼 Priority updated (0-3).")
+    if a == "reqaddr":
+        await q("insert into pending_order_edits(user_id,order_id,field) values($1,$2,'address') on conflict(user_id) do update set order_id=$2,field='address',created=now()", o["user_id"], oid, exe=True)
+        await tell(ctx, o["user_id"], f"📍 <b>Order #{oid}: Address correction needed</b>\nAdmin ne address dobara manga hai. Apna sahi Swiggy address link (https://...) isi chat mein bhejo. Cancel dabakar request rok sakte ho.")
+        await alog(aid, "request_address", str(oid))
+        return await msg.reply_text("📍 Customer se updated address link maang liya.")
+    if a == "reqcart":
+        await q("insert into pending_order_edits(user_id,order_id,field) values($1,$2,'cart_link') on conflict(user_id) do update set order_id=$2,field='cart_link',created=now()", o["user_id"], oid, exe=True)
+        await tell(ctx, o["user_id"], f"🛒 <b>Order #{oid}: Updated cart needed</b>\nSahi Swiggy cart link bhejo. Uske baad naye cart ka screenshot bhi bhejna (ya Skip dabana). Cancel dabakar request rok sakte ho.")
+        await alog(aid, "request_cart", str(oid))
+        return await msg.reply_text("🛒 Customer se new cart link aur screenshot maang liya.")
     if a == "edit":
-        return await msg.reply_text("✏️ Kya edit karna hai?", reply_markup=IM([[B("📍 Address", f"ad:ef:{oid}:address", "primary"),
+        return await msg.reply_text("✏️ Admin khud kya edit kare? Customer se fresh details maangne ke liye Request address / Request new cart buttons use karo.", reply_markup=IM([[B("📍 Address", f"ad:ef:{oid}:address", "primary"),
                                                                            B("🛒 Cart link", f"ad:ef:{oid}:cart_link", "primary")],
                                                                           [B("🔢 Quantity", f"ad:ef:{oid}:qty", "primary")]]))
     if a == "ef" and d[2] in ("address", "cart_link", "qty"):
