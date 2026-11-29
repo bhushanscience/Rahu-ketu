@@ -9,7 +9,7 @@ permissions:
 jobs:
   migrate:
     runs-on: ubuntu-latest
-    container: postgres:17
+    container: postgres:18
 
     steps:
       - name: Validate connection secrets
@@ -27,8 +27,8 @@ jobs:
           NEW_URL: ${{ secrets.NEW_URL }}
         run: |
           set -euo pipefail
-          psql "$OLD_URL" -v ON_ERROR_STOP=1 -c "SELECT current_database(), current_user;"
-          psql "$NEW_URL" -v ON_ERROR_STOP=1 -c "SELECT current_database(), current_user;"
+          psql "$OLD_URL" -v ON_ERROR_STOP=1 -c "SELECT version(), current_database(), current_user;"
+          psql "$NEW_URL" -v ON_ERROR_STOP=1 -c "SELECT version(), current_database(), current_user;"
 
       - name: Dump source database
         env:
