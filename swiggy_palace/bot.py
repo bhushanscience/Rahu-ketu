@@ -2,6 +2,7 @@ import os
 import logging
 from urllib.parse import urlparse
 import asyncpg
+from db import connect, init_database
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, CallbackQueryHandler, filters
 from delivery_actions import delivery_callback
@@ -9,7 +10,6 @@ from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, re
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("swiggy-palace")
-DATABASE_URL = os.environ["DATABASE_URL"]
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 OWNER_ID = int(os.environ.get("OWNER_TELEGRAM_ID", "0"))
 TERMS_VERSION = os.environ.get("TERMS_VERSION", "1")
@@ -25,7 +25,7 @@ MENU = [
 KEYBOARD = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_field_placeholder="Choose an option…")
 
 async def db():
-    return await asyncpg.connect(DATABASE_URL)
+    return await connect()
 
 async def ensure_user(update: Update):
     u = update.effective_user
@@ -48,7 +48,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Your account is currently restricted. Contact support for help.", reply_markup=KEYBOARD)
         return ConversationHandler.END
     await update.message.reply_text(
-        "Welcome to Swiggy Palace!\nSend your Swiggy cart and delivery-address links to request a manual order quote.\n\nPlease use the permanent menu below.",
+        "Welcome to Doremoon Swiggy!\nSend your Swiggy cart and delivery-address links to request a manual order quote.\n\nPlease use the permanent menu below.",
         reply_markup=KEYBOARD
     )
     return ConversationHandler.END
@@ -206,12 +206,13 @@ async def admin_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(f"{r['order_code']} | {r['full_name']} | {r['status']}" for r in rows) or "No orders yet.")
 
 async def post_init(app: Application):
+    await init_database()
     conn = await db()
     try:
         await conn.execute("SELECT 1")
     finally:
         await conn.close()
-    log.info("Swiggy Palace Telegram worker ready")
+    log.info("Doremoon Swiggy Telegram worker ready")
 
 async def dispatch_notifications(context: ContextTypes.DEFAULT_TYPE):
     conn=await db()
