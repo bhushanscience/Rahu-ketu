@@ -271,6 +271,28 @@ async def post_init(app: Application):
         await conn.close()
     log.info("Doremoon Swiggy Telegram worker ready")
 
+
+async def process_delivery_schedule(context: ContextTypes.DEFAULT_TYPE):
+    conn = await db()
+    try:
+        async with conn.transaction():
+            await conn.execute("""INSERT INTO notifications(user_id,order_id,message)
+                SELECT o.user_id,o.id,'Delivery reminder: please confirm Delivered or report a Problem.'
+                FROM orders o JOIN delivery_reminders d ON d.order_id=o.id
+                WHERE d.reminder_type='45_MIN' AND d.sent_at IS NULL AND d.scheduled_at<=now()
+                  AND o.status='IN_PROGRESS'
+                  AND NOT EXISTS(SELECT 1 FROM support_tickets t WHERE t.user_id=o.user_id AND t.status='OPEN')
+                ON CONFLICT DO NOTHING""")
+            await conn.execute("UPDATE delivery_reminders SET sent_at=now() WHERE reminder_type='45_MIN' AND sent_at IS NULL AND scheduled_at<=now()")
+            await conn.execute("""UPDATE orders o SET status='AUTO_COMPLETED',completion_type='AUTO_COMPLETED',
+                completed_at=now(),auto_complete_due_at=NULL,updated_at=now()
+                WHERE o.status='IN_PROGRESS' AND o.auto_complete_due_at<=now() AND o.dispute_open=FALSE
+                  AND NOT EXISTS(SELECT 1 FROM support_tickets t WHERE t.user_id=o.user_id AND t.status='OPEN')""")
+    except Exception:
+        log.exception("Delivery scheduler job failed")
+    finally:
+        await conn.close()
+
 async def dispatch_notifications(context: ContextTypes.DEFAULT_TYPE):
     conn=await db()
     try:
@@ -339,6 +361,7 @@ def build_application():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_chat))
     if app.job_queue:
         app.job_queue.run_repeating(dispatch_notifications, interval=15, first=10)
+        app.job_queue.run_repeating(process_delivery_schedule, interval=30, first=15)
     return app
 
 async def start_embedded_bot():
