@@ -66,7 +66,7 @@ async def place_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ADDRESS
 
 def valid_link(value: str) -> bool:
-    return value.startswith(("https://", "http://")) and len(value) <= 2000
+    return value.startswith("https://") and len(value) <= 2000
 
 async def got_address(update: Update, context: ContextTypes.DEFAULT_TYPE):
     value = update.message.text.strip()
