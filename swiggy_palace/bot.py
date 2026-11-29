@@ -267,10 +267,10 @@ async def start_embedded_bot():
     telegram_app = build_application()
     await telegram_app.initialize()
     await post_init(telegram_app)
-    await telegram_app.start()
     if telegram_app.updater is None:
         raise RuntimeError("Telegram updater is unavailable")
     await telegram_app.updater.start_polling(drop_pending_updates=False)
+    await telegram_app.start()
     log.info("Doremoon Swiggy Telegram polling started")
     return telegram_app
 
