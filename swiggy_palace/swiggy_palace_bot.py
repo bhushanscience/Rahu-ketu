@@ -54,6 +54,7 @@ MAX_FILE = 10 * 1024 * 1024
 IST = timezone(timedelta(hours=5, minutes=30))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # Prevent Telegram token-bearing request URLs in logs.
 log = logging.getLogger("palace")
 esc = html.escape
 URL_RE = re.compile(r"^https?://\S{5,500}$")
