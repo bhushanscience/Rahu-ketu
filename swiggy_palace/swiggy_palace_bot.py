@@ -184,7 +184,6 @@ LABELS = {
     "new": ("🛒 New Order", "success"), "orders": ("📦 My Orders", "primary"), "offer": ("🎁 Today's Offer", "primary"),
     "hist": ("📜 History", "primary"), "support": ("💬 Support", "danger"), "rate": ("⭐ Rate Us", "success"),
     "tip": ("💝 Tip", "success"), "contact": ("📞 Contact", "primary"), "help": ("ℹ️ Help", "primary"),
-    "spy": ("🕵️ Spy", "primary"),
     "cancel": ("❌ Cancel", "danger"), "admin": ("🛠 Admin Panel", "danger")}
 STYLES = [None, "primary", "success", "danger"]
 LBL, LBLREV, BLOCKED = {}, {}, set()
@@ -198,7 +197,7 @@ async def load_cache():
     for k, (t, st) in LABELS.items():
         text = raw.get(f"lbl:{k}", t)
         LBL[k] = {"t": text, "s": (raw.get(f"sty:{k}", st or "") or None),
-                  "h": raw.get(f"hid:{k}", "1" if k == "spy" else "0") == "1" and k not in ("cancel", "admin")}
+                  "h": raw.get(f"hid:{k}", "0") == "1" and k not in ("cancel", "admin")}
         LBLREV[text] = k
     BLOCKED.clear()
     BLOCKED.update(r["id"] for r in await q("select id from users where blocked"))
@@ -520,54 +519,6 @@ async def rate(update, ctx):
     await send_review_card(update.message)
 
 
-async def spy_verify_target(target, ctx):
-    ctx.user_data.clear()
-    ctx.user_data["stage"] = "spy_contact"
-    kb = RM([[KB("📱 Share my own number", request_contact=True)]], resize_keyboard=True, one_time_keyboard=True)
-    await target.reply_text(
-        "🕵️ <b>Self Account Discovery</b>\n\n"
-        "Ye consent-based self-check hai. Sirf apna Telegram contact share karein; "
-        "bot verify karega ki contact aapke Telegram account se match karta hai. "
-        "Phone number database mein save nahi hoga.\n\n"
-        "⚠️ Abhi bot ke paas Instagram, WhatsApp, Meesho ya doosre platforms ke official account-verification connections configured nahi hain. "
-        "Isliye un platforms ka Registered/Not registered result abhi available nahi hai. "
-        "Koi guessed ya fabricated result nahi dikhaya jayega.\n\n"
-        "Apna contact share karke continue karein, ya Cancel dabayein.",
-        reply_markup=kb)
-
-
-async def spy_verify(update, ctx):
-    return await spy_verify_target(update.message, ctx)
-
-
-async def handle_spy_contact(update, ctx):
-    m, u = update.message, update.effective_user
-    contact = m.contact
-    if not contact:
-        return await m.reply_text("⚠️ Telegram ka Share my own number button use karein. Kisi aur ka number accept nahi hoga.")
-    if not contact.user_id or contact.user_id != u.id:
-        ctx.user_data.clear()
-        return await m.reply_text("❌ Verification nahi hui. Sirf apne Telegram account ka contact share kar sakte hain.", reply_markup=main_kb(await is_admin(u.id)))
-    digits = re.sub(r"\\D", "", contact.phone_number or "")
-    if len(digits) < 7:
-        ctx.user_data.clear()
-        return await m.reply_text("❌ Contact number verify nahi ho saka.", reply_markup=main_kb(await is_admin(u.id)))
-    masked = ("+" + digits[:2] + "•" * max(0, len(digits) - 6) + digits[-4:]) if len(digits) > 6 else "••••"
-    ctx.user_data.clear()
-    if await is_admin(u.id):
-        await alog(u.id, "spy_self_contact_verified", "Telegram self-contact match; number not stored")
-    return await m.reply_text(
-        f"🕵️ <b>Self Account Discovery Result</b>\\n\\n"
-        f"📱 Your number: <code>{esc(masked)}</code>\\n"
-        "━━━━━━━━━━━━━━━━━━\\n"
-        "🟢 Telegram — <b>Verified</b> (your shared contact matches your Telegram user)\\n"
-        "⚪ Instagram — <b>Unable to check</b> (official authorization not configured)\\n"
-        "⚪ WhatsApp — <b>Unable to check</b> (official authorization not configured)\\n"
-        "⚪ Meesho — <b>Unable to check</b> (official authorization not configured)\\n"
-        "━━━━━━━━━━━━━━━━━━\\n"
-        "✅ Number database mein save nahi hua. Sirf Telegram ownership verify hui hai; "
-        "baaki platforms ke account hone ya na hone ka koi claim nahi kiya ja raha.",
-        reply_markup=main_kb(await is_admin(u.id)))
 
 
 async def tip(update, ctx):
@@ -738,7 +689,6 @@ async def panel_send(target):
              [B(f"❌ Rejected ({c['rej']})", "ad:list:rej", "danger"), B(f"🎫 Tickets ({tk})", "ad:tickets", "danger")],
              [B("👥 Customers", "ad:cust:0", "primary"), B("📊 Reports", "ad:reps", "primary")],
              [B("📢 Broadcast", "ad:bc", "primary"), B("🎁 Offer", "ad:offer", "primary")],
-             [B("🕵️ Spy (consent test)", "ad:spy", "primary")],
              [B("🖼 Palace QR", "ad:pqr", "primary"), B("✏️ Edit Menu", "ad:menu", "primary")],
              [B("⚙️ Settings", "ad:settings", "primary"), B("🗄 Storage", "ad:storage", "primary")],
              [B("📤 Export CSV", "ad:export", "success"), B("💾 Backup", "ad:backup", "success")],
@@ -1139,12 +1089,8 @@ async def on_msg(update: Update, ctx):
             try: oid = int(cap.split()[1])
             except (IndexError, ValueError): return await m.reply_text("Use: caption <code>/swiggyqr ORDER_ID</code>")
             return await m.reply_text(await do_swqr(ctx, oid, m.photo[-1].file_id, u.id))
-        if st == "spy_contact":
-            return await handle_spy_contact(update, ctx)
         if st and st.startswith("a_"): return await admin_stage(update, ctx, st)
         if m.reply_to_message and await admin_reply(update, ctx): return
-    if st == "spy_contact":
-        return await handle_spy_contact(update, ctx)
     if st: return await user_stage(update, ctx, st)
     t = await q("select id from tickets where user_id=$1 and status='open'", u.id, one=True)
     if t: return await forward_ticket(update, ctx, t)
@@ -1230,7 +1176,6 @@ async def admin_cb(c, ctx, d):
     if a == "export": return await send_export(msg)
     if a == "backup": return await send_backup_to(msg)
     if a == "guide": return await msg.reply_text(HELP_ADMIN)
-    if a == "spy": return await spy_verify_target(msg, ctx)
     if a == "menu": return await menu_screen(msg)
     if a == "mk": return await menu_key(msg, d[1])
     if a == "mr":
@@ -1543,7 +1488,7 @@ async def c_logs(u, c):
 
 
 MENU_FUNCS = {"new": new_order, "orders": my_orders, "offer": offer, "hist": history, "support": support, "rate": rate,
-              "tip": tip, "contact": contact, "help": help_cmd, "spy": spy_verify, "cancel": do_cancel, "admin": admin_panel}
+              "tip": tip, "contact": contact, "help": help_cmd, "cancel": do_cancel, "admin": admin_panel}
 
 
 # ---------------------------------------------------------------- RUNTIME
