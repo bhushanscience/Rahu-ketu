@@ -1,6 +1,5 @@
 import os
 import asyncpg
-import asyncio
 from workflows import router as workflows_router
 from admin_api import router as admin_router
 from db import SCHEMA, init_database
@@ -17,28 +16,6 @@ ADMIN_API_TOKEN = os.environ.get("ADMIN_API_TOKEN", "")
 app = FastAPI(title="Doremoon Swiggy API", version="0.2.0")
 pool = None
 
-async def delivery_scheduler():
-    while True:
-        try:
-            async with pool.acquire() as c:
-                # Reminders are queued only once and can be delivered by the Telegram worker.
-                await c.execute("""INSERT INTO notifications(user_id,order_id,message)
-                    SELECT o.user_id,o.id,'Delivery reminder: please confirm Delivered or report a Problem.'
-                    FROM orders o JOIN delivery_reminders d ON d.order_id=o.id
-                    WHERE d.reminder_type='45_MIN' AND d.sent_at IS NULL AND d.scheduled_at<=now()
-                    AND o.status='IN_PROGRESS' AND NOT EXISTS(SELECT 1 FROM support_tickets t WHERE t.user_id=o.user_id AND t.status='OPEN')
-                    ON CONFLICT DO NOTHING""")
-                await c.execute("UPDATE delivery_reminders SET sent_at=now() WHERE reminder_type='45_MIN' AND sent_at IS NULL AND scheduled_at<=now()")
-                await c.execute("""UPDATE orders o SET status='AUTO_COMPLETED',completion_type='AUTO_COMPLETED',completed_at=now(),auto_complete_due_at=NULL,updated_at=now()
-                    WHERE o.status='IN_PROGRESS' AND o.auto_complete_due_at<=now() AND o.dispute_open=FALSE
-                    AND NOT EXISTS(SELECT 1 FROM support_tickets t WHERE t.user_id=o.user_id AND t.status='OPEN')""")
-            await asyncio.sleep(30)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            import logging; logging.exception('Delivery scheduler failure')
-            await asyncio.sleep(30)
-
 class StatusChange(BaseModel):
     status: str = Field(min_length=2, max_length=40)
 
@@ -48,7 +25,6 @@ async def startup():
     await init_database()
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, server_settings={"search_path": SCHEMA})
     app.state.pool = pool
-    app.state.delivery_task = asyncio.create_task(delivery_scheduler())
     app.state.telegram_app = None
     run_bot = os.environ.get("RUN_TELEGRAM_BOT", "true").strip().lower() in {"1", "true", "yes", "on"}
     if run_bot and os.environ.get("TELEGRAM_BOT_TOKEN"):
@@ -59,8 +35,6 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
-    if getattr(app.state, 'delivery_task', None):
-        app.state.delivery_task.cancel()
     if getattr(app.state, "telegram_app", None):
         from bot import stop_embedded_bot
         await stop_embedded_bot(app.state.telegram_app)
