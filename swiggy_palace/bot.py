@@ -7,7 +7,7 @@ from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboard
 from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, CallbackQueryHandler, filters
 from delivery_actions import delivery_callback
 from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, reject as admin_reject, proofs as admin_proofs, verifyproof as admin_verifyproof, track as admin_track, handle_photo
-from admin_panel import admin_menu, admin_callback, admin_reply, admin_broadcast, admin_tickets, close_ticket, block_customer, unblock_customer, refund_request, rate_order
+from admin_panel import admin_menu, admin_callback, admin_reply, admin_broadcast, admin_tickets, close_ticket, block_customer, unblock_customer, refund_request, rate_order, cancel_order_request, tip_request
 
 logging.basicConfig(level=logging.INFO)
 # Never log Telegram Bot API request URLs; they contain the bot token.
@@ -37,7 +37,7 @@ async def ensure_user(update: Update):
         row = await conn.fetchrow(
             """INSERT INTO users(telegram_id,full_name,username,terms_version)
                VALUES($1,$2,$3,$4)
-               ON CONFLICT(telegram_id) DO UPDATE SET full_name=EXCLUDED.full_name,username=EXCLUDED.username
+               ON CONFLICT(telegram_id) DO UPDATE SET full_name=EXCLUDED.full_name,username=EXCLUDED.username,last_seen_at=now()
                RETURNING id,is_blocked""",
             u.id, u.full_name, u.username, TERMS_VERSION
         )
@@ -190,6 +190,8 @@ async def support(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         await conn.close()
     await update.message.reply_text("Your support request is open. An admin will follow up here.", reply_markup=KEYBOARD)
+    if OWNER_ID:
+        await context.bot.send_message(OWNER_ID, f"New support ticket from {update.effective_user.full_name} (Telegram ID {update.effective_user.id}).")
 
 async def contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     contact_value = os.environ.get("BUSINESS_CONTACT") or "Please use Live Chat or Support."
@@ -218,6 +220,7 @@ async def route_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     conn = await db()
     try:
         await conn.execute("INSERT INTO messages(conversation_id,sender_id,sender_role,body) VALUES($1,$2,'CUSTOMER',$3)", cid, update.effective_user.id, update.message.text)
+        await conn.execute("UPDATE conversations SET last_message_at=now() WHERE id=$1", cid)
     finally:
         await conn.close()
     if OWNER_ID:
@@ -274,7 +277,8 @@ async def dispatch_notifications(context: ContextTypes.DEFAULT_TYPE):
         rows=await conn.fetch("SELECT n.id,n.order_id,n.message,u.telegram_id FROM notifications n JOIN users u ON u.id=n.user_id WHERE n.sent_at IS NULL ORDER BY n.id LIMIT 30")
         for row in rows:
             try:
-                await context.bot.send_message(row["telegram_id"], "Order " + str(row["order_id"]) + ": " + row["message"], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Delivered ✅", callback_data="delivery:delivered:" + str(row["order_id"])), InlineKeyboardButton("Problem ❌", callback_data="delivery:problem:" + str(row["order_id"]))]]) if "Delivery reminder" in row["message"] else None)
+                prefix = ("Order " + str(row["order_id"]) + ": ") if row["order_id"] else ""
+                await context.bot.send_message(row["telegram_id"], prefix + row["message"], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Delivered ✅", callback_data="delivery:delivered:" + str(row["order_id"])), InlineKeyboardButton("Problem ❌", callback_data="delivery:problem:" + str(row["order_id"]))]]) if row["order_id"] and "Delivery reminder" in row["message"] else None)
                 await conn.execute("UPDATE notifications SET sent_at=now() WHERE id=$1",row["id"])
             except Exception:
                 log.exception("Could not deliver notification %s",row["id"])
@@ -306,6 +310,10 @@ def build_application():
     app.add_handler(CommandHandler("unblock", unblock_customer))
     app.add_handler(CommandHandler("refund", refund_request))
     app.add_handler(CommandHandler("rate", rate_order))
+    app.add_handler(CommandHandler("cancelorder", cancel_order_request))
+    app.add_handler(CommandHandler("tip", tip_request))
+    app.add_handler(MessageHandler(filters.Regex("^⭐ Rate Us$"), lambda u, c: u.message.reply_text("To rate a delivered order, send /rate ORDER_ID 1-5 [feedback].", reply_markup=KEYBOARD)))
+    app.add_handler(MessageHandler(filters.Regex("^💝 Tip$"), lambda u, c: u.message.reply_text("To send a tip request, use /tip ORDER_ID AMOUNT. Admin will confirm the payment method.", reply_markup=KEYBOARD)))
     app.add_handler(CommandHandler("orders", admin_orders))
     app.add_handler(CommandHandler("quote", admin_quote))
     app.add_handler(CommandHandler("quoteaccept", quoteaccept))
