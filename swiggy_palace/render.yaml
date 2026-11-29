@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: swiggy-palace-dashboard
+    name: swiggy-palace
     runtime: python
     plan: free
     rootDir: swiggy_palace
@@ -10,26 +10,16 @@ services:
     envVars:
       - key: DATABASE_URL
         sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: OWNER_TELEGRAM_ID
+        sync: false
       - key: ADMIN_API_TOKEN
         sync: false
       - key: CUSTOMER_API_SECRET
         sync: false
       - key: RUN_TELEGRAM_BOT
-        value: "false"
-  - type: worker
-    name: doremoon-swiggy-telegram
-    runtime: python
-    plan: free
-    rootDir: swiggy_palace
-    buildCommand: pip install -r requirements.txt
-    startCommand: python bot.py
-    envVars:
-      - key: DATABASE_URL
-        sync: false
-      - key: TELEGRAM_BOT_TOKEN
-        sync: false
-      - key: OWNER_TELEGRAM_ID
-        sync: false
+        value: "true"
       - key: TERMS_VERSION
         value: "1"
       - key: BUSINESS_CONTACT
