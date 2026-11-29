@@ -1012,7 +1012,8 @@ async def admin_stage(update, ctx, st):
         if fld in ("address", "cart_link"):
             if not URL_RE.match(txt): return await m.reply_text("⚠️ Valid link bhejo (https://...)")
             val = txt
-        elif fld == "qty":            if not txt.isdigit() or not 1 <= int(txt) <= 500: return await m.reply_text("⚠️ 1-500 number bhejo.")
+        elif fld == "qty":
+            if not txt.isdigit() or not 1 <= int(txt) <= 500: return await m.reply_text("⚠️ 1-500 number bhejo.")
             val = int(txt)
         else:
             ctx.user_data.clear(); return
