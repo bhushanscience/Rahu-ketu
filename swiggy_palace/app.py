@@ -50,11 +50,12 @@ async def startup():
     app.state.pool = pool
     app.state.delivery_task = asyncio.create_task(delivery_scheduler())
     app.state.telegram_app = None
-    if os.environ.get("TELEGRAM_BOT_TOKEN"):
+    run_bot = os.environ.get("RUN_TELEGRAM_BOT", "true").strip().lower() in {"1", "true", "yes", "on"}
+    if run_bot and os.environ.get("TELEGRAM_BOT_TOKEN"):
         from bot import start_embedded_bot
         app.state.telegram_app = await start_embedded_bot()
     else:
-        log.warning("TELEGRAM_BOT_TOKEN is not configured; dashboard is running without Telegram polling")
+        log.info("Dashboard started without Telegram polling; the dedicated worker owns getUpdates")
 
 @app.on_event("shutdown")
 async def shutdown():
