@@ -303,3 +303,37 @@ async def reports(request:Request,days:int=30,x_admin_token:Optional[str]=Header
         totals=await c.fetchrow("""SELECT COALESCE(sum(amount) FILTER(WHERE status='VERIFIED'),0) verified_payments,
           count(*) FILTER(WHERE status='VERIFIED') verified_count FROM payments WHERE issued_at>=now()-($1 * interval '1 day')""",days)
     return {"days":days,"daily":[dict(r) for r in rows],"totals":dict(totals)}
+
+
+class QRIssueIn(BaseModel):
+    order_id: int = Field(gt=0)
+    kind: str
+    amount: Decimal = Field(gt=0)
+    expiry_minutes: int = Field(default=15, ge=1, le=180)
+
+@router.post("/qr-templates/{template_id}/issue")
+async def issue_template_qr(template_id:int,body:QRIssueIn,request:Request,x_admin_token:Optional[str]=Header(default=None)):
+    authorize(x_admin_token); p=dbpool(request)
+    if body.kind not in {"SWIGGY_ORDER","SERVICE_CHARGE"}:
+        raise HTTPException(400,"Invalid QR payment type")
+    async with p.acquire() as c:
+        async with c.transaction():
+            order=await c.fetchrow("SELECT o.id,o.order_code,o.user_id,o.service_charge_required FROM orders o WHERE o.id=$1 FOR UPDATE",body.order_id)
+            if not order: raise HTTPException(404,"Order not found")
+            quote=await c.fetchrow("SELECT food_amount,service_charge FROM quotations WHERE order_id=$1 AND status='ACCEPTED' ORDER BY version DESC LIMIT 1",body.order_id)
+            if not quote: raise HTTPException(409,"Customer must accept the quotation first")
+            expected=quote["food_amount"] if body.kind=="SWIGGY_ORDER" else quote["service_charge"]
+            if body.amount != expected: raise HTTPException(400,"Amount must match the accepted quotation")
+            if body.kind=="SERVICE_CHARGE" and not order["service_charge_required"]:
+                raise HTTPException(409,"No service charge is due")
+            template=await c.fetchrow("SELECT id,file_id,label FROM qr_templates WHERE id=$1 AND kind=$2 AND enabled=TRUE",template_id,body.kind)
+            if not template: raise HTTPException(404,"Enabled QR template not found")
+            await c.execute("UPDATE payments SET status='EXPIRED' WHERE order_id=$1 AND kind=$2 AND status='PENDING'",body.order_id,body.kind)
+            payment=await c.fetchrow("""INSERT INTO payments(order_id,kind,amount,status,qr_file_id,qr_template_id,qr_custom,expires_at,qr_expires_at)
+              VALUES($1,$2,$3,'PENDING',$4,$5,FALSE,now()+($6*interval '1 minute'),now()+($6*interval '1 minute')) RETURNING id""",
+              body.order_id,body.kind,body.amount,template["file_id"],template_id,body.expiry_minutes)
+            await c.execute("""INSERT INTO notifications(user_id,order_id,message,file_id,message_type)
+              VALUES($1,$2,$3,$4,'PHOTO')""",order["user_id"],body.order_id,
+              f"Payment QR for {order['order_code']} · {body.kind} · ₹{body.amount}. QR expires in {body.expiry_minutes} minutes. Submit payment proof with caption: PROOF {payment['id']} UTR (or NONE).",
+              template["file_id"])
+    return {"ok":True,"payment_id":payment["id"],"order_code":order["order_code"],"expires_in_minutes":body.expiry_minutes}
