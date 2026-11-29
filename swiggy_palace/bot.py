@@ -9,6 +9,8 @@ from delivery_actions import delivery_callback
 from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, reject as admin_reject, proofs as admin_proofs, verifyproof as admin_verifyproof, track as admin_track, handle_photo
 
 logging.basicConfig(level=logging.INFO)
+# Never log Telegram Bot API request URLs; they contain the bot token.
+logging.getLogger('httpx').setLevel(logging.WARNING)
 log = logging.getLogger("swiggy-palace")
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 OWNER_ID = int(os.environ.get("OWNER_TELEGRAM_ID", "0"))
