@@ -1,19 +1,4 @@
 services:
-  - type: web
-    plan: free
-    name: doremoon-swiggy-dashboard
-    runtime: python
-    rootDir: swiggy_palace
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /health
-    envVars:
-      - key: DATABASE_URL
-        sync: false
-      - key: ADMIN_API_TOKEN
-        sync: false
-      - key: CUSTOMER_API_SECRET
-        sync: false
   - type: worker
     plan: free
     name: doremoon-swiggy-telegram
