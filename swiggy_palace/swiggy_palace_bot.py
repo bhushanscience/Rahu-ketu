@@ -27,7 +27,8 @@ Buttons are coloured (blue / green / red) using Telegram's button `style`
 (needs updated Telegram app); coloured emoji are also used as fallback.
 Persistent bottom keyboard = ReplyKeyboardMarkup(is_persistent=True).
 """
-import os, re, io, csv, json, html, asyncio, logging, threading
+import os, re, io, csv, json, html, time, asyncio, logging, threading
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone, date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -53,8 +54,6 @@ MAX_FILE = 10 * 1024 * 1024
 IST = timezone(timedelta(hours=5, minutes=30))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-# Telegram API request URLs contain the bot token; never write them to Render logs.
-logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("palace")
 esc = html.escape
 URL_RE = re.compile(r"^https?://\S{5,500}$")
@@ -79,7 +78,7 @@ DIRECT_CANCEL = ("pending", "review_ok", "quoted", "negotiating")
 # --------------------------------------------------------------- DATABASE
 pool = None
 DB_SCHEMA = "swiggy_palace_advanced"
-SCHEMA_SQL = """
+SCHEMA = """
 create table if not exists users(id bigint primary key, name text, username text, created timestamptz default now());
 create table if not exists admins(id bigint primary key);
 create table if not exists settings(key text primary key, value text);
@@ -101,6 +100,10 @@ create table if not exists tips(id serial primary key, user_id bigint, amount do
 create table if not exists logs(id serial primary key, admin_id bigint, action text, detail text, created timestamptz default now());
 create table if not exists archive(day date primary key, orders int default 0, delivered int default 0, revenue double precision default 0);
 alter table users add column if not exists blocked boolean default false;
+alter table reviews add column if not exists verified boolean default false;
+delete from reviews a using reviews b where a.user_id=b.user_id and a.id<b.id;
+create unique index if not exists one_review on reviews(user_id);
+create table if not exists tmsgs(id serial primary key, ticket_id int, sender text, text text, created timestamptz default now());
 """
 
 
@@ -117,9 +120,9 @@ async def connect():
                 await pool.close()
             pool = await asyncpg.create_pool(
                 DATABASE_URL, min_size=1, max_size=5,
-                server_settings={"search_path": DB_SCHEMA}
+                server_settings={"search_path": DB_SCHEMA},
             )
-            log.info("Connected to PostgreSQL schema %s", DB_SCHEMA)
+            log.info("Connected to isolated PostgreSQL schema %s", DB_SCHEMA)
             return
         except Exception as e:
             log.error("DB connect failed (%s) retry %s", e, i + 1)
@@ -169,11 +172,11 @@ async def is_admin(uid):
 # -------------------------------------------------------------- UI HELPERS
 def B(text, data, style=None):
     """Inline button. style: primary(blue) | success(green) | danger(red)"""
-    return IB(text, callback_data=data, api_kwargs={"style": style} if style else None)
+    return IB(text, callback_data=data, style=style) if style else IB(text, callback_data=data)
 
 
 def K(text, style=None):
-    return KB(text, api_kwargs={"style": style} if style else None)
+    return KB(text)
 
 
 LABELS = {
@@ -220,7 +223,8 @@ HELP_USER = ("ℹ️ <b>Help – Kaise use karein</b>\n\n"
              "📦 <b>My Orders</b> – status dekho / cancel request\n"
              "💬 <b>Support</b> – admin se live chat\n"
              "🎁 <b>Offer</b> – aaj ka offer\n"
-             "❌ <b>Cancel</b> – jo bhi chal raha ho use ek click me rok do (type karne ki zaroorat nahi)")
+             "❌ <b>Cancel</b> – jo bhi chal raha ho use ek click me rok do (type karne ki zaroorat nahi)\n\n"
+             "⚠️ Ek time par sirf <b>1 active order</b> aur <b>1 support ticket</b> open ho sakta hai.")
 HELP_ADMIN = ("🛠 <b>Admin Guide</b>\n\n<b>Order flow</b>\n"
               "1. New order alert → ✅ Accept / ❌ Reject\n"
               "2. 💰 Set Price → <code>450</code> ya <code>450 30</code> (Swiggy price, Palace charge)\n"
@@ -260,11 +264,37 @@ async def help_cmd(update, ctx):
         await update.message.reply_text(HELP_ADMIN)
 
 
+HITS = defaultdict(deque)
+MUTED = {}
+
+
+def allow(uid, bucket, limit, per):
+    """Sliding-window limiter. True if action allowed."""
+    now = time.monotonic()
+    dq = HITS[(uid, bucket)]
+    while dq and now - dq[0] > per: dq.popleft()
+    if len(dq) >= limit: return False
+    dq.append(now)
+    return True
+
+
 async def gate(update, ctx):
     u = update.effective_user
-    if u and u.id in BLOCKED and u.id not in await admin_ids():
+    if not u or u.id in await admin_ids(): return
+    if u.id in BLOCKED:
         if update.callback_query: await update.callback_query.answer("🚫 Access band hai", show_alert=True)
         elif update.message: await update.message.reply_text("🚫 Aapka access band hai.")
+        raise ApplicationHandlerStop
+    now = time.monotonic()
+    if MUTED.get(u.id, 0) > now: raise ApplicationHandlerStop        # muted: silently ignore
+    if not allow(u.id, "all", 8, 10):                                # max 8 actions / 10 sec
+        if not allow(u.id, "strike", 2, 600):                        # 3rd burst in 10 min -> mute 10 min
+            MUTED[u.id] = now + 600
+            await notify_admins(ctx, f"🚨 <b>Spam</b>: {esc(u.full_name)} (<code>{u.id}</code>) 10 min ke liye mute hua.",
+                                IM([[B("🚫 Block user", f"ad:cub:{u.id}", "danger")]]))
+            await tell(ctx, u.id, "🚫 Bahut zyada requests – 10 minute ke liye mute kiya gaya.")
+        elif update.callback_query: await update.callback_query.answer("⏳ Thoda dheere", show_alert=False)
+        elif update.message: await update.message.reply_text("⏳ Thoda dheere, bahut jaldi messages aa rahe hain.")
         raise ApplicationHandlerStop
 
 
@@ -357,15 +387,20 @@ async def start(update: Update, ctx):
     adm = await is_admin(u.id)
     txt = await setting("welcome", "👑 <b>Welcome to Swiggy Palace</b>\n\nBina login ke seedha order karo.\nNeeche menu se option chuno 👇")
     await update.message.reply_text(txt, reply_markup=main_kb(adm))
+    await send_review_card(update.message)
 
 
 async def new_order(update, ctx):
     uid = update.effective_user.id
-    busy = await q("select id from orders where user_id=$1 and status in ('pending','review_ok','quoted','negotiating') limit 1",
-                   uid, one=True)
+    busy = await q(f"select id from orders where user_id=$1 and status not in {FINISHED} order by id desc limit 1", uid, one=True)
     if busy:
         return await update.message.reply_text(
-            f"⚠️ Order #{busy['id']} abhi process mein hai. Pehle usse complete/cancel karo (📦 My Orders).")
+            f"⚠️ Order #{busy['id']} abhi active hai. Ek time par sirf 1 order ho sakta hai – pehle ise complete/cancel karo.",
+            reply_markup=IM([[B("📦 View order", f"ord:{busy['id']}", "primary")]]))
+    if not await is_admin(uid):
+        maxd = int(float(await setting("max_orders_day", "10")))
+        if await q("select count(*) from orders where user_id=$1 and created>now()-interval '24 hours'", uid, val=True) >= maxd:
+            return await update.message.reply_text("🚫 Aaj ki order limit poori ho gayi. Kal try karo ya Support se contact karo.")
     ctx.user_data.clear()
     ctx.user_data.update(stage="address", draft={})
     await update.message.reply_text("📍 <b>Step 1/4</b> – Apna <b>Swiggy address link</b> bhejo (https://...)")
@@ -407,16 +442,79 @@ async def support(update, ctx):
         return await update.message.reply_text(
             f"🎫 Ticket #{t['id']} pehle se open hai. Seedha message likho, admin ko mil jayega.",
             reply_markup=IM([[B("🔒 Close ticket", "tk:close", "danger")]]))
-    t = await q("insert into tickets(user_id) values($1) returning id", u.id, val=True)
+    if await q("select 1 from tickets where user_id=$1 and closed_at > now() - interval '2 minutes'", u.id, val=True):
+        return await update.message.reply_text("⏳ Ticket abhi close hua hai, 2 minute baad naya ticket kholo.")
+    if await q("select count(*) from tickets where user_id=$1 and created > now() - interval '24 hours'", u.id, val=True) >= 5:
+        return await update.message.reply_text("🚫 Aaj ke liye ticket limit poori ho gayi.")
+    try:
+        t = await q("insert into tickets(user_id) values($1) returning id", u.id, val=True)
+    except asyncpg.UniqueViolationError:
+        return await update.message.reply_text("🎫 Aapka ticket pehle se open hai.")
     await update.message.reply_text(
         f"🎫 <b>Ticket #{t} open ho gaya</b>\nAb apna message (text/photo) bhejo – live chat chalu hai.",
         reply_markup=IM([[B("🔒 Close ticket", "tk:close", "danger")]]))
-    await notify_admins(ctx, f"🎫 <b>New ticket #{t}</b> from {esc(u.full_name)} (<code>{u.id}</code>)")
+    await notify_admins(ctx, f"🎫 <b>New ticket #{t}</b> from {esc(u.full_name)} (<code>{u.id}</code>)",
+                        IM([[B("📂 Open ticket", f"ad:tk:{t}", "danger")]]))
+
+
+def stars(n):
+    return "★" * n + "☆" * (5 - n)
+
+
+def first_name(name):
+    return ((name or "User").split() or ["User"])[0][:15]
+
+
+def rate_kb():
+    return IM([[B("⭐" * n, f"rate:{n}", "success") for n in (1, 2, 3)], [B("⭐" * n, f"rate:{n}", "success") for n in (4, 5)]])
+
+
+def review_kb():
+    return IM([[B("📖 All reviews", "rv:list:0", "primary"), B("✍️ Write review", "rv:write", "success")],
+               [B("🔄 Refresh", "rv:refresh", "primary")]])
+
+
+async def review_card():
+    cols = ", ".join(f"count(*) filter (where stars={i}) s{i}" for i in range(1, 6))
+    r = await q(f"select count(*) n, coalesce(avg(stars),0) a, {cols} from reviews", one=True)
+    n = r["n"]
+    if not n:
+        return "⭐ <b>Customer Reviews</b>\nAbhi koi review nahi – pehla review aap do! 👇"
+    avg = float(r["a"])
+    lines = [f"⭐ <b>{avg:.1f}</b>  {stars(round(avg))}  •  {n} reviews", ""]
+    for i in range(5, 0, -1):
+        c = r[f"s{i}"]
+        full = round(c / n * 10)
+        lines.append(f"{i}★ {'█' * full}{'░' * (10 - full)} {c}")
+    rec = await q("select r.stars, r.text, r.verified, u.name from reviews r left join users u on u.id=r.user_id "
+                  "where r.text is not null and r.text<>'' order by r.created desc limit 3")
+    if rec: lines.append("\n🗣 <b>Latest reviews</b>")
+    for x in rec:
+        lines.append(f"{stars(x['stars'])} <b>{esc(first_name(x['name']))}</b>{' ✅' if x['verified'] else ''}\n{esc(x['text'][:160])}")
+    lines.append(f"\n✅ = delivered order wale customer\n🕒 Live • {datetime.now(IST):%d-%b %H:%M:%S}")
+    return "\n".join(lines)
+
+
+async def send_review_card(target):
+    await target.reply_text(await review_card(), reply_markup=review_kb())
+
+
+async def reviews_page(target, page):
+    total = await q("select count(*) from reviews", val=True)
+    rows = await q("select r.stars, r.text, r.verified, r.created, u.name from reviews r left join users u on u.id=r.user_id "
+                   "order by r.created desc limit 5 offset $1", page * 5)
+    body = "\n\n".join(
+        f"{stars(x['stars'])} <b>{esc(first_name(x['name']))}</b>{' ✅' if x['verified'] else ''} • {x['created'].astimezone(IST):%d %b}\n"
+        f"{esc(x['text']) if x['text'] else '<i>(sirf rating)</i>'}" for x in rows) or "Abhi koi review nahi."
+    kb = []
+    n = nav("rv:list", page, total, 5)
+    if n: kb.append(n)
+    kb.append([B("✍️ Write review", "rv:write", "success"), B("🔄 Live summary", "rv:refresh", "primary")])
+    await target.reply_text(f"📖 <b>All reviews</b> ({total})\n\n{body}", reply_markup=IM(kb))
 
 
 async def rate(update, ctx):
-    kb = IM([[B("⭐" * n, f"rate:{n}", "success") for n in (1, 2, 3)], [B("⭐" * n, f"rate:{n}", "success") for n in (4, 5)]])
-    await update.message.reply_text("⭐ Humein rate karo:", reply_markup=kb)
+    await send_review_card(update.message)
 
 
 async def tip(update, ctx):
@@ -458,6 +556,8 @@ async def send_quote(ctx, o):
 
 async def save_proof(update, ctx, oid, pst):
     m = update.message
+    if not allow(update.effective_user.id, "proof", 6, 300):
+        return await m.reply_text("⏳ Bahut baar try kiya, 5 minute baad dobara try karo.")
     fid = fu = utr = kind = None
     if m.photo:
         p = m.photo[-1]
@@ -494,6 +594,10 @@ async def save_proof(update, ctx, oid, pst):
 
 async def forward_ticket(update, ctx, t):
     m, u = update.message, update.effective_user
+    body = m.text or m.caption or ""
+    if len(body) > 1000: return await m.reply_text("⚠️ Message bahut lamba hai (max 1000 characters).")
+    if not allow(u.id, "tk", 5, 60): return await m.reply_text("⏳ Thoda ruko, bahut jaldi messages aa rahe hain.")
+    await q("insert into tmsgs(ticket_id,sender,text) values($1,'user',$2)", t["id"], ("[photo] " if m.photo else "") + body, exe=True)
     head = f"🎫 <b>Ticket #{t['id']}</b> – {esc(u.full_name)} (<code>{u.id}</code>)\n"
     for aid in await admin_ids():
         try:
@@ -559,6 +663,9 @@ async def user_stage(update, ctx, st):
 
 async def create_order(update, ctx, qty):
     u, d = update.effective_user, ctx.user_data["draft"]
+    if await q(f"select 1 from orders where user_id=$1 and status not in {FINISHED}", u.id, val=True):
+        ctx.user_data.clear()
+        return await update.message.reply_text("⚠️ Aapka ek order pehle se active hai.")
     oid = await q("insert into orders(user_id,address,cart_link,cart_file,qty) values($1,$2,$3,$4,$5) returning id",
                   u.id, d["address"], d["cart"], d.get("shot"), qty, val=True)
     await ev(oid, "Order created")
@@ -581,7 +688,8 @@ async def panel_send(target):
              [B("🖼 Palace QR", "ad:pqr", "primary"), B("✏️ Edit Menu", "ad:menu", "primary")],
              [B("⚙️ Settings", "ad:settings", "primary"), B("🗄 Storage", "ad:storage", "primary")],
              [B("📤 Export CSV", "ad:export", "success"), B("💾 Backup", "ad:backup", "success")],
-             [B("📈 Stats", "ad:stats", "primary"), B("❓ Admin Guide", "ad:guide", "primary")]])
+             [B("🔎 Find order", "ad:find", "primary"), B("📈 Stats", "ad:stats", "primary")],
+             [B("❓ Admin Guide", "ad:guide", "primary")]])
     await target.reply_text("🛠 <b>Admin Dashboard</b>\nHelp: /help", reply_markup=kb)
 
 
@@ -672,9 +780,10 @@ async def push_menu(ctx, target):
 # ---- settings
 SETTING_KEYS = {"welcome": ("👋 Welcome text", "text"), "contact": ("📞 Contact text", "text"), "help": ("ℹ️ Help text", "text"),
                 "default_charge": ("🏛 Default Palace charge ₹", "num"), "auto_min": ("⏱ Auto-deliver (min)", "num"),
-                "keep_days": ("🗑 Keep finished orders (days)", "num"), "backup_days": ("💾 Auto-backup every (days)", "num")}
-SET_DEF = {"default_charge": "0", "auto_min": str(AUTO_DELIVER_MIN), "keep_days": "90", "backup_days": "7"}
-SET_MIN = {"default_charge": 0, "auto_min": 1, "keep_days": 7, "backup_days": 1}
+                "keep_days": ("🗑 Keep finished orders (days)", "num"), "backup_days": ("💾 Auto-backup every (days)", "num"),
+                "max_orders_day": ("📦 Max orders / user / day", "num")}
+SET_DEF = {"default_charge": "0", "auto_min": str(AUTO_DELIVER_MIN), "keep_days": "90", "backup_days": "7", "max_orders_day": "10"}
+SET_MIN = {"default_charge": 0, "auto_min": 1, "keep_days": 7, "backup_days": 1, "max_orders_day": 1}
 
 
 async def settings_screen(target):
@@ -714,7 +823,7 @@ async def cust_view(target, uid):
 
 
 # ---- storage / retention / backup / restore
-BACKUP_TABLES = ("users", "admins", "settings", "orders", "events", "payments", "tickets", "reviews", "tips", "archive")
+BACKUP_TABLES = ("users", "admins", "settings", "orders", "events", "payments", "tickets", "reviews", "tips", "archive", "tmsgs")
 TS_COLS = {"created", "updated", "track_at", "closed_at"}
 FINISHED = "('delivered','rejected','cancelled','refunded')"
 
@@ -734,6 +843,7 @@ async def purge(days):
     await q("delete from events where created < now() - make_interval(days => $1)", days, exe=True)
     await q("delete from logs where created < now() - make_interval(days => $1)", days, exe=True)
     await q("delete from msgmap where ticket_id in (select id from tickets where status='closed' and closed_at < now() - make_interval(days => $1))", days, exe=True)
+    await q("delete from tmsgs where ticket_id in (select id from tickets where status='closed' and closed_at < now() - make_interval(days => $1))", days, exe=True)
     await q("delete from tickets where status='closed' and closed_at < now() - make_interval(days => $1)", days, exe=True)
 
 
@@ -767,6 +877,9 @@ async def auto_backup(ctx, caption="💾 Auto backup"):
 async def maintenance(ctx):
     try:
         now = datetime.now(timezone.utc)
+        mono = time.monotonic()
+        for k in [k for k, v in HITS.items() if not v or mono - v[-1] > 3600]: HITS.pop(k, None)
+        for k in [k for k, v in MUTED.items() if v < mono]: MUTED.pop(k, None)
         await purge(int(float(await setting("keep_days", SET_DEF["keep_days"]))))
         size = await db_size_mb()
         if size > DB_LIMIT_MB * 0.85:
@@ -807,7 +920,7 @@ async def do_restore(update, ctx):
                 ph = ",".join(f"${i + 1}" for i in range(len(cols)))
                 await q(f"insert into {t}({','.join(cols)}) values({ph}) on conflict do nothing", *[conv(c, r[c]) for c in cols], exe=True)
                 n += 1
-        for t in ("orders", "events", "payments", "tickets", "reviews", "tips"):
+        for t in ("orders", "events", "payments", "tickets", "reviews", "tips", "tmsgs"):
             await q(f"select setval(pg_get_serial_sequence('{t}','id'), (select greatest(coalesce(max(id),1),1) from {t}))", val=True)
         await load_cache()
         await m.reply_text(f"✅ Restore complete: {n} rows.")
@@ -898,8 +1011,7 @@ async def admin_stage(update, ctx, st):
         if fld in ("address", "cart_link"):
             if not URL_RE.match(txt): return await m.reply_text("⚠️ Valid link bhejo (https://...)")
             val = txt
-        elif fld == "qty":
-            if not txt.isdigit() or not 1 <= int(txt) <= 500: return await m.reply_text("⚠️ 1-500 number bhejo.")
+        elif fld == "qty":            if not txt.isdigit() or not 1 <= int(txt) <= 500: return await m.reply_text("⚠️ 1-500 number bhejo.")
             val = int(txt)
         else:
             ctx.user_data.clear(); return
@@ -916,6 +1028,16 @@ async def admin_stage(update, ctx, st):
     if st == "a_umsg":
         await tell(ctx, ctx.user_data["uid"], f"👨‍💼 <b>Admin</b>\n{esc(txt)}"); ctx.user_data.clear()
         return await m.reply_text("✅ Message bhej diya.")
+    if st == "a_treply":
+        tid = ctx.user_data["tid"]; ctx.user_data.clear()
+        t = await q("select user_id from tickets where id=$1 and status='open'", tid, one=True)
+        if not t: return await m.reply_text("ℹ️ Ticket close ho chuka hai.")
+        await tell(ctx, t["user_id"], f"👨‍💼 <b>Admin</b>\n{esc(txt)}")
+        await q("insert into tmsgs(ticket_id,sender,text) values($1,'admin',$2)", tid, txt[:1000], exe=True)
+        await q("update tickets set unanswered=false, assigned=$2 where id=$1", tid, aid, exe=True)
+        return await m.reply_text("✅ Reply bhej diya.", reply_markup=IM([[B("📂 Ticket", f"ad:tk:{tid}", "primary")]]))
+    if st == "a_find":
+        ctx.user_data.clear(); return await find_orders(m, txt)
     if st == "a_pqr":
         if not m.photo: return await m.reply_text("⚠️ Photo bhejo.")
         await set_setting("palace_qr", m.photo[-1].file_id); ctx.user_data.clear()
@@ -944,6 +1066,7 @@ async def admin_reply(update, ctx):
     if m.photo: await ctx.bot.send_photo(r["user_id"], m.photo[-1].file_id, caption="👨‍💼 Admin\n" + esc(m.caption or ""))
     else: await tell(ctx, r["user_id"], f"👨‍💼 <b>Admin</b>\n{esc(m.text or '')}")
     await q("update tickets set unanswered=false, assigned=$2 where id=$1", r["ticket_id"], update.effective_user.id, exe=True)
+    await q("insert into tmsgs(ticket_id,sender,text) values($1,'admin',$2)", r["ticket_id"], (m.text or m.caption or "[photo]")[:1000], exe=True)
     await m.reply_text("✅ Reply bhej diya.")
     return True
 
@@ -987,7 +1110,9 @@ async def cb(update: Update, ctx):
         ctx.user_data["stage"] = "qty"
         return await msg.reply_text("🔢 <b>Step 4/4</b> – Quantity / bulk (number, 1-500)?")
     if k == "rate":
-        rid = await q("insert into reviews(user_id,stars) values($1,$2) returning id", u.id, int(d[1]), val=True)
+        rid = await q("insert into reviews(user_id,stars,verified) values($1,$2,exists(select 1 from orders where user_id=$1 and status='delivered')) "
+                      "on conflict (user_id) do update set stars=$2, created=now(), verified=reviews.verified or excluded.verified "
+                      "returning id", u.id, int(d[1]), val=True)
         ctx.user_data.update(stage="review", rid=rid)
         return await msg.reply_text(f"{'⭐' * int(d[1])} Shukriya! Chaho to ek line review likho (ya menu use karo).")
     if k == "tip":
@@ -999,6 +1124,14 @@ async def cb(update: Update, ctx):
         t = await q("update tickets set status='closed', closed_at=now() where user_id=$1 and status='open' returning id", u.id, val=True)
         if t: await notify_admins(ctx, f"🔒 Ticket #{t} customer ne close kiya.")
         return await msg.reply_text("🔒 Ticket close ho gaya.")
+    if k == "rv":
+        if d[1] == "refresh":
+            try: await c.edit_message_text(await review_card(), reply_markup=review_kb())
+            except TelegramError: pass
+            return
+        if d[1] == "list": return await reviews_page(msg, int(d[2]))
+        if d[1] == "write": return await msg.reply_text("⭐ Apni rating chuno (dobara dene par purani rating update hoti hai):", reply_markup=rate_kb())
+        return
     # ---- order related (ownership check)
     oid = int(d[1]); o = await get_order(oid)
     if not o or o["user_id"] != u.id: return
@@ -1075,7 +1208,16 @@ async def admin_cb(c, ctx, d):
         return await cust_view(msg, uid)
     if a == "cum":
         ud.update(stage="a_umsg", uid=int(d[1])); return await msg.reply_text("💬 Customer ko message likho:")
-    if a == "tickets": return await tickets_cmd(msg)
+    if a == "tickets": return await tickets_cmd(msg, int(d[1]) if len(d) > 1 else 0)
+    if a == "tk": return await ticket_view(msg, int(d[1]))
+    if a == "tr":
+        ud.update(stage="a_treply", tid=int(d[1])); return await msg.reply_text(f"💬 Ticket #{d[1]} ka reply likho (customer ko jayega):")
+    if a == "tc":
+        uid = await q("update tickets set status='closed', closed_at=now() where id=$1 and status='open' returning user_id", int(d[1]), val=True)
+        if uid: await tell(ctx, uid, "🔒 Aapka support ticket close ho gaya."); await alog(aid, "close_ticket", d[1])
+        return await msg.reply_text("🔒 Ticket close ho gaya." if uid else "ℹ️ Ticket pehle se close hai.")
+    if a == "find":
+        ud["stage"] = "a_find"; return await msg.reply_text("🔎 Order ID / user ID / link ka text bhejo:")
     if a == "stats": return await msg.reply_text(await stats_text())
     if a == "bc":
         ud["stage"] = "a_bc"; return await msg.reply_text("📢 Broadcast message likho:")
@@ -1243,12 +1385,38 @@ async def c_refund(u, c):
 async def c_done(u, c):
     await mark_delivered(c, int(c.args[0]), u.effective_user.id); await u.message.reply_text("✅ Done.")
 
-async def tickets_cmd(target):
-    rows = await q("select * from tickets where status='open' order by unanswered desc, id")
+async def find_orders(target, t):
+    rows = await q("select * from orders where cast(id as text)=$1 or cast(user_id as text)=$1 or cart_link ilike $2 or notes ilike $2 "
+                   "order by id desc limit 20", t, f"%{t}%")
+    kb = IM([[B(f"#{o['id']} • {STATUS[o['status']]}", f"ad:view:{o['id']}", "primary")] for o in rows]) if rows else None
+    await target.reply_text("🔎 Results" if rows else "Kuch nahi mila.", reply_markup=kb)
+
+
+async def tickets_cmd(target, page=0):
+    total = await q("select count(*) from tickets where status='open'", val=True)
+    rows = await q("select t.*, u.name from tickets t left join users u on u.id=t.user_id where t.status='open' "
+                   "order by t.unanswered desc, t.id limit 10 offset $1", page * 10)
     if not rows: return await target.reply_text("🎫 Koi open ticket nahi.")
-    await target.reply_text("🎫 <b>Open tickets</b>\n" + "\n".join(
-        f"#{t['id']} • user <code>{t['user_id']}</code> • {'🔴 unanswered' if t['unanswered'] else '🟢 answered'}" for t in rows) +
-        "\n\nClose: /close ID")
+    kb = [[B(f"{'🔴' if t['unanswered'] else '🟢'} #{t['id']} • {(t['name'] or '-')[:20]}", f"ad:tk:{t['id']}",
+             "danger" if t["unanswered"] else "primary")] for t in rows]
+    n = nav("ad:tickets", page, total)
+    if n: kb.append(n)
+    kb.append([B("⬅️ Panel", "ad:panel")])
+    await target.reply_text(f"🎫 <b>Open tickets</b> ({total})\n🔴 = reply baaki   🟢 = answered", reply_markup=IM(kb))
+
+
+async def ticket_view(target, tid):
+    t = await q("select t.*, u.name from tickets t left join users u on u.id=t.user_id where t.id=$1", tid, one=True)
+    if not t: return await target.reply_text("Ticket nahi mila.")
+    msgs = list(reversed(await q("select * from tmsgs where ticket_id=$1 order by id desc limit 10", tid)))
+    chat = "\n".join(f"{'👤' if m['sender'] == 'user' else '👨‍💼'} {esc(m['text'] or '')}" for m in msgs) or "(abhi koi message nahi)"
+    kb = [[B("💬 Reply", f"ad:tr:{tid}", "success"), B("🔒 Close", f"ad:tc:{tid}", "danger")],
+          [B("👤 Customer", f"ad:cu:{t['user_id']}", "primary"), B("⬅️ Tickets", "ad:tickets:0", "primary")]] if t["status"] == "open" \
+        else [[B("⬅️ Tickets", "ad:tickets:0", "primary")]]
+    await target.reply_text(f"🎫 <b>Ticket #{tid}</b> • {'🟢 open' if t['status'] == 'open' else '🔒 closed'}\n"
+                            f"👤 {esc(t['name'] or '-')} (<code>{t['user_id']}</code>)\n"
+                            f"🕒 {t['created'].astimezone(IST):%d-%b %H:%M}\n\n{chat}", reply_markup=IM(kb))
+
 
 @admin_cmd
 async def c_tickets(u, c): await tickets_cmd(u.message)
@@ -1285,6 +1453,17 @@ async def c_export(u, c): await send_export(u.message)
 
 @admin_cmd
 async def c_backup(u, c): await send_backup_to(u.message)
+
+@admin_cmd
+async def c_reviews(u, c):
+    rows = await q("select r.id, r.stars, r.text, u.name from reviews r left join users u on u.id=r.user_id order by r.id desc limit 15")
+    body = "\n".join(f"#{r['id']} {stars(r['stars'])} {esc(first_name(r['name']))}: {esc((r['text'] or '-')[:80])}" for r in rows)
+    await u.message.reply_text("⭐ <b>Reviews</b> (delete: /delreview ID)\n" + (body or "Koi review nahi."))
+
+@admin_cmd
+async def c_delreview(u, c):
+    await q("delete from reviews where id=$1", int(c.args[0]), exe=True)
+    await u.message.reply_text("🗑 Review delete ho gaya.")
 
 @admin_cmd
 async def c_addadmin(u, c):
@@ -1330,25 +1509,28 @@ async def on_error(update, ctx):
 
 async def post_init(app):
     await connect()
-    await q(SCHEMA_SQL, exe=True)
+    await q(SCHEMA, exe=True)
     if not await setting("db_created"): await set_setting("db_created", datetime.now(timezone.utc).isoformat())
     await load_cache()
     await app.bot.delete_webhook(drop_pending_updates=False)
-    log.info("Bot ready; isolated database schema=%s", DB_SCHEMA)
+    log.info("Bot ready")
 
 
-def main():
-    if os.getenv("BOT_HEALTH_SERVER", "0") == "1":
+def main(serve_health=True):
+    if serve_health:
         threading.Thread(target=health_server, daemon=True).start()
+    if threading.current_thread() is not threading.main_thread():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
     app = Application.builder().token(BOT_TOKEN).defaults(Defaults(parse_mode=ParseMode.HTML)).post_init(post_init).build()
-    T = filters.Text
     app.add_handler(CommandHandler("start", start))
     for name, fn in [("order", c_order), ("find", c_find), ("price", c_price), ("note", c_note), ("priority", c_priority),
                      ("assign", c_assign), ("refund", c_refund), ("done", c_done), ("tickets", c_tickets), ("close", c_close),
                      ("broadcast", c_broadcast), ("setoffer", c_setoffer), ("setwelcome", c_setwelcome),
                      ("setcontact", c_setcontact), ("setcharge", c_setcharge), ("stats", c_stats), ("report", c_report),
                      ("export", c_export), ("backup", c_backup), ("addadmin", c_addadmin), ("removeadmin", c_rmadmin),
-                     ("logs", c_logs), ("admin", admin_panel)]:
+                     ("logs", c_logs), ("admin", admin_panel),
+                     ("reviews", c_reviews), ("delreview", c_delreview)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(TypeHandler(Update, gate), group=-1)
     app.add_handler(CommandHandler("help", help_cmd))
@@ -1360,7 +1542,7 @@ def main():
     app.add_error_handler(on_error)
     app.job_queue.run_repeating(auto_deliver, interval=60, first=30)
     app.job_queue.run_repeating(maintenance, interval=3600, first=120)
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, stop_signals=())
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, stop_signals=None)
 
 
 if __name__ == "__main__":
