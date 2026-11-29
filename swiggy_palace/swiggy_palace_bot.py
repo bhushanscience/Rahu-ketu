@@ -1117,7 +1117,7 @@ async def on_msg(update: Update, ctx):
                     await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
                     await ev(oid, "Customer replaced cart link and screenshot")
                     o = await get_order(oid)
-                    await notify_admins(ctx, f"🛒 <b>Updated cart received – Order #{oid}</b>\\n{card(o)}", admin_kb(o), photo=fid)
+                    await notify_admins(ctx, f"🛒 <b>Updated cart received – Order #{oid}</b>\n{card(o)}", admin_kb(o), photo=fid)
                     return await m.reply_text(f"✅ Naya cart link aur screenshot mil gaya. Order #{oid} admin ko bhej diya.")
                 await q("update pending_order_edits set field='cart_file', created=now() where user_id=$1", u.id, exe=True)
                 return await m.reply_text("✅ Cart link mil gaya. Ab naye cart ka screenshot bhejo, ya Skip dabao.",
@@ -1166,7 +1166,8 @@ async def cb(update: Update, ctx):
         if not pending or pending["order_id"] != int(d[1]) or pending["field"] != "cart_file": return
         await q("delete from pending_order_edits where user_id=$1", u.id, exe=True)
         await ev(int(d[1]), "Customer skipped replacement cart screenshot")
-        await notify_admins(ctx, f"ℹ️ Order #{d[1]}: customer ne updated cart screenshot skip kiya.")
+        o = await get_order(int(d[1]))
+        if o: await notify_admins(ctx, f"ℹ️ <b>Cart screenshot skipped – Order #{d[1]}</b>\n{card(o)}", admin_kb(o))
         return await msg.reply_text("ℹ️ Screenshot skip ho gaya. Admin ko update mil gaya.")
     if k == "rate":
         rid = await q("insert into reviews(user_id,stars,verified) values($1,$2,exists(select 1 from orders where user_id=$1 and status='delivered')) "
@@ -1365,6 +1366,7 @@ async def admin_cb(c, ctx, d):
         return await msg.reply_text(f"🗑 Order #{oid} permanently delete karein?",
                                     reply_markup=IM([[B("✅ Haan, delete", f"ad:delok:{oid}", "danger"), B("↩️ Nahi", "ad:panel", "primary")]]))
     if a == "delok":
+        await q("delete from pending_order_edits where order_id=$1", oid, exe=True)
         for t in ("events", "payments"): await q(f"delete from {t} where order_id=$1", oid, exe=True)
         await q("delete from orders where id=$1", oid, exe=True); await alog(aid, "delete_order", str(oid))
         return await msg.reply_text("🗑 Order delete ho gaya.")
