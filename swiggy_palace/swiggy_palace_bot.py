@@ -12,6 +12,7 @@ Render ENV VARIABLES
     BOT_TOKEN      = token from BotFather
     DATABASE_URL   = Render PostgreSQL "Internal Database URL"
     ADMIN_IDS      = 123456789,987654321      (super admins, comma separated)
+    DB_LIMIT_MB = 1024  /  DB_EXPIRY_DAYS = 30   (optional)
     AUTO_DELIVER_MIN = 60                     (optional)
 Start command:  python swiggy_palace_bot.py
 
@@ -27,7 +28,7 @@ Buttons are coloured (blue / green / red) using Telegram's button `style`
 Persistent bottom keyboard = ReplyKeyboardMarkup(is_persistent=True).
 """
 import os, re, io, csv, json, html, asyncio, logging, threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import asyncpg
@@ -36,21 +37,22 @@ from telegram import (Update, InlineKeyboardButton as IB, InlineKeyboardMarkup a
 from telegram.constants import ParseMode
 from telegram.error import Conflict, Forbidden, TelegramError
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
-                          MessageHandler, ContextTypes, Defaults, filters)
+                          MessageHandler, ContextTypes, Defaults, TypeHandler, ApplicationHandlerStop, filters)
 
 # ----------------------------------------------------------------- CONFIG
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.environ["BOT_TOKEN"]
+BOT_TOKEN = os.getenv("BOT_TOKEN") or os.environ["TELEGRAM_BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
-ADMIN_IDS_RAW = os.getenv("ADMIN_IDS") or os.getenv("OWNER_TELEGRAM_ID", "")
-SUPER_ADMINS = {int(x) for x in ADMIN_IDS_RAW.replace(" ", "").split(",") if x}
+_ADMIN_RAW = os.getenv("ADMIN_IDS", "")
+_OWNER_RAW = os.getenv("OWNER_TELEGRAM_ID", "")
+SUPER_ADMINS = {int(x) for x in (_ADMIN_RAW + "," + _OWNER_RAW).replace(" ", "").split(",") if x}
 AUTO_DELIVER_MIN = int(os.getenv("AUTO_DELIVER_MIN", "60"))
+DB_LIMIT_MB = int(os.getenv("DB_LIMIT_MB", "1024"))        # Render free = 1 GB
+DB_EXPIRY_DAYS = int(os.getenv("DB_EXPIRY_DAYS", "30"))    # Render free DB expires after 30 days
 PORT = int(os.getenv("PORT", "10000"))
 MAX_FILE = 10 * 1024 * 1024
 IST = timezone(timedelta(hours=5, minutes=30))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-# Telegram API request URLs contain the bot token; never write them to Render logs.
-logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("palace")
 esc = html.escape
 URL_RE = re.compile(r"^https?://\S{5,500}$")
@@ -74,7 +76,8 @@ DIRECT_CANCEL = ("pending", "review_ok", "quoted", "negotiating")
 
 # --------------------------------------------------------------- DATABASE
 pool = None
-SCHEMA = """
+DB_SCHEMA = "swiggy_palace_advanced"
+SCHEMA_SQL = """
 create table if not exists users(id bigint primary key, name text, username text, created timestamptz default now());
 create table if not exists admins(id bigint primary key);
 create table if not exists settings(key text primary key, value text);
@@ -94,6 +97,8 @@ create table if not exists msgmap(admin_id bigint, msg_id bigint, user_id bigint
 create table if not exists reviews(id serial primary key, user_id bigint, stars int, text text, created timestamptz default now());
 create table if not exists tips(id serial primary key, user_id bigint, amount double precision, proof text, created timestamptz default now());
 create table if not exists logs(id serial primary key, admin_id bigint, action text, detail text, created timestamptz default now());
+create table if not exists archive(day date primary key, orders int default 0, delivered int default 0, revenue double precision default 0);
+alter table users add column if not exists blocked boolean default false;
 """
 
 
@@ -101,10 +106,21 @@ async def connect():
     global pool
     for i in range(15):
         try:
-            pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+            bootstrap = await asyncpg.connect(DATABASE_URL)
+            try:
+                await bootstrap.execute(f"CREATE SCHEMA IF NOT EXISTS {DB_SCHEMA}")
+            finally:
+                await bootstrap.close()
+            if pool is not None:
+                await pool.close()
+            pool = await asyncpg.create_pool(
+                DATABASE_URL, min_size=1, max_size=5,
+                server_settings={"search_path": DB_SCHEMA}
+            )
+            log.info("Connected to PostgreSQL schema %s", DB_SCHEMA)
             return
         except Exception as e:
-            log.error("DB connect failed (%s) retry %s", e, i)
+            log.error("DB connect failed (%s) retry %s", e, i + 1)
             await asyncio.sleep(3)
     raise SystemExit("DB unreachable")
 
@@ -158,18 +174,96 @@ def K(text, style=None):
     return KB(text, api_kwargs={"style": style} if style else None)
 
 
-M_NEW, M_ORD, M_OFFER, M_HIST = "🛒 New Order", "📦 My Orders", "🎁 Today's Offer", "📜 History"
-M_SUP, M_RATE, M_TIP, M_CONT, M_ADM = "💬 Support", "⭐ Rate Us", "💝 Tip", "📞 Contact", "🛠 Admin Panel"
-MENU_TEXTS = [M_NEW, M_ORD, M_OFFER, M_HIST, M_SUP, M_RATE, M_TIP, M_CONT, M_ADM]
+LABELS = {
+    "new": ("🛒 New Order", "success"), "orders": ("📦 My Orders", "primary"), "offer": ("🎁 Today's Offer", "primary"),
+    "hist": ("📜 History", "primary"), "support": ("💬 Support", "danger"), "rate": ("⭐ Rate Us", "success"),
+    "tip": ("💝 Tip", "success"), "contact": ("📞 Contact", "primary"), "help": ("ℹ️ Help", "primary"),
+    "cancel": ("❌ Cancel", "danger"), "admin": ("🛠 Admin Panel", "danger")}
+STYLES = [None, "primary", "success", "danger"]
+LBL, LBLREV, BLOCKED = {}, {}, set()
+
+
+async def load_cache():
+    """Menu labels/colours/visibility (admin editable) + blocked users."""
+    rows = await q("select key,value from settings where key like 'lbl:%' or key like 'sty:%' or key like 'hid:%'")
+    raw = {r["key"]: r["value"] for r in rows}
+    LBL.clear(); LBLREV.clear()
+    for k, (t, st) in LABELS.items():
+        text = raw.get(f"lbl:{k}", t)
+        LBL[k] = {"t": text, "s": (raw.get(f"sty:{k}", st or "") or None),
+                  "h": raw.get(f"hid:{k}") == "1" and k not in ("cancel", "admin")}
+        LBLREV[text] = k
+    BLOCKED.clear()
+    BLOCKED.update(r["id"] for r in await q("select id from users where blocked"))
 
 
 def main_kb(admin=False):
-    rows = [[K(M_NEW, "success"), K(M_ORD, "primary")],
-            [K(M_OFFER, "primary"), K(M_HIST, "primary")],
-            [K(M_SUP, "danger"), K(M_RATE, "success")],
-            [K(M_TIP, "success"), K(M_CONT, "primary")]]
-    if admin: rows.append([K(M_ADM, "danger")])
+    btns = [K(LBL[k]["t"], LBL[k]["s"]) for k in LABELS if k != "admin" and not LBL[k]["h"]]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    if admin: rows.append([K(LBL["admin"]["t"], LBL["admin"]["s"])])
     return RM(rows, resize_keyboard=True, is_persistent=True, input_field_placeholder="Swiggy Palace 🍽")
+
+
+class MenuFilter(filters.MessageFilter):
+    def filter(self, message):
+        return bool(message.text) and message.text in LBLREV
+
+
+HELP_USER = ("ℹ️ <b>Help – Kaise use karein</b>\n\n"
+             "1️⃣ 🛒 <b>New Order</b> dabao → address link → cart link → screenshot → quantity.\n"
+             "2️⃣ Admin price bhejega → ✅ Accept ya 🤝 Negotiate.\n"
+             "3️⃣ Palace QR (agar charge ho) par pay karke screenshot ya UTR bhejo.\n"
+             "4️⃣ Admin Swiggy QR bhejega → pay karke proof bhejo.\n"
+             "5️⃣ Tracking link milega. Delivery ke baad ⭐ rate karo.\n\n"
+             "📦 <b>My Orders</b> – status dekho / cancel request\n"
+             "💬 <b>Support</b> – admin se live chat\n"
+             "🎁 <b>Offer</b> – aaj ka offer\n"
+             "❌ <b>Cancel</b> – jo bhi chal raha ho use ek click me rok do (type karne ki zaroorat nahi)")
+HELP_ADMIN = ("🛠 <b>Admin Guide</b>\n\n<b>Order flow</b>\n"
+              "1. New order alert → ✅ Accept / ❌ Reject\n"
+              "2. 💰 Set Price → <code>450</code> ya <code>450 30</code> (Swiggy price, Palace charge)\n"
+              "3. Customer accept kare → Palace QR (agar charge) → proof aaye to ✅ Verify\n"
+              "4. 📲 Swiggy QR (photo) upload → customer pay kare → proof verify\n"
+              "5. 🚚 Send Tracking → 1 ghante baad auto Delivered (ticket open ho to nahi)\n\n"
+              "<b>Support</b>: ticket message par Telegram <b>Reply</b> karo = customer ko chala jata hai. /close ID\n\n"
+              "<b>Panel buttons</b>: ✏️ Edit Menu (naam/colour/hide) • ⚙️ Settings • 👥 Customers (block) • "
+              "🗄 Storage • 📊 Reports • 💾 Backup • 📢 Broadcast\n\n"
+              "<b>Order edit</b>: order kholo → ✏️ Edit (address/cart/qty), 👤 Assign, 🗑 Delete\n\n"
+              "<b>Commands</b>: /admin /order /find /price /note /priority /assign /refund /done /tickets /close /broadcast "
+              "/setoffer /setwelcome /setcontact /setcharge /stats /report /export /backup /addadmin /removeadmin /logs /cancel\n\n"
+              "<b>❌ Cancel</b>: koi bhi input beech me rokna ho to Cancel dabao.\n\n"
+              "<b>Render free DB (30 din)</b>: bot khud backup bhejta hai. Expiry se pehle naya Postgres banao → "
+              "DATABASE_URL badlo → redeploy → backup <code>.json</code> file bhejo caption <code>/restore</code> ke saath (sirf super admin).")
+
+
+async def menu_router(update, ctx):
+    key = LBLREV.get(update.message.text)
+    if key is None or (key == "admin" and not await is_admin(update.effective_user.id)): return
+    if key != "cancel": ctx.user_data.clear()
+    await MENU_FUNCS[key](update, ctx)
+
+
+async def do_cancel(update, ctx):
+    had = ctx.user_data.get("stage")
+    ctx.user_data.clear()
+    t = await q("select id from tickets where user_id=$1 and status='open'", update.effective_user.id, val=True)
+    kb = IM([[B("🔒 Close ticket", "tk:close", "danger")]]) if t else None
+    await update.message.reply_text("❌ Cancel ho gaya. Menu se dobara chuno 👇" if had else "ℹ️ Abhi kuch pending nahi tha.",
+                                    reply_markup=kb)
+
+
+async def help_cmd(update, ctx):
+    await update.message.reply_text(await setting("help", HELP_USER))
+    if await is_admin(update.effective_user.id):
+        await update.message.reply_text(HELP_ADMIN)
+
+
+async def gate(update, ctx):
+    u = update.effective_user
+    if u and u.id in BLOCKED and u.id not in await admin_ids():
+        if update.callback_query: await update.callback_query.answer("🚫 Access band hai", show_alert=True)
+        elif update.message: await update.message.reply_text("🚫 Aapka access band hai.")
+        raise ApplicationHandlerStop
 
 
 def f(x):
@@ -190,13 +284,15 @@ def admin_kb(o):
     if s == "pending": r.append([B("✅ Accept", f"ad:acc:{i}", "success"), B("❌ Reject", f"ad:rej:{i}", "danger")])
     if s in ("pending", "review_ok", "quoted", "negotiating", "awaiting_pay1"):
         r.append([B("💰 Set Price", f"ad:price:{i}", "primary")])
-    if s == "awaiting_swqr": r.append([B("📲 Upload Swiggy QR", f"ad:swqr:{i}", "primary")])
+    if s in ("awaiting_swqr", "awaiting_pay2"): r.append([B("📲 Swiggy QR", f"ad:swqr:{i}", "primary")])
     if s == "processing": r.append([B("🚚 Send Tracking", f"ad:track:{i}", "success")])
     if s == "tracking": r.append([B("✅ Mark Delivered", f"ad:done:{i}", "success")])
     if s in ("awaiting_pay1", "pay1_review", "awaiting_swqr", "awaiting_pay2", "pay2_review", "processing", "tracking"):
         r.append([B("♻️ Refund", f"ad:refund:{i}", "danger")])
     r.append([B("📝 Note", f"ad:note:{i}", "primary"), B("💬 Message user", f"ad:msg:{i}", "primary")])
     r.append([B("🔼 Priority", f"ad:prio:{i}", "primary"), B("📜 History", f"ad:hist:{i}", "primary")])
+    r.append([B("✏️ Edit", f"ad:edit:{i}", "primary"), B("👤 Assign", f"ad:asg:{i}", "primary")])
+    r.append([B("🗑 Delete", f"ad:del:{i}", "danger")])
     return IM(r)
 
 
@@ -472,32 +568,43 @@ async def create_order(update, ctx, qty):
 
 
 # ---------------------------------------------------------------- ADMIN SIDE
-async def admin_panel(update, ctx):
-    if not await is_admin(update.effective_user.id): return
+async def panel_send(target):
     c = {k: await q("select count(*) from orders where status=any($1)", list(v), val=True) for k, v in GROUPS.items()}
     tk = await q("select count(*) from tickets where status='open'", val=True)
     kb = IM([[B(f"🆕 New ({c['new']})", "ad:list:new", "success"), B(f"⏳ Pending ({c['pend']})", "ad:list:pend", "primary")],
              [B(f"⚙️ Active ({c['active']})", "ad:list:active", "primary"), B(f"✅ Completed ({c['done']})", "ad:list:done", "success")],
              [B(f"❌ Rejected ({c['rej']})", "ad:list:rej", "danger"), B(f"🎫 Tickets ({tk})", "ad:tickets", "danger")],
-             [B("📊 Stats", "ad:stats", "primary"), B("📢 Broadcast", "ad:bc", "primary")],
-             [B("🖼 Palace QR", "ad:pqr", "primary"), B("🎁 Offer", "ad:offer", "primary")]])
-    await update.message.reply_text("🛠 <b>Admin Dashboard</b>\n\nCommands: /order /find /price /note /priority /assign /refund /done /tickets /close "
-                                    "/broadcast /setoffer /setwelcome /setcontact /setcharge /stats /report /export /backup "
-                                    "/addadmin /removeadmin /logs", reply_markup=kb)
+             [B("👥 Customers", "ad:cust:0", "primary"), B("📊 Reports", "ad:reps", "primary")],
+             [B("📢 Broadcast", "ad:bc", "primary"), B("🎁 Offer", "ad:offer", "primary")],
+             [B("🖼 Palace QR", "ad:pqr", "primary"), B("✏️ Edit Menu", "ad:menu", "primary")],
+             [B("⚙️ Settings", "ad:settings", "primary"), B("🗄 Storage", "ad:storage", "primary")],
+             [B("📤 Export CSV", "ad:export", "success"), B("💾 Backup", "ad:backup", "success")],
+             [B("📈 Stats", "ad:stats", "primary"), B("❓ Admin Guide", "ad:guide", "primary")]])
+    await target.reply_text("🛠 <b>Admin Dashboard</b>\nHelp: /help", reply_markup=kb)
+
+
+async def admin_panel(update, ctx):
+    if await is_admin(update.effective_user.id): await panel_send(update.message)
+
+
+async def db_size_mb():
+    return float(await q("select pg_database_size(current_database())", val=True)) / 1048576
 
 
 async def stats_text():
     async def n(w=""):
         return await q(f"select count(*) from orders {w}", val=True)
-    rev = await q("select coalesce(sum(coalesce(price,0)+coalesce(charge,0)),0) from orders where status='delivered'", val=True)
+    arch = await q("select coalesce(sum(orders),0) o, coalesce(sum(delivered),0) d, coalesce(sum(revenue),0) r from archive", one=True)
+    rev = float(await q("select coalesce(sum(coalesce(price,0)+coalesce(charge,0)),0) from orders where status='delivered'", val=True)) + float(arch["r"])
     cust = await q("select count(*) from users", val=True)
     pend = await q("select count(*) from orders where status=any($1)", list(GROUPS["pend"] + GROUPS["new"]), val=True)
     today = await n("where created>=date_trunc('day',now())")
-    done = await n("where status='delivered'")
+    done = await n("where status='delivered'") + arch["d"]
     bad = await n("where status in ('cancelled','rejected','refunded')")
     avg = await q("select round(avg(stars),2) from reviews", val=True)
-    return (f"📊 <b>Stats</b>\n👥 Customers: {cust}\n📦 Orders: {await n()}\n📅 Today: {today}\n⏳ Pending: {pend}\n"
-            f"✅ Completed: {done}\n🚫 Cancelled/Rejected: {bad}\n💰 Revenue (delivered): ₹{f(float(rev))}\n⭐ Avg rating: {avg or '-'}")
+    return (f"📊 <b>Stats</b>\n👥 Customers: {cust}\n📦 Orders (total): {await n() + arch['o']}\n📅 Today: {today}\n⏳ Pending: {pend}\n"
+            f"✅ Completed: {done}\n🚫 Cancelled/Rejected: {bad}\n💰 Revenue (delivered): ₹{f(rev)}\n"
+            f"⭐ Avg rating: {avg or '-'}\n💾 DB: {await db_size_mb():.1f} MB")
 
 
 async def report(period):
@@ -508,16 +615,220 @@ async def report(period):
     return f"📈 <b>{period.title()} report</b>\nOrders: {r['c']}\nDelivered: {r['d']}\nCustomers: {r['u']}\nRevenue: ₹{f(float(r['rev']))}"
 
 
-async def show_list(target, group):
-    rows = await q("select * from orders where status=any($1) order by priority desc, id desc limit 30", list(GROUPS[group]))
+def nav(prefix, page, total, size=10):
+    r = []
+    if page > 0: r.append(B("⬅️ Prev", f"{prefix}:{page - 1}", "primary"))
+    if (page + 1) * size < total: r.append(B("Next ➡️", f"{prefix}:{page + 1}", "primary"))
+    return r
+
+
+async def show_list(target, group, page=0):
+    st = list(GROUPS[group])
+    total = await q("select count(*) from orders where status=any($1)", st, val=True)
+    rows = await q("select * from orders where status=any($1) order by priority desc, id desc limit 10 offset $2", st, page * 10)
     if not rows: return await target.reply_text("Koi order nahi.")
-    kb = IM([[B(f"#{o['id']} • {STATUS[o['status']]} • ₹{f(o['price'])}", f"ad:view:{o['id']}", "primary")] for o in rows])
-    await target.reply_text(f"📋 <b>{group.upper()}</b> orders", reply_markup=kb)
+    kb = [[B(f"#{o['id']} • {STATUS[o['status']]} • ₹{f(o['price'])}", f"ad:view:{o['id']}", "primary")] for o in rows]
+    n = nav(f"ad:list:{group}", page, total)
+    if n: kb.append(n)
+    kb.append([B("⬅️ Panel", "ad:panel")])
+    await target.reply_text(f"📋 <b>{group.upper()}</b> orders ({total})", reply_markup=IM(kb))
+
+
+# ---- menu editor
+async def menu_screen(target):
+    kb = [[B(f"{'🙈' if v['h'] else '✏️'} {v['t']}", f"ad:mk:{k}", v["s"] or "primary")] for k, v in LBL.items()]
+    kb.append([B("📲 Push menu to all users", "ad:mpush", "success")])
+    kb.append([B("⬅️ Panel", "ad:panel")])
+    await target.reply_text("✏️ <b>Menu editor</b>\nButton chuno → rename / colour / hide.", reply_markup=IM(kb))
+
+
+async def menu_key(target, k):
+    v = LBL[k]
+    kb = IM([[B("✏️ Rename", f"ad:mr:{k}", "primary"), B("🎨 Colour", f"ad:mc:{k}", v["s"] or "primary")],
+             [B("👁 Show/Hide", f"ad:mh:{k}", "primary"), B("♻️ Reset", f"ad:mz:{k}", "danger")],
+             [B("⬅️ Back", "ad:menu")]])
+    await target.reply_text(f"🔘 <b>{esc(v['t'])}</b>\nColour: {v['s'] or 'default'}\nStatus: {'Hidden 🙈' if v['h'] else 'Visible 👁'}", reply_markup=kb)
+
+
+async def set_lbl(k, field, val):
+    await set_setting(f"{field}:{k}", val)
+    await load_cache()
+
+
+async def push_menu(ctx, target):
+    users = await q("select id from users where not coalesce(blocked,false)")
+    admins = await admin_ids()
+    n = 0
+    for r in users:
+        try:
+            await ctx.bot.send_message(r["id"], "🔄 Menu update ho gaya.", reply_markup=main_kb(r["id"] in admins)); n += 1
+        except TelegramError: pass
+        await asyncio.sleep(0.05)
+    await target.reply_text(f"✅ {n} users ko naya menu bheja.")
+
+
+# ---- settings
+SETTING_KEYS = {"welcome": ("👋 Welcome text", "text"), "contact": ("📞 Contact text", "text"), "help": ("ℹ️ Help text", "text"),
+                "default_charge": ("🏛 Default Palace charge ₹", "num"), "auto_min": ("⏱ Auto-deliver (min)", "num"),
+                "keep_days": ("🗑 Keep finished orders (days)", "num"), "backup_days": ("💾 Auto-backup every (days)", "num")}
+SET_DEF = {"default_charge": "0", "auto_min": str(AUTO_DELIVER_MIN), "keep_days": "90", "backup_days": "7"}
+SET_MIN = {"default_charge": 0, "auto_min": 1, "keep_days": 7, "backup_days": 1}
+
+
+async def settings_screen(target):
+    lines = []
+    for k, (label, kind) in SETTING_KEYS.items():
+        val = await setting(k, SET_DEF.get(k)) if kind == "num" else ("custom ✅" if await setting(k) else "default")
+        lines.append(f"{label}: <b>{val}</b>")
+    kb = [[B(v[0], f"ad:set:{k}", "primary")] for k, v in SETTING_KEYS.items()]
+    kb.append([B("⬅️ Panel", "ad:panel")])
+    await target.reply_text("⚙️ <b>Bot settings</b>\n" + "\n".join(lines) + f"\n\n👮 Admins: <code>{', '.join(map(str, sorted(await admin_ids())))}</code>\n"
+                            "(admin add/remove: /addadmin /removeadmin)", reply_markup=IM(kb))
+
+
+# ---- customers
+async def cust_list(target, page):
+    total = await q("select count(*) from users", val=True)
+    rows = await q("select u.id,u.name,u.blocked,(select count(*) from orders o where o.user_id=u.id) n from users u "
+                   "order by u.created desc limit 10 offset $1", page * 10)
+    kb = [[B(f"{'🚫' if r['blocked'] else '👤'} {(r['name'] or '-')[:20]} • {r['n']}", f"ad:cu:{r['id']}", "primary")] for r in rows]
+    n = nav("ad:cust", page, total)
+    if n: kb.append(n)
+    kb.append([B("⬅️ Panel", "ad:panel")])
+    await target.reply_text(f"👥 <b>Customers</b> ({total})", reply_markup=IM(kb))
+
+
+async def cust_view(target, uid):
+    u = await q("select * from users where id=$1", uid, one=True)
+    if not u: return await target.reply_text("User nahi mila.")
+    st = await q("select count(*) n, count(*) filter (where status='delivered') d, "
+                 "coalesce(sum(coalesce(price,0)+coalesce(charge,0)) filter (where status='delivered'),0) s from orders where user_id=$1", uid, one=True)
+    kb = IM([[B("📦 Orders", f"ad:cuo:{uid}", "primary"), B("✅ Unblock" if u["blocked"] else "🚫 Block", f"ad:cub:{uid}",
+                                                           "success" if u["blocked"] else "danger")],
+             [B("💬 Message", f"ad:cum:{uid}", "primary"), B("⬅️ Back", "ad:cust:0")]])
+    await target.reply_text(f"👤 <b>{esc(u['name'] or '-')}</b>\nID: <code>{uid}</code>  @{u['username'] or '-'}\n"
+                            f"Joined: {u['created'].astimezone(IST):%d-%b-%Y}\nOrders: {st['n']} | Delivered: {st['d']}\n"
+                            f"Spent: ₹{f(float(st['s']))}\nStatus: {'🚫 Blocked' if u['blocked'] else '✅ Active'}", reply_markup=kb)
+
+
+# ---- storage / retention / backup / restore
+BACKUP_TABLES = ("users", "admins", "settings", "orders", "events", "payments", "tickets", "reviews", "tips", "archive")
+TS_COLS = {"created", "updated", "track_at", "closed_at"}
+FINISHED = "('delivered','rejected','cancelled','refunded')"
+
+
+async def purge(days):
+    """Archive totals of finished orders older than `days`, then delete them (+events/payments) and old logs/tickets."""
+    await q(f"""with gone as (delete from orders where status in {FINISHED} and updated < now() - make_interval(days => $1)
+                  returning id, created, status, price, charge),
+                e as (delete from events where order_id in (select id from gone)),
+                p as (delete from payments where order_id in (select id from gone))
+                insert into archive(day,orders,delivered,revenue)
+                select created::date, count(*), count(*) filter (where status='delivered'),
+                       coalesce(sum(coalesce(price,0)+coalesce(charge,0)) filter (where status='delivered'),0)
+                from gone group by 1
+                on conflict (day) do update set orders=archive.orders+excluded.orders,
+                  delivered=archive.delivered+excluded.delivered, revenue=archive.revenue+excluded.revenue""", days, exe=True)
+    await q("delete from events where created < now() - make_interval(days => $1)", days, exe=True)
+    await q("delete from logs where created < now() - make_interval(days => $1)", days, exe=True)
+    await q("delete from msgmap where ticket_id in (select id from tickets where status='closed' and closed_at < now() - make_interval(days => $1))", days, exe=True)
+    await q("delete from tickets where status='closed' and closed_at < now() - make_interval(days => $1)", days, exe=True)
+
+
+async def storage_screen(target):
+    size = await db_size_mb()
+    keep = int(float(await setting("keep_days", SET_DEF["keep_days"])))
+    cnt = {t: await q(f"select count(*) from {t}", val=True) for t in ("users", "orders", "events", "payments", "tickets")}
+    created = await setting("db_created")
+    age = (datetime.now(timezone.utc) - datetime.fromisoformat(created)).days if created else 0
+    await target.reply_text(
+        f"🗄 <b>Storage</b>\nDB size: <b>{size:.1f} MB</b> / {DB_LIMIT_MB} MB ({size / DB_LIMIT_MB * 100:.1f}%)\n"
+        f"Rows → users {cnt['users']}, orders {cnt['orders']}, events {cnt['events']}, payments {cnt['payments']}, tickets {cnt['tickets']}\n\n"
+        f"🕒 DB age: <b>{age} din</b> (Render free DB {DB_EXPIRY_DAYS} din me expire hota hai)\n"
+        f"🧹 Auto-clean: finished orders {keep} din baad archive + delete (totals/revenue bache rehte hain)\n"
+        f"💡 Photos DB me save nahi hoti (sirf Telegram file-id), isliye 100+ orders/din me bhi DB bahut chhota rehta hai.",
+        reply_markup=IM([[B("🧹 Clean now", "ad:clean", "primary"), B("💾 Backup now", "ad:backup", "success")], [B("⬅️ Panel", "ad:panel")]]))
+
+
+async def make_backup():
+    data = {t: json.loads(await q(f"select coalesce(json_agg(x),'[]'::json) from {t} x", val=True)) for t in BACKUP_TABLES}
+    return json.dumps(data, default=str).encode()
+
+
+async def auto_backup(ctx, caption="💾 Auto backup"):
+    data, name = await make_backup(), f"backup_{datetime.now(IST):%Y%m%d_%H%M}.json"
+    for aid in (SUPER_ADMINS or await admin_ids()):
+        try: await ctx.bot.send_document(aid, io.BytesIO(data), filename=name, caption=caption)
+        except TelegramError as e: log.warning("backup send fail %s", e)
+
+
+async def maintenance(ctx):
+    try:
+        now = datetime.now(timezone.utc)
+        await purge(int(float(await setting("keep_days", SET_DEF["keep_days"]))))
+        size = await db_size_mb()
+        if size > DB_LIMIT_MB * 0.85:
+            await purge(15)
+            await notify_admins(ctx, f"⚠️ DB size {size:.0f} MB (limit {DB_LIMIT_MB} MB). 15+ din purane finished orders archive kar diye.")
+        last = await setting("last_backup")
+        if not last: await set_setting("last_backup", now.isoformat())
+        elif now - datetime.fromisoformat(last) >= timedelta(days=float(await setting("backup_days", SET_DEF["backup_days"]))):
+            await auto_backup(ctx); await set_setting("last_backup", now.isoformat())
+        created = await setting("db_created")
+        if created and (now - datetime.fromisoformat(created)).days >= DB_EXPIRY_DAYS - 5 and await setting("expiry_alert") != str(now.date()):
+            await set_setting("expiry_alert", str(now.date()))
+            await notify_admins(ctx, "⏰ <b>Render free DB jaldi expire hone wala hai!</b>\nNaya Postgres banao → DATABASE_URL badlo → redeploy → "
+                                     "neeche wali backup file bhejo caption <code>/restore</code> ke saath.")
+            await auto_backup(ctx, "💾 Latest backup (expiry se pehle)")
+            await set_setting("last_backup", now.isoformat())
+    except Exception:
+        log.exception("maintenance failed")
+
+
+def conv(c, v):
+    if v is None: return None
+    if c in TS_COLS: return datetime.fromisoformat(v)
+    if c == "day": return date.fromisoformat(v)
+    return v
+
+
+async def do_restore(update, ctx):
+    m = update.message
+    if update.effective_user.id not in SUPER_ADMINS: return
+    try:
+        raw = await (await m.document.get_file()).download_as_bytearray()
+        data, n = json.loads(bytes(raw)), 0
+        for t in BACKUP_TABLES:
+            for r in data.get(t, []):
+                if t == "settings" and r.get("key") in ("db_created", "last_backup", "expiry_alert"): continue
+                cols = [c for c in r if re.fullmatch(r"[a-z_]+", c)]
+                ph = ",".join(f"${i + 1}" for i in range(len(cols)))
+                await q(f"insert into {t}({','.join(cols)}) values({ph}) on conflict do nothing", *[conv(c, r[c]) for c in cols], exe=True)
+                n += 1
+        for t in ("orders", "events", "payments", "tickets", "reviews", "tips"):
+            await q(f"select setval(pg_get_serial_sequence('{t}','id'), (select greatest(coalesce(max(id),1),1) from {t}))", val=True)
+        await load_cache()
+        await m.reply_text(f"✅ Restore complete: {n} rows.")
+    except Exception as e:
+        log.exception("restore failed")
+        await m.reply_text(f"⚠️ Restore fail: {esc(str(e)[:200])}")
+
+
+async def send_export(target):
+    rows = await q("select * from orders order by id")
+    buf = io.StringIO(); w = csv.writer(buf)
+    w.writerow(["id", "user_id", "status", "qty", "price", "charge", "created", "cart_link"])
+    for o in rows: w.writerow([o["id"], o["user_id"], o["status"], o["qty"], o["price"], o["charge"], o["created"], o["cart_link"]])
+    await target.reply_document(io.BytesIO(buf.getvalue().encode()), filename="orders.csv")
+
+
+async def send_backup_to(target):
+    await target.reply_document(io.BytesIO(await make_backup()), filename=f"backup_{datetime.now(IST):%Y%m%d_%H%M}.json")
 
 
 async def do_swqr(ctx, oid, fid, aid):
     o = await get_order(oid)
-    if not o or o["status"] != "awaiting_swqr": return "⚠️ Order is stage mein nahi hai."
+    if not o or o["status"] not in ("awaiting_swqr", "awaiting_pay2"): return "⚠️ Order is stage mein nahi hai."
     await q("update orders set swiggy_qr=$2, status='awaiting_pay2' where id=$1", oid, fid, exe=True)
     await ev(oid, "Swiggy QR sent"); await alog(aid, "swiggy_qr", str(oid))
     await tell(ctx, o["user_id"], f"💳 <b>Payment 2 – Swiggy</b>\nOrder #{oid}\nPay: <b>₹{f(o['price'])}</b>\nPayment ke baad proof bhejo.",
@@ -562,8 +873,47 @@ async def admin_stage(update, ctx, st):
         ctx.user_data.clear()
         return await broadcast(ctx, m, txt)
     if st == "a_offer":
-        await set_setting("offer", txt); ctx.user_data.clear()
+        await set_setting("offer", esc(txt)); ctx.user_data.clear()
         return await m.reply_text("🎁 Offer update ho gaya.")
+    if st == "a_label":
+        k, t = ctx.user_data["key"], txt
+        if not t or len(t) > 28 or "\n" in t: return await m.reply_text("⚠️ Naam 1-28 characters ka ho.")
+        if t in LBLREV and LBLREV[t] != k: return await m.reply_text("⚠️ Ye naam kisi aur button ka hai.")
+        await set_lbl(k, "lbl", t); ctx.user_data.clear()
+        return await m.reply_text("✅ Rename ho gaya. ✏️ Edit Menu → 📲 Push se sabko naya menu bhejo.", reply_markup=main_kb(True))
+    if st == "a_set":
+        k = ctx.user_data["key"]
+        if SETTING_KEYS[k][1] == "num":
+            v = nums(txt)
+            if not v or len(v) != 1 or v[0] < SET_MIN[k]: return await m.reply_text(f"⚠️ Number bhejo (minimum {SET_MIN[k]}).")
+            val = f"{v[0]:g}"
+        else:
+            val = esc(txt)[:3000]
+        await set_setting(k, val); ctx.user_data.clear(); await alog(aid, "setting", k)
+        return await m.reply_text("✅ Setting save ho gayi.")
+    if st == "a_edit":
+        fld, oid = ctx.user_data.get("field"), ctx.user_data.get("oid")
+        if fld in ("address", "cart_link"):
+            if not URL_RE.match(txt): return await m.reply_text("⚠️ Valid link bhejo (https://...)")
+            val = txt
+        elif fld == "qty":
+            if not txt.isdigit() or not 1 <= int(txt) <= 500: return await m.reply_text("⚠️ 1-500 number bhejo.")
+            val = int(txt)
+        else:
+            ctx.user_data.clear(); return
+        await q(f"update orders set {fld}=$2 where id=$1", oid, val, exe=True)
+        await ev(oid, f"Admin edited {fld}"); await alog(aid, "edit_order", f"{oid} {fld}")
+        o = await get_order(oid); ctx.user_data.clear()
+        await tell(ctx, o["user_id"], f"✏️ Order #{oid} update hua ({fld}).")
+        return await m.reply_text("✅ Updated.\n" + card(o), reply_markup=admin_kb(o))
+    if st == "a_assign":
+        if not txt.isdigit() or int(txt) not in await admin_ids(): return await m.reply_text("⚠️ Valid admin Telegram ID bhejo.")
+        await q("update orders set assigned=$2 where id=$1", arg, int(txt), exe=True); ctx.user_data.clear()
+        await tell(ctx, int(txt), f"📌 Order #{arg} aapko assign hua.")
+        return await m.reply_text("✅ Assigned.")
+    if st == "a_umsg":
+        await tell(ctx, ctx.user_data["uid"], f"👨‍💼 <b>Admin</b>\n{esc(txt)}"); ctx.user_data.clear()
+        return await m.reply_text("✅ Message bhej diya.")
     if st == "a_pqr":
         if not m.photo: return await m.reply_text("⚠️ Photo bhejo.")
         await set_setting("palace_qr", m.photo[-1].file_id); ctx.user_data.clear()
@@ -677,7 +1027,52 @@ async def cb(update: Update, ctx):
 async def admin_cb(c, ctx, d):
     a, msg, aid = d[0], c.message, c.from_user.id
     ud = ctx.user_data
-    if a == "list": return await show_list(msg, d[1])
+    if a == "list": return await show_list(msg, d[1], int(d[2]) if len(d) > 2 else 0)
+    if a == "panel": return await panel_send(msg)
+    if a == "reps":
+        return await msg.reply_text("📊 Report chuno:", reply_markup=IM([[B("Daily", "ad:rep:daily", "primary"), B("Weekly", "ad:rep:weekly", "primary"),
+                                                                      B("Monthly", "ad:rep:monthly", "primary")], [B("⬅️ Panel", "ad:panel")]]))
+    if a == "rep": return await msg.reply_text(await report(d[1]))
+    if a == "export": return await send_export(msg)
+    if a == "backup": return await send_backup_to(msg)
+    if a == "guide": return await msg.reply_text(HELP_ADMIN)
+    if a == "menu": return await menu_screen(msg)
+    if a == "mk": return await menu_key(msg, d[1])
+    if a == "mr":
+        ud.update(stage="a_label", key=d[1])
+        return await msg.reply_text(f"✏️ '{esc(LBL[d[1]]['t'])}' ka naya naam likho (max 28 chars, emoji ok):")
+    if a == "mc":
+        nxt = STYLES[(STYLES.index(LBL[d[1]]["s"]) + 1) % len(STYLES)]
+        await set_lbl(d[1], "sty", nxt or ""); return await menu_key(msg, d[1])
+    if a == "mh":
+        if d[1] in ("cancel", "admin"): return await msg.reply_text("ℹ️ Ye button hide nahi ho sakta.")
+        await set_lbl(d[1], "hid", "0" if LBL[d[1]]["h"] else "1"); return await menu_key(msg, d[1])
+    if a == "mz":
+        await q("delete from settings where key=any($1)", [f"lbl:{d[1]}", f"sty:{d[1]}", f"hid:{d[1]}"], exe=True)
+        await load_cache(); return await menu_key(msg, d[1])
+    if a == "mpush": return await push_menu(ctx, msg)
+    if a == "settings": return await settings_screen(msg)
+    if a == "set":
+        ud.update(stage="a_set", key=d[1])
+        extra = "\n(Number likho)" if SETTING_KEYS[d[1]][1] == "num" else "\n(Plain text likho)"
+        return await msg.reply_text(f"{SETTING_KEYS[d[1]][0]} ka nayi value bhejo.{extra}")
+    if a == "storage": return await storage_screen(msg)
+    if a == "clean":
+        await purge(int(float(await setting("keep_days", SET_DEF["keep_days"])))); await alog(aid, "clean")
+        return await storage_screen(msg)
+    if a == "cust": return await cust_list(msg, int(d[1]))
+    if a == "cu": return await cust_view(msg, int(d[1]))
+    if a == "cuo":
+        rows = await q("select * from orders where user_id=$1 order by id desc limit 20", int(d[1]))
+        kb = [[B(f"#{o['id']} • {STATUS[o['status']]}", f"ad:view:{o['id']}", "primary")] for o in rows]
+        return await msg.reply_text("📦 Orders" if rows else "Koi order nahi.", reply_markup=IM(kb) if kb else None)
+    if a == "cub":
+        uid = int(d[1])
+        await q("update users set blocked = not coalesce(blocked,false) where id=$1", uid, exe=True)
+        await load_cache(); await alog(aid, "block_toggle", str(uid))
+        return await cust_view(msg, uid)
+    if a == "cum":
+        ud.update(stage="a_umsg", uid=int(d[1])); return await msg.reply_text("💬 Customer ko message likho:")
     if a == "tickets": return await tickets_cmd(msg)
     if a == "stats": return await msg.reply_text(await stats_text())
     if a == "bc":
@@ -745,6 +1140,21 @@ async def admin_cb(c, ctx, d):
     if a == "prio":
         await q("update orders set priority=(priority+1)%4 where id=$1", oid, exe=True)
         return await msg.reply_text(f"🔼 Priority updated (0-3).")
+    if a == "edit":
+        return await msg.reply_text("✏️ Kya edit karna hai?", reply_markup=IM([[B("📍 Address", f"ad:ef:{oid}:address", "primary"),
+                                                                           B("🛒 Cart link", f"ad:ef:{oid}:cart_link", "primary")],
+                                                                          [B("🔢 Quantity", f"ad:ef:{oid}:qty", "primary")]]))
+    if a == "ef" and d[2] in ("address", "cart_link", "qty"):
+        ud.update(stage="a_edit", oid=oid, field=d[2]); return await msg.reply_text("✏️ Nayi value bhejo:")
+    if a == "asg":
+        ud.update(stage="a_assign", oid=oid); return await msg.reply_text("👤 Jis admin ko assign karna hai uska Telegram ID bhejo:")
+    if a == "del":
+        return await msg.reply_text(f"🗑 Order #{oid} permanently delete karein?",
+                                    reply_markup=IM([[B("✅ Haan, delete", f"ad:delok:{oid}", "danger"), B("↩️ Nahi", "ad:panel", "primary")]]))
+    if a == "delok":
+        for t in ("events", "payments"): await q(f"delete from {t} where order_id=$1", oid, exe=True)
+        await q("delete from orders where id=$1", oid, exe=True); await alog(aid, "delete_order", str(oid))
+        return await msg.reply_text("🗑 Order delete ho gaya.")
     if a == "done":
         return await mark_delivered(ctx, oid, aid)
     if a == "refund":
@@ -771,8 +1181,9 @@ async def mark_delivered(ctx, oid, aid=None):
 
 
 async def auto_deliver(ctx):
+    mins = int(float(await setting("auto_min", str(AUTO_DELIVER_MIN))))
     rows = await q("select id from orders o where status='tracking' and track_at < now() - make_interval(mins => $1) "
-                   "and not exists(select 1 from tickets t where t.user_id=o.user_id and t.status='open')", AUTO_DELIVER_MIN)
+                   "and not exists(select 1 from tickets t where t.user_id=o.user_id and t.status='open')", mins)
     for r in rows: await mark_delivered(ctx, r["id"])
 
 
@@ -850,13 +1261,13 @@ async def c_close(u, c):
 async def c_broadcast(u, c): await broadcast(c, u.message, " ".join(c.args))
 
 @admin_cmd
-async def c_setoffer(u, c): await set_setting("offer", " ".join(c.args)); await u.message.reply_text("🎁 Updated.")
+async def c_setoffer(u, c): await set_setting("offer", esc(" ".join(c.args))); await u.message.reply_text("🎁 Updated.")
 
 @admin_cmd
-async def c_setwelcome(u, c): await set_setting("welcome", " ".join(c.args)); await u.message.reply_text("✅ Updated.")
+async def c_setwelcome(u, c): await set_setting("welcome", esc(" ".join(c.args))); await u.message.reply_text("✅ Updated.")
 
 @admin_cmd
-async def c_setcontact(u, c): await set_setting("contact", " ".join(c.args)); await u.message.reply_text("✅ Updated.")
+async def c_setcontact(u, c): await set_setting("contact", esc(" ".join(c.args))); await u.message.reply_text("✅ Updated.")
 
 @admin_cmd
 async def c_setcharge(u, c): await set_setting("default_charge", str(float(c.args[0]))); await u.message.reply_text("✅ Default Palace charge set.")
@@ -868,19 +1279,10 @@ async def c_stats(u, c): await u.message.reply_text(await stats_text())
 async def c_report(u, c): await u.message.reply_text(await report((c.args or ["daily"])[0]))
 
 @admin_cmd
-async def c_export(u, c):
-    rows = await q("select * from orders order by id")
-    buf = io.StringIO(); w = csv.writer(buf)
-    w.writerow(["id", "user_id", "status", "qty", "price", "charge", "created", "cart_link"])
-    for o in rows: w.writerow([o["id"], o["user_id"], o["status"], o["qty"], o["price"], o["charge"], o["created"], o["cart_link"]])
-    await u.message.reply_document(io.BytesIO(buf.getvalue().encode()), filename="orders.csv")
+async def c_export(u, c): await send_export(u.message)
 
 @admin_cmd
-async def c_backup(u, c):
-    data = {t: json.loads(await q(f"select coalesce(json_agg(x),'[]') from {t} x", val=True))
-            for t in ("users", "orders", "payments", "tickets", "reviews", "tips", "events", "settings")}
-    await u.message.reply_document(io.BytesIO(json.dumps(data, default=str, indent=1).encode()),
-                                   filename=f"backup_{datetime.now(IST):%Y%m%d_%H%M}.json")
+async def c_backup(u, c): await send_backup_to(u.message)
 
 @admin_cmd
 async def c_addadmin(u, c):
@@ -897,6 +1299,10 @@ async def c_logs(u, c):
     rows = await q("select * from logs order by id desc limit 20")
     await u.message.reply_text("🧾 <b>Admin logs</b>\n" + "\n".join(
         f"{r['created'].astimezone(IST):%d/%m %H:%M} • {r['admin_id']} • {r['action']} {esc(r['detail'] or '')}" for r in rows))
+
+
+MENU_FUNCS = {"new": new_order, "orders": my_orders, "offer": offer, "hist": history, "support": support, "rate": rate,
+              "tip": tip, "contact": contact, "help": help_cmd, "cancel": do_cancel, "admin": admin_panel}
 
 
 # ---------------------------------------------------------------- RUNTIME
@@ -922,12 +1328,15 @@ async def on_error(update, ctx):
 
 async def post_init(app):
     await connect()
-    await q(SCHEMA, exe=True)
+    await q(SCHEMA_SQL, exe=True)
+    if not await setting("db_created"): await set_setting("db_created", datetime.now(timezone.utc).isoformat())
+    await load_cache()
     await app.bot.delete_webhook(drop_pending_updates=False)
-    log.info("Bot ready")
+    log.info("Bot ready; isolated database schema=%s", DB_SCHEMA)
 
 
 def main():
+    if os.getenv("BOT_HEALTH_SERVER", "0") == "1":\n        threading.Thread(target=health_server, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).defaults(Defaults(parse_mode=ParseMode.HTML)).post_init(post_init).build()
     T = filters.Text
     app.add_handler(CommandHandler("start", start))
@@ -938,18 +1347,17 @@ def main():
                      ("export", c_export), ("backup", c_backup), ("addadmin", c_addadmin), ("removeadmin", c_rmadmin),
                      ("logs", c_logs), ("admin", admin_panel)]:
         app.add_handler(CommandHandler(name, fn))
-    menu = {M_NEW: new_order, M_ORD: my_orders, M_OFFER: offer, M_HIST: history, M_SUP: support,
-            M_RATE: rate, M_TIP: tip, M_CONT: contact, M_ADM: admin_panel}
-    for label, fn in menu.items():
-        async def wrapped(update, ctx, fn=fn):
-            if fn is not new_order: ctx.user_data.clear()
-            await fn(update, ctx)
-        app.add_handler(MessageHandler(T([label]), wrapped))
+    app.add_handler(TypeHandler(Update, gate), group=-1)
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("cancel", do_cancel))
+    app.add_handler(MessageHandler(MenuFilter(), menu_router))
+    app.add_handler(MessageHandler(filters.Document.FileExtension("json") & filters.CaptionRegex(r"^/restore"), do_restore))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.IMAGE) & ~filters.COMMAND, on_msg))
     app.add_error_handler(on_error)
     app.job_queue.run_repeating(auto_deliver, interval=60, first=30)
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, stop_signals=None)
+    app.job_queue.run_repeating(maintenance, interval=3600, first=120)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 
 
 if __name__ == "__main__":
