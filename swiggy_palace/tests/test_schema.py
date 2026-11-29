@@ -12,6 +12,9 @@ async def test_schema_and_constraints():
     try:
         await conn.execute((ROOT/"schema.sql").read_text())
         await conn.execute((ROOT/"migrations/002_complete_workflows.sql").read_text())
+        await conn.execute((ROOT/"migrations/003_admin_complete.sql").read_text())
+        await conn.execute((ROOT/"migrations/004_notification_attachments.sql").read_text())
+        await conn.execute((ROOT/"migrations/005_review_moderation.sql").read_text())
         tg=9911223344
         user=await conn.fetchval("INSERT INTO users(telegram_id,full_name) VALUES($1,'CI Test') RETURNING id",tg)
         order=await conn.fetchval("""INSERT INTO orders(order_code,user_id,cart_url,address_url)

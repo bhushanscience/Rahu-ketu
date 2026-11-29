@@ -40,9 +40,11 @@ async def quoteaccept(update:Update,context:ContextTypes.DEFAULT_TYPE):
         q=await c.fetchrow("SELECT * FROM quotations WHERE order_id=$1 ORDER BY version DESC LIMIT 1",oid)
         if not q or q["status"]!="PENDING": await update.message.reply_text("No pending quote."); return
         await c.execute("UPDATE quotations SET status='ACCEPTED' WHERE id=$1",q["id"])
-        await c.execute("UPDATE orders SET status='PAYMENT_PENDING' WHERE id=$1",oid)
+        await c.execute("UPDATE orders SET status='PAYMENT_PENDING',accepted_at=now(),updated_at=now() WHERE id=$1",oid)
     finally: await c.close()
     await update.message.reply_text("Quote accepted. Admin will issue the payment QR.")
+    if OWNER:
+        await context.bot.send_message(OWNER, "Customer accepted the quotation for order "+str(oid)+". Issue the required payment QR.")
 
 async def quotenegotiate(update:Update,context:ContextTypes.DEFAULT_TYPE):
     if len(context.args)<2: await update.message.reply_text("Use /quotenegotiate ORDER_ID AMOUNT"); return
@@ -96,7 +98,8 @@ async def verifyproof(update:Update,context:ContextTypes.DEFAULT_TYPE):
             if approved:
                 await c.execute("UPDATE payments SET status='VERIFIED',verified_by=$2,verified_at=now() WHERE id=$1",p["payment_id"],OWNER)
                 remaining=await c.fetchval("SELECT count(*) FROM payments WHERE order_id=$1 AND required=TRUE AND status<>'VERIFIED'",p["order_id"])
-                if remaining==0: await c.execute("UPDATE orders SET status='PAID' WHERE id=$1",p["order_id"])
+                if remaining==0: await c.execute("UPDATE orders SET status='PAID',updated_at=now() WHERE id=$1",p["order_id"])
+            await c.execute("INSERT INTO notifications(user_id,order_id,message) SELECT user_id,$1,$2 FROM orders WHERE id=$1",p["order_id"],"Payment proof "+("verified." if approved else "rejected.")+" Please contact support if you need help.")
     finally: await c.close()
     await update.message.reply_text("Proof "+("verified." if approved else "rejected."))
 
@@ -125,8 +128,17 @@ async def qr_upload(update:Update,context:ContextTypes.DEFAULT_TYPE):
     msg=update.message
     if not await _admin(update) or not msg.photo: return
     parts=(msg.caption or "").split()
+    if len(parts)>=3 and parts[0].upper()=="SAVEQR" and parts[1].upper() in {"SWIGGY_ORDER","SERVICE_CHARGE"}:
+        label=" ".join(parts[2:])[:100]
+        c=await connect()
+        try:
+            row=await c.fetchrow("INSERT INTO qr_templates(label,kind,file_id,enabled) VALUES($1,$2,$3,TRUE) RETURNING id",label,parts[1].upper(),msg.photo[-1].file_id)
+        finally:
+            await c.close()
+        await msg.reply_text("QR template saved. Template ID: "+str(row["id"])+". Use it in the admin dashboard.")
+        return
     if len(parts)!=4 or parts[0].upper()!="QR" or parts[2].upper() not in {"SWIGGY_ORDER","SERVICE_CHARGE"}:
-        await msg.reply_text("Admin QR upload format: send a QR photo with caption: QR ORDER_ID SWIGGY_ORDER|SERVICE_CHARGE AMOUNT")
+        await msg.reply_text("Upload a QR for an order with: QR ORDER_ID SWIGGY_ORDER|SERVICE_CHARGE AMOUNT\nOr save a reusable template with: SAVEQR SWIGGY_ORDER|SERVICE_CHARGE LABEL")
         return
     try: oid=int(parts[1]); amount=float(parts[3])
     except ValueError: await msg.reply_text("Invalid order ID/amount."); return
