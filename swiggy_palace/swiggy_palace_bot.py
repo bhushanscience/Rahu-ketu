@@ -53,6 +53,8 @@ MAX_FILE = 10 * 1024 * 1024
 IST = timezone(timedelta(hours=5, minutes=30))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# Telegram API request URLs contain the bot token; never write them to Render logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("palace")
 esc = html.escape
 URL_RE = re.compile(r"^https?://\S{5,500}$")
