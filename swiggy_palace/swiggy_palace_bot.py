@@ -947,7 +947,7 @@ def main():
     app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.IMAGE) & ~filters.COMMAND, on_msg))
     app.add_error_handler(on_error)
     app.job_queue.run_repeating(auto_deliver, interval=60, first=30)
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, stop_signals=None)
 
 
 if __name__ == "__main__":
