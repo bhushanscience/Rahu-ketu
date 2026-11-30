@@ -30,6 +30,9 @@ import mst_userbot as mst
 import mst_queue as queue
 
 logging.basicConfig(level=logging.INFO)
+# Telegram Bot API URLs contain the bot token in their path; never log HTTP request URLs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("doremon")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -39,6 +42,14 @@ PORT = int(os.environ.get("PORT", "10000"))
 IST = ZoneInfo("Asia/Kolkata")
 MAX_NEGOTIATIONS = 3
 AUTO_DELIVER_MIN = 60
+FEATURES = {
+    "doremon_enabled": True,
+    "mst_enabled": True,
+    "mst_mode": "automatic",
+    "feature_palace_charge": False,
+    "feature_negotiation": False,
+    "feature_customer_regenerate_qr": False,
+}
 
 db: asyncpg.Pool = None
 STATE = {}           # customer ka chalu step
@@ -52,6 +63,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_orders(
  id SERIAL PRIMARY KEY, user_id BIGINT, cart_link TEXT, addr_link TEXT, qty INT DEFAULT 1,
+ screenshot_file_id TEXT, pending_qr_file_id TEXT, pending_qr_amount FLOAT8,
+ pending_account_id TEXT, pending_bill_text TEXT,
  priority INT DEFAULT 0, status TEXT DEFAULT 'new', price FLOAT8, charge FLOAT8 DEFAULT 0,
  offer FLOAT8, quote_state TEXT DEFAULT 'none', neg_count INT DEFAULT 0, track TEXT, note TEXT,
  assigned TEXT, mst_order_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), activated_at TIMESTAMPTZ, done_at TIMESTAMPTZ);
@@ -82,21 +95,21 @@ CREATE TABLE IF NOT EXISTS dm_mst_account_qr_guard(
 );
 ALTER TABLE dm_mst_account_qr_guard ADD COLUMN IF NOT EXISTS ban_count INT NOT NULL DEFAULT 0;
 ALTER TABLE dm_mst_account_qr_guard ADD COLUMN IF NOT EXISTS banned_until TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS screenshot_file_id TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_qr_file_id TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_qr_amount FLOAT8;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_account_id TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_bill_text TEXT;
 """
 
 MENU = [
-    ["🟢 🛒 New Order", "🔵 📦 My Orders"],
-    ["🔵 🎁 Today's Offer", "🔵 📜 History"],
-    ["🔴 💬 Support", "🟢 ⭐ Rate Us"],
-    ["🟢 💝 Tip", "🔵 📞 Contact"],
-    ["🔵 ℹ️ Help", "🔴 ❌ Cancel"],
-    ["🔴 🛠 Admin Panel"],
+    ["🛒 New Order", "📦 My Orders"],
+    ["💬 Support", "ℹ️ Help"],
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
-    "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
-    "🔵 📜 History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
-    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
+    "🛒 New Order": "new", "📦 My Orders": "mine",
+    "💬 Support": "support", "ℹ️ Help": "help",
 }
 STATUS = {
     "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
