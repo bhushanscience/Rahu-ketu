@@ -786,7 +786,9 @@ async def admin_cb(q, ctx, p):
     elif act == "rej":
         if o["status"] == "review" and str(oid) not in mst.session_pool_status().get("active_order_keys", []):
             return await q.message.reply_text("MST session active nahi hai. External order cancel confirm kiye bina status reject nahi kar sakte; manual reconciliation required.")
-        await finish_reject(bot, oid, "Admin ne reject kiya")
+        ok = await finish_reject(bot, oid, "Admin ne reject kiya")
+        if not ok:
+            return await q.message.reply_text("MST cancellation confirm nahi hua. Order manual review me rakha gaya hai.")
         await refresh(q, oid)
     elif act == "chg":
         if not FEATURES["feature_palace_charge"]:
@@ -860,17 +862,25 @@ async def admin_cb(q, ctx, p):
 async def finish_reject(bot, oid, reason):
     o = await order(oid)
     if not o or o["status"] in ("completed", "rejected"):
-        return
-    try:
-        await mst.cancel_order(str(oid))
-    except Exception:
-        pass
+        return False
+    protected = o["status"] in ("awaiting_mst_approval", "awaiting_payment", "active", "review")
+    if protected and str(oid) not in mst.session_pool_status().get("active_order_keys", []):
+        return False
+    if str(oid) in mst.session_pool_status().get("active_order_keys", []):
+        try:
+            await mst.cancel_order(str(oid))
+        except Exception as e:
+            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1", oid)
+            await event(oid, f"MST cancellation uncertain; manual review required: {e}")
+            await notify_admins(bot, f"⚠️ Order #{oid}: MST cancellation could not be confirmed; moved to manual review.")
+            return False
     await db.execute("UPDATE dm_orders SET status='rejected', done_at=now() WHERE id=$1", oid)
     await event(oid, reason)
     try:
         await bot.send_message(o["user_id"], f"❌ Order #{oid} reject/cancel ho gaya.")
     except Exception:
         pass
+    return True
 
 
 async def run_accept(bot, oid):
@@ -1153,7 +1163,9 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("⚠️ Order manual review me hai. Duplicate order se bachne ke liye admin confirmation ke bina cancel nahi hoga.")
         if o["status"] == "processing":
             return await q.message.reply_text("Order abhi process ho raha hai, thodi der baad try karo.")
-        await finish_reject(bot, oid, "Customer ne cancel kiya")
+        ok = await finish_reject(bot, oid, "Customer ne cancel kiya")
+        if not ok:
+            return await q.message.reply_text("MST order cancellation confirm nahi hua; admin manual review karega.")
         await notify_admins(bot, f"❌ Order #{oid} customer ne cancel kiya.")
     elif act == "paid":
         if o["status"] != "awaiting_payment" or oid in VERIFYING:
