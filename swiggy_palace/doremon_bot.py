@@ -786,6 +786,8 @@ async def admin_cb(q, ctx, p):
         await bot.send_message(o["user_id"], f"❌ Order #{oid} admin ne reject kar diya.")
         await refresh(q, oid)
     elif act == "rej":
+        if oid in VERIFYING:
+            return await q.message.reply_text("⏳ Order par payment/QR operation chal raha hai. Complete hone dein.")
         if o["status"] == "review" and str(oid) not in mst.session_pool_status().get("active_order_keys", []):
             return await q.message.reply_text("MST session active nahi hai. External order cancel confirm kiye bina status reject nahi kar sakte; manual reconciliation required.")
         ok = await finish_reject(bot, oid, "Admin ne reject kiya")
