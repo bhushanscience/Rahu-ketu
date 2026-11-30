@@ -196,6 +196,20 @@ async def register_qr_attempt(oid, uid, account_id):
     )
 
 
+async def activate_qr_attempt(attempt_id):
+    await db.execute(
+        "UPDATE dm_payment_attempts SET qr_sent_at=now(),expires_at=now()+($2 * interval '1 second') WHERE id=$1 AND status='pending'",
+        int(attempt_id), QR_PAYMENT_SECONDS
+    )
+
+
+async def review_qr_attempt(attempt_id):
+    await db.execute(
+        "UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE id=$1 AND status='pending'",
+        int(attempt_id)
+    )
+
+
 async def settle_unpaid_qr(attempt_id):
     """Atomically count one expired unpaid QR for customer and MST account."""
     async with db.acquire() as conn:
@@ -675,10 +689,15 @@ async def process_mst_job(bot, job, worker_id):
         # Mark payment stage only after MST has returned a QR.
         await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1 AND status='processing'", oid, price, info.get("order_id"))
         await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
-        await bot.send_photo(o["user_id"], info["qr_bytes"],
-            caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke 60 seconds ke andar pay karo, phir ✅ Paid dabao.",
-            reply_markup=pay_kb(oid))
-        await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
+        attempt_id = await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
+        try:
+            await bot.send_photo(o["user_id"], info["qr_bytes"],
+                caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke 60 seconds ke andar pay karo, phir ✅ Paid dabao.",
+                reply_markup=pay_kb(oid))
+        except Exception:
+            await review_qr_attempt(attempt_id)
+            raise
+        await activate_qr_attempt(attempt_id)
         charge = o["charge"] or 0
         fid = await setting("palace_qr")
         if charge > 0:
@@ -806,8 +825,13 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("⏳ Current QR ka 60-second payment session complete hone dein; uske baad new QR request karein.")
         try:
             info = await mst.regenerate_qr(str(oid))
-            await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 60 seconds me payment karein.", reply_markup=pay_kb(oid))
-            await register_qr_attempt(oid, uid, info.get("account_id"))
+            attempt_id = await register_qr_attempt(oid, uid, info.get("account_id"))
+            try:
+                await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 60 seconds me payment karein.", reply_markup=pay_kb(oid))
+            except Exception:
+                await review_qr_attempt(attempt_id)
+                raise
+            await activate_qr_attempt(attempt_id)
         except Exception as e:
             return await q.message.reply_text(f"⚠️ New QR nahi bana: {e}")
 
