@@ -666,7 +666,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await m.reply_text(f"⛔ Temporary ban active hai. {mins} minute baad naya order try karein.")
             return
         dup = await db.fetchval(
-            "SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_mst_approval','awaiting_payment','active')",
+            "SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_mst_approval','awaiting_payment','active','review')",
             uid, st["cart"])
         if dup:
             await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
