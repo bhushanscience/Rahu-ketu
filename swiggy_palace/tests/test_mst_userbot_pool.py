@@ -67,6 +67,21 @@ class AccountPoolTests(unittest.IsolatedAsyncioTestCase):
             await mst.unblock_account("tg-123")
         self.assertEqual(mst._pool.qsize(), 0)
 
+    async def test_configured_concurrency_cap_blocks_additional_account_leases(self):
+        second = FakeClient("tg-456")
+        mst._pool.put_nowait(self.client)
+        mst._pool.put_nowait(second)
+        mst._available_account_ids.update({"tg-123", "tg-456"})
+        mst.MAX_CONCURRENT_ORDERS = 1
+        first_lease = await mst.reserve_account(wait_free=0)
+        with self.assertRaises(mst.MstError):
+            await mst.reserve_account(wait_free=0)
+        await mst.release_reserved_account(first_lease)
+        next_lease = await mst.reserve_account(wait_free=0)
+        self.assertIn(next_lease._mst_account_id, {"tg-123", "tg-456"})
+        await mst.release_reserved_account(next_lease)
+        mst.MAX_CONCURRENT_ORDERS = 0
+
     async def test_reserve_account_leases_exactly_one_pool_slot_and_release_returns_it(self):
         mst._pool.put_nowait(self.client)
         mst._available_account_ids.add("tg-123")
