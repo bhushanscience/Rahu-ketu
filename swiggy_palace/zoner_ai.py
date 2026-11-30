@@ -151,7 +151,7 @@ async def _groq(session, prompt, context, audio, mime_type):
     if not content:
         raise ZonerAIError("AI request is empty")
     payload = {
-        "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
+        "model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip(),
         "messages": [
             {"role": "system", "content": SYSTEM_INSTRUCTION},
             {"role": "user", "content": content},
