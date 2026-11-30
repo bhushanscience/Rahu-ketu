@@ -759,7 +759,7 @@ async def admin_cb(q, ctx, p):
         await q.message.reply_text(f"📜 Order #{oid}\n{txt}{extra}")
     elif act == "edit":
         await q.message.reply_text("Kya edit karna hai?", reply_markup=Mk([[
-            Btn("🔢 Qty", callback_data=f"a:ef:{oid}:qty"), Btn("🛒 Cart", callback_data=f"a:ef:{oid}:cart"),
+            Btn("🛒 Cart", callback_data=f"a:ef:{oid}:cart"),
             Btn("📍 Address", callback_data=f"a:ef:{oid}:addr")]]))
     elif act == "ef":
         ADMIN_PENDING[aid] = ("edit", oid, p[3])
