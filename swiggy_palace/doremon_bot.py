@@ -732,6 +732,11 @@ async def admin_cb(q, ctx, p):
             return await q.message.reply_text("Pending MST bill approval nahi mila.")
         if str(oid) not in mst.session_pool_status().get("active_order_keys", []):
             return await q.message.reply_text("MST bill session active nahi hai. Restart recovery/manual review complete hone tak QR generate mat karo.")
+        locked = await db.fetchrow(
+            "UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='awaiting_mst_approval' AND mst_stage='bill' RETURNING id",
+            oid)
+        if not locked:
+            return await q.message.reply_text("Ye bill pehle hi process ho raha hai ya manual review me chala gaya.")
         attempt_id = None
         try:
             info = await mst.generate_qr(str(oid))
@@ -747,7 +752,7 @@ async def admin_cb(q, ctx, p):
             await db.execute(
                 """UPDATE dm_orders SET status='awaiting_payment',pending_qr_file_id=NULL,
                    pending_qr_amount=NULL,pending_account_id=NULL,pending_bill_text=NULL
-                   WHERE id=$1 AND status='awaiting_mst_approval'""", oid)
+                   WHERE id=$1 AND status='processing'""", oid)
             await activate_qr_attempt(attempt_id)
             await event(oid, f"MST QR generated after manual admin approval by {aid} and delivered")
             await q.message.reply_text(f"✅ Order #{oid}: fresh QR customer ko bhej diya. Customer ko ab poore 5 minutes milenge.")
@@ -755,7 +760,7 @@ async def admin_cb(q, ctx, p):
         except Exception as e:
             if attempt_id is not None:
                 await review_qr_attempt(attempt_id)
-            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status IN ('awaiting_mst_approval','awaiting_payment')", oid)
+            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='processing'", oid)
             await event(oid, f"Manual approval/QR delivery uncertain; manual review required: {e}")
             await notify_admins(bot, f"⚠️ Order #{oid}: manual approval ke baad QR generation/delivery uncertain. Further QR disabled; manual review required.")
             return await q.message.reply_text(f"⚠️ QR safe tarike se deliver nahi hua; Order #{oid} manual review me hai.")
@@ -764,13 +769,17 @@ async def admin_cb(q, ctx, p):
             return await q.message.reply_text("Order manual approval stage me nahi hai.")
         if str(oid) not in mst.session_pool_status().get("active_order_keys", []):
             return await q.message.reply_text("MST session active nahi hai; safe cancel confirm nahi kar sakte. Manual reconciliation required.")
+        locked = await db.fetchrow(
+            "UPDATE dm_orders SET status='rejected',done_at=now() WHERE id=$1 AND status='awaiting_mst_approval' RETURNING id",
+            oid)
+        if not locked:
+            return await q.message.reply_text("Order already process ho raha hai.")
         try:
             await mst.cancel_order(str(oid))
         except Exception as e:
+            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='rejected'", oid)
             await notify_admins(bot, f"⚠️ Order #{oid}: MST cancel confirm nahi hua; manual review karein: {e}")
-        await db.execute(
-            "UPDATE dm_orders SET status='rejected',pending_qr_file_id=NULL,pending_qr_amount=NULL,pending_account_id=NULL,pending_bill_text=NULL,done_at=now() WHERE id=$1",
-            oid)
+            return await q.message.reply_text("MST cancel confirm nahi hua; order manual review me hai.")
         await event(oid, f"MST QR rejected by admin {aid}")
         await bot.send_message(o["user_id"], f"❌ Order #{oid} admin ne reject kar diya.")
         await refresh(q, oid)
