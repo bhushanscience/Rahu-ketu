@@ -1024,6 +1024,23 @@ async def mst_queue_recovery_worker(bot):
         await asyncio.sleep(60)
         try:
             await quarantine_expired_mst_jobs(bot)
+            stale_bills = await db.fetch(
+                """UPDATE dm_orders SET status='review'
+                   WHERE status='awaiting_mst_approval' AND mst_stage='bill'
+                     AND mst_stage_at < now() - ($1 * interval '1 second')
+                   RETURNING id,user_id""",
+                mst.HOLD_MAX)
+            for row in stale_bills:
+                try:
+                    await mst.cancel_order(str(row["id"]))
+                except Exception:
+                    log.exception("Could not close expired manual MST bill for order %s", row["id"])
+                try:
+                    await bot.send_message(row["user_id"],
+                        f"⚠️ Order #{row['id']}: admin approval timeout ho gaya. Duplicate order se bachne ke liye manual review me rakha hai.")
+                except Exception:
+                    pass
+                await notify_admins(bot, f"⚠️ Order #{row['id']}: manual approval wait expired; moved to review.")
         except asyncio.CancelledError:
             raise
         except Exception:
