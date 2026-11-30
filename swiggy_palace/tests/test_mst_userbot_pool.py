@@ -65,5 +65,32 @@ class AccountPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mst._pool.qsize(), 0)
 
 
+class EventOnlyClient:
+    def __init__(self):
+        self.handlers = []
+
+    def add_event_handler(self, handler, builder):
+        self.handlers.append((handler, builder))
+
+    def remove_event_handler(self, handler):
+        self.handlers = [item for item in self.handlers if item[0] != handler]
+
+
+class MstEventFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mst_reply_is_consumed_from_live_event_without_history_api(self):
+        client = EventOnlyClient()
+        session = mst.MstSession(client)
+        message = type("Message", (), {
+            "id": 42, "message": "Address Link bhejo", "out": False,
+            "buttons": None, "photo": None
+        })()
+        await session._capture(type("Event", (), {"message": message})())
+        received = await session._wait(text_has=["Address Link"], timeout=0.2)
+        self.assertEqual(received.id, 42)
+        self.assertEqual(len(client.handlers), 2)
+        await session.close()
+        self.assertEqual(client.handlers, [])
+
+
 if __name__ == "__main__":
     unittest.main()
