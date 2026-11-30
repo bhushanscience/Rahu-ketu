@@ -818,8 +818,9 @@ async def run_verify(bot, oid):
             await bot.send_message(o["user_id"], f"⚠️ Unpaid QR warning {result['unpaid_count']}/3.")
         return await bot.send_message(o["user_id"], "⏰ MST ne QR expired confirm kiya. Ab New QR request kar sakte hain.",
                                       reply_markup=Mk([[Btn("🔄 New QR", callback_data=f"u:newqr:{oid}")]]))
-    await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Thodi der baad Paid dabao ya Support se baat karo.", reply_markup=pay_kb(oid))
-    await notify_admins(bot, f"⚠️ Order #{oid} verify nahi hua: {res.get('text', '')[:200]}")
+    await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')", oid)
+    await bot.send_message(o["user_id"], "⚠️ MST se payment status clear nahi mila. Duplicate order se bachne ke liye naya QR disabled hai. Support se contact karein.")
+    await notify_admins(bot, f"⚠️ Order #{oid}: unexpected MST verification response; payment quarantined for manual review: {res.get('text', '')[:200]}")
 
 
 async def user_cb(q, ctx, p):
