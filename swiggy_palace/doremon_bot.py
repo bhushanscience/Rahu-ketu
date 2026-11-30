@@ -875,11 +875,10 @@ async def process_mst_job(bot, job, worker_id, reserved_client=None):
             except ValueError:
                 pass
         mode = FEATURES["mst_mode"]
-        target_status = "processing" if mode == "manual" else "awaiting_payment"
         await db.execute(
-            """UPDATE dm_orders SET status=$4,price=$2,mst_order_id=$3,mst_account_id=$5,
-               mst_qr_message_id=$6 WHERE id=$1 AND status='processing'""",
-            oid, price, info.get("order_id"), target_status, info.get("account_id"), info.get("qr_message_id"))
+            """UPDATE dm_orders SET price=$2,mst_order_id=$3,mst_account_id=$4,
+               mst_qr_message_id=$5 WHERE id=$1 AND status='processing'""",
+            oid, price, info.get("order_id"), info.get("account_id"), info.get("qr_message_id"))
         await event(oid, f"MST QR ready, Swiggy ₹{num(price)}; mode={mode}")
         if mode == "manual":
             if not ADMIN_IDS:
@@ -918,6 +917,7 @@ async def process_mst_job(bot, job, worker_id, reserved_client=None):
         except Exception:
             await review_qr_attempt(attempt_id)
             raise
+        await db.execute("UPDATE dm_orders SET status='awaiting_payment' WHERE id=$1 AND status='processing'", oid)
         await activate_qr_attempt(attempt_id)
         charge = (o["charge"] or 0) if FEATURES["feature_palace_charge"] else 0
         fid = await setting("palace_qr")
@@ -934,6 +934,7 @@ async def process_mst_job(bot, job, worker_id, reserved_client=None):
         log.exception("MST queue job failed for order %s", oid)
         # Do not blindly retry after MST may have created an order/QR: that could duplicate it.
         await queue.fail_job(db, job["id"], worker_id, str(e))
+        await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='processing'", oid)
         await event(oid, f"MST worker error (manual review required): {e}")
         await notify_admins(bot, f"⚠️ Order #{oid} worker error; duplicate MST order se bachne ke liye auto-retry nahi kiya. Manual review zaroori hai: {e}")
 
