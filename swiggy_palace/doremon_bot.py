@@ -5,7 +5,7 @@ ENV: BOT_TOKEN, DATABASE_URL, ADMIN_IDS (comma), API_ID, API_HASH, SESSION_STRIN
 Files: doremon_bot.py + mst_userbot.py (dono ek hi folder me)  ->  python doremon_bot.py
 
 Order flow:
-  Customer: New Order -> cart link -> address link -> qty  => admin ko card jata hai
+  Customer: New Order -> cart link -> address link -> screenshot => admin ko order card jata hai
   Admin: optional Palace Charge/Negotiation features are OFF by default and admin-controlled.
   Admin: Accept -> MST userbot Swiggy bill + QR banata hai -> customer ko QR
   Customer: Paid -> MST verify -> tracking link -> 1 ghante baad auto-deliver (open ticket na ho to)
@@ -598,12 +598,9 @@ async def admin_input(update, ctx, pend, t):
             await event(oid, f"Assigned: {t}")
         elif kind == "edit":
             f = pend[2]
-            if f == "qty":
-                if not t.isdigit():
-                    return await m.reply_text("Number bhejo.")
-                await db.execute("UPDATE dm_orders SET qty=$2 WHERE id=$1", oid, int(t))
-            else:
-                await db.execute(f"UPDATE dm_orders SET {'cart_link' if f == 'cart' else 'addr_link'}=$2 WHERE id=$1", oid, t)
+            if f not in ("cart", "addr"):
+                return await m.reply_text("Sirf cart ya address edit ho sakta hai.")
+            await db.execute(f"UPDATE dm_orders SET {'cart_link' if f == 'cart' else 'addr_link'}=$2 WHERE id=$1", oid, t)
             await event(oid, f"Edit {f}")
         o = await order(oid)
         return await m.reply_text(card(o), reply_markup=admin_kb(o), disable_web_page_preview=True)
@@ -1346,9 +1343,9 @@ async def panel_cb(q, ctx, p):
         rows = await db.fetch("SELECT * FROM dm_orders ORDER BY id")
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["id", "user_id", "status", "price", "charge", "qty", "cart_link", "addr_link", "track", "created_at"])
+        w.writerow(["id", "user_id", "status", "price", "charge", "cart_link", "addr_link", "track", "created_at"])
         for o in rows:
-            w.writerow([o["id"], o["user_id"], o["status"], o["price"], o["charge"], o["qty"], o["cart_link"], o["addr_link"], o["track"], o["created_at"]])
+            w.writerow([o["id"], o["user_id"], o["status"], o["price"], o["charge"], o["cart_link"], o["addr_link"], o["track"], o["created_at"]])
         f = io.BytesIO(buf.getvalue().encode())
         f.name = "orders.csv"
         return await q.message.reply_document(f)
