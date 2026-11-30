@@ -1347,7 +1347,10 @@ async def main():
             FEATURES[key] = saved_settings[key] if saved_settings[key] in ("automatic", "manual") else default
         else:
             FEATURES[key] = str(saved_settings[key]).lower() in ("1", "true", "on", "yes")
-    MST_MAX_CONCURRENCY = max(0, min(20, int(saved_settings.get("mst_max_concurrency", "0") or 0)))
+    try:
+        MST_MAX_CONCURRENCY = max(0, min(20, int(saved_settings.get("mst_max_concurrency", "0") or 0)))
+    except (TypeError, ValueError):
+        MST_MAX_CONCURRENCY = 0
     for timing_key in MST_TIMING_LIMITS:
         stored = saved_settings.get("mst_" + timing_key.lower())
         if stored and stored.isdigit():
