@@ -549,13 +549,13 @@ async def process_mst_job(bot, job, worker_id):
         await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1 AND status='processing'", oid, price, info.get("order_id"))
         await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
         await bot.send_photo(o["user_id"], info["qr_bytes"],
-            caption=f"🛒 Order #{oid}\\n💰 Swiggy amount: ₹{num(price)}\\nQR scan karke pay karo, phir ✅ Paid dabao.\\n⏳ QR ~5 min me expire hota hai.",
+            caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ QR ~5 min me expire hota hai.",
             reply_markup=pay_kb(oid))
         charge = o["charge"] or 0
         fid = await setting("palace_qr")
         if charge > 0:
             if fid:
-                await bot.send_photo(o["user_id"], fid, caption=f"💝 Palace charge: ₹{num(charge)}\\nIsko is QR par pay karo.")
+                await bot.send_photo(o["user_id"], fid, caption=f"💝 Palace charge: ₹{num(charge)}\nIsko is QR par pay karo.")
             else:
                 await bot.send_message(o["user_id"], f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
         await queue.complete_job(db, job["id"], worker_id)
@@ -586,7 +586,12 @@ async def mst_queue_worker(bot, worker_id):
 
 async def start_mst_queue_workers(bot):
     status = mst.session_pool_status()
-    count = max(1, int(status.get("configured_accounts", 0)))
+    configured = int(status.get("configured_accounts", 0))
+    available = int(status.get("available_accounts", 0))
+    count = min(configured, available)
+    if count < 1:
+        log.warning("MST sessions are not ready; queue remains durable and workers are not started")
+        return
     await queue.recover_expired_jobs(db, lease_seconds=1200)
     for index in range(count):
         spawn(mst_queue_worker(bot, f"doremon-{index + 1}"))
