@@ -666,11 +666,13 @@ async def user_cb(q, ctx, p):
 # ---------------- admin panel ----------------
 async def central_menu_text(kind="groups"):
     data = await mst.central_snapshot(limit=80)
-    labels = {"groups": "👥 Groups", "channels": "📢 Channels", "bots": "🤖 Bots"}
+    labels = {"all": "All accounts", "groups": "👥 Groups", "channels": "📢 Channels", "bots": "🤖 Bots"}
     items = data.get(kind, []) if kind in data else []
     lines = [f"🧠 CENTRAL SYSTEM · {labels.get(kind, kind)}",
              f"Groups: {len(data['groups'])} | Channels: {len(data['channels'])} | Bots: {len(data['bots'])}", ""]
-    if not items:
+    if kind == "all":
+        lines.append("Neeche category select karo.")
+    elif not items:
         lines.append("Is category mein koi accessible dialog nahi mila.")
     else:
         for i, x in enumerate(items[:25], 1):
@@ -689,9 +691,10 @@ async def central_menu_text(kind="groups"):
 async def central_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return await update.message.reply_text("Sirf admin ke liye.")
-    kind = ctx.args[0].lower() if ctx.args else "groups"
-    if kind not in ("groups", "channels", "bots"):
-        kind = "groups"
+    command_name = (update.message.text or "").split()[0].split("@")[0].lstrip("/").lower()
+    kind = ctx.args[0].lower() if ctx.args else (command_name if command_name in ("groups", "channels", "bots") else "all")
+    if kind not in ("all", "groups", "channels", "bots"):
+        kind = "all"
     try:
         text, kb = await central_menu_text(kind)
         await update.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
@@ -710,6 +713,7 @@ async def panel_kb():
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
+        [B("🧠 Central System", "p:central:all")],
         [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
         [B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
