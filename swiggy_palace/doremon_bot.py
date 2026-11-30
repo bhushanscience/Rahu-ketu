@@ -972,6 +972,39 @@ async def mst_queue_worker(bot, worker_id):
             await asyncio.sleep(5)
 
 
+async def quarantine_expired_mst_jobs(bot):
+    """Move stale processing orders to manual review; never replay an uncertain MST order."""
+    recovered = await queue.recover_expired_jobs(db, lease_seconds=1200)
+    if not recovered:
+        return 0
+    rows = await db.fetch(
+        """UPDATE dm_orders SET status='review'
+           WHERE status='processing' AND id IN (
+             SELECT order_id FROM dm_mst_jobs
+             WHERE status='failed' AND last_error ILIKE '%Worker lease expired%'
+           ) RETURNING id,user_id"""
+    )
+    for row in rows:
+        try:
+            await bot.send_message(row["user_id"],
+                f"⚠️ Order #{row['id']}: worker restart/timeout ke baad status uncertain hai. Duplicate MST order se bachne ke liye manual review me rakha hai.")
+        except Exception:
+            pass
+        await notify_admins(bot, f"⚠️ Order #{row['id']} worker lease expired; manual reconciliation required.")
+    return len(rows)
+
+
+async def mst_queue_recovery_worker(bot):
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await quarantine_expired_mst_jobs(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("MST queue recovery worker failed")
+
+
 async def start_mst_queue_workers(bot):
     status = mst.session_pool_status()
     if not status.get("initialized", False):
@@ -982,7 +1015,7 @@ async def start_mst_queue_workers(bot):
     if count < 1:
         log.warning("MST sessions are not configured; queue remains durable and workers are not started")
         return
-    await queue.recover_expired_jobs(db, lease_seconds=1200)
+    await quarantine_expired_mst_jobs(bot)
     for index in range(count):
         spawn(mst_queue_worker(bot, f"doremon-{index + 1}"))
     log.info("Started %s PostgreSQL MST queue workers", count)
@@ -1367,6 +1400,16 @@ async def main():
     )
     # A crash during QR delivery leaves the outcome uncertain; quarantine rather than count/replay it.
     await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE status='sending'")
+    await db.execute(
+        """UPDATE dm_orders SET status='review'
+           WHERE status IN ('processing','awaiting_payment','awaiting_mst_approval')
+             AND id IN (
+               SELECT order_id FROM (
+                 SELECT DISTINCT ON(order_id) order_id,status
+                 FROM dm_payment_attempts ORDER BY order_id,id DESC
+               ) latest WHERE latest.status='review'
+             )"""
+    )
     await queue.init_queue(db)
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
@@ -1426,6 +1469,7 @@ async def main():
         spawn(autodeliver(app.bot))
         spawn(qr_expiry_worker(app.bot))
         spawn(mst_account_ban_worker(app.bot))
+        spawn(mst_queue_recovery_worker(app.bot))
         if mst.session_pool_status().get("configured_accounts", 0) > 0:
             await start_mst_queue_workers(app.bot)
         else:
