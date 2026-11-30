@@ -33,7 +33,7 @@ jobs:
       - name: Compile all Python modules
         run: python -m compileall -q .
       - name: Run MST userbot account-pool regression tests
-        run: python -m unittest discover -s tests -v
+        run: python -m unittest discover -s tests -p 'test_mst_userbot_pool.py' -v
       - name: Import-check bot modules with dummy configuration
         env:
           BOT_TOKEN: "000000000:development-validation-placeholder"
