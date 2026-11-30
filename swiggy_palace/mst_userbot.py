@@ -37,7 +37,7 @@ import time
 import logging
 from datetime import datetime, timedelta, timezone
 
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
 API_ID = int(os.environ.get("API_ID", "0"))
@@ -94,42 +94,58 @@ def _urls(msg):
 
 
 class MstSession:
+    """Consume live MST updates; never request chat history (GetHistoryRequest)."""
     def __init__(self, client):
         self.c = client
         self.qr_msg_id = None
+        self.qr_message = None
         self.timer = None
+        self.inbox = asyncio.Queue()
+        self.recent_messages = []
+        self.last_text = ""
+        self._new_handler = self._capture
+        self._edit_handler = self._capture
+        client.add_event_handler(self._new_handler, events.NewMessage(from_users=MST_BOT))
+        client.add_event_handler(self._edit_handler, events.MessageEdited(from_users=MST_BOT))
 
-    async def _base(self):
-        m = await self.c.get_messages(MST_BOT, limit=1)
-        return m[0].id if m else 0
+    async def _capture(self, event):
+        msg = event.message
+        if not msg:
+            return
+        self.last_message = msg
+        if msg.message:
+            self.last_text = msg.message[:300]
+        self.recent_messages.append(msg)
+        self.recent_messages = self.recent_messages[-30:]
+        await self.inbox.put(msg)
+
+    async def close(self):
+        self.c.remove_event_handler(self._new_handler)
+        self.c.remove_event_handler(self._edit_handler)
 
     async def _last_bot_text(self):
-        msgs = await self.c.get_messages(MST_BOT, limit=5)
-        for m in msgs:
-            if not m.out and m.message:
-                return m.message[:300]
-        return ""
+        return self.last_text or ""
 
-    async def _wait(self, base, since, text_has=None, button=None, photo=False, timeout=STEP_TIMEOUT):
-        end = time.time() + timeout
-        while time.time() < end:
-            msgs = await self.c.get_messages(MST_BOT, limit=12)
-            for m in msgs:  # newest first
-                if m.out:
-                    continue
-                fresh = m.id > base or (m.edit_date and m.edit_date > since)
-                if not fresh:
-                    continue
-                txt = (m.message or "").lower()
-                if text_has and not any(t.lower() in txt for t in text_has):
-                    continue
-                if button and not _find_button(m, button):
-                    continue
-                if photo and not m.photo:
-                    continue
-                return m
-            await asyncio.sleep(1.2)
-        raise MstError(f"MST bot ne expected reply nahi diya. Last reply: {await self._last_bot_text()}")
+    async def _wait(self, text_has=None, button=None, photo=False, timeout=STEP_TIMEOUT):
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MstError(f"MST bot ne expected reply nahi diya. Last reply: {await self._last_bot_text()}")
+            try:
+                m = await asyncio.wait_for(self.inbox.get(), remaining)
+            except asyncio.TimeoutError:
+                raise MstError(f"MST bot ne expected reply nahi diya. Last reply: {await self._last_bot_text()}")
+            if getattr(m, "out", False):
+                continue
+            txt = (m.message or "").lower()
+            if text_has and not any(t.lower() in txt for t in text_has):
+                continue
+            if button and not _find_button(m, button):
+                continue
+            if photo and not m.photo:
+                continue
+            return m
 
     async def _click(self, m, part):
         b = _find_button(m, part)
@@ -137,21 +153,17 @@ class MstSession:
             raise MstError(f"Button nahi mila: {part}")
         try:
             await b.click()
-        except Exception as e:  # bot callback answer na de to ignore
+        except Exception as e:
             if "Timeout" not in type(e).__name__:
                 raise
 
     async def _click_and_wait(self, m, part, **wait):
-        base = await self._base()
-        since = _now()
         await self._click(m, part)
-        return await self._wait(base, since, **wait)
+        return await self._wait(**wait)
 
     async def _send_and_wait(self, text, **wait):
-        base = await self._base()
-        since = _now()
         await self.c.send_message(MST_BOT, text)
-        return await self._wait(base, since, **wait)
+        return await self._wait(**wait)
 
     def _qr_info(self, m, bill_text):
         t = m.message or ""
@@ -159,22 +171,17 @@ class MstSession:
         upi = re.search(r"upi://pay\?[^\s]+", t.replace("\n", ""))
         amount = re.search(r"Amount:\s*[₹Rs.\s]*([\d.,]+)", t)
         self.qr_msg_id = m.id
-        return {
-            "amount": amount.group(1) if amount else None,
-            "bill_text": bill_text,
-            "order_id": order_id.group(1) if order_id else None,
-            "upi_intent": upi.group(0) if upi else None,
-        }
+        self.qr_message = m
+        return {"amount": amount.group(1) if amount else None, "bill_text": bill_text,
+                "order_id": order_id.group(1) if order_id else None,
+                "upi_intent": upi.group(0) if upi else None}
 
     async def create(self, group_link, address_link):
-        base = await self._base()
-        since = _now()
         await self.c.send_message(MST_BOT, "/start")
-        m = await self._wait(base, since, button=BTN_ORDER_DIRECT)
+        m = await self._wait(button=BTN_ORDER_DIRECT)
         m = await self._click_and_wait(m, BTN_ORDER_DIRECT, button=BTN_OFFER)
         m = await self._click_and_wait(m, BTN_OFFER, button=BTN_START)
         m = await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
-        # session sirf 60 sec ka hai, isliye turant bhejo
         await self._send_and_wait(group_link, text_has=["Address Link"], timeout=40)
         m = await self._send_and_wait(address_link, button=BTN_SYNC, timeout=40)
         m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=60)
@@ -188,56 +195,55 @@ class MstSession:
         return info
 
     async def regenerate(self):
-        msgs = await self.c.get_messages(MST_BOT, limit=12)
-        target = next((m for m in msgs if not m.out and _find_button(m, BTN_NEW_QR)), None)
+        target = next((m for m in reversed(self.recent_messages)
+                       if not getattr(m, "out", False) and _find_button(m, BTN_NEW_QR)), None)
         if not target:
-            raise MstError("Generate New QR button nahi mila")
+            raise MstError("Generate New QR button wala recent MST message nahi mila")
         m = await self._click_and_wait(target, BTN_NEW_QR, button=BTN_VERIFY, photo=True, timeout=60)
         info = self._qr_info(m, "")
         info["qr_bytes"] = await m.download_media(bytes)
         return info
 
     async def verify(self):
-        if not self.qr_msg_id:
-            raise MstError("QR bana hi nahi")
-        base = await self._base()
-        since = _now()
-        last_click = 0
-        end = time.time() + VERIFY_TIMEOUT
-        while time.time() < end:
-            if time.time() - last_click >= VERIFY_RETRY:
-                qm = await self.c.get_messages(MST_BOT, ids=self.qr_msg_id)
+        if not self.qr_message:
+            raise MstError("QR message runtime me available nahi hai; manual reconciliation required")
+        deadline = time.monotonic() + VERIFY_TIMEOUT
+        next_click = 0.0
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= next_click:
                 try:
-                    await self._click(qm, BTN_VERIFY)
+                    await self._click(self.qr_message, BTN_VERIFY)
                 except Exception:
-                    pass  # button hat chuka ho sakta hai (order confirm ho gaya)
-                last_click = time.time()
-            msgs = await self.c.get_messages(MST_BOT, limit=12)
-            for m in msgs:
-                if m.out:
-                    continue
-                fresh = m.id > base or (m.edit_date and m.edit_date > since)
-                if not fresh:
-                    continue
-                t = m.message or ""
-                if "Payment Verified" in t or "Order Confirmed" in t:
-                    urls = _urls(m)
-                    track = next((u for u in urls if "track" in u.lower()), urls[0] if urls else None)
-                    oid = re.search(r"Order ID:\s*(\d+)", t)
-                    return {"ok": True, "tracking_link": track, "order_id": oid.group(1) if oid else None, "text": t}
-                if "EXPIRED" in t.upper():
-                    return {"ok": False, "error": "expired", "text": t}
-            await asyncio.sleep(3)
+                    pass
+                next_click = now + VERIFY_RETRY
+            wait_for = min(max(0.1, next_click - time.monotonic()),
+                           max(0.1, deadline - time.monotonic()))
+            try:
+                m = await asyncio.wait_for(self.inbox.get(), wait_for)
+            except asyncio.TimeoutError:
+                continue
+            if getattr(m, "out", False):
+                continue
+            t = m.message or ""
+            if "Payment Verified" in t or "Order Confirmed" in t:
+                urls = _urls(m)
+                track = next((u for u in urls if "track" in u.lower()), urls[0] if urls else None)
+                oid = re.search(r"Order ID:\s*(\d+)", t)
+                return {"ok": True, "tracking_link": track,
+                        "order_id": oid.group(1) if oid else None, "text": t}
+            if "EXPIRED" in t.upper():
+                return {"ok": False, "error": "expired", "text": t}
         return {"ok": False, "error": "timeout", "text": await self._last_bot_text()}
 
     async def cancel(self):
-        try:
-            msgs = await self.c.get_messages(MST_BOT, limit=8)
-            target = next((m for m in msgs if not m.out and _find_button(m, BTN_CANCEL)), None)
-            if target:
+        target = next((m for m in reversed(self.recent_messages)
+                       if not getattr(m, "out", False) and _find_button(m, BTN_CANCEL)), None)
+        if target:
+            try:
                 await self._click(target, BTN_CANCEL)
-        except Exception:
-            pass
+            except Exception:
+                log.exception("MST cancel button click failed")
 
 
 # ---------------- account pool + public functions ----------------
@@ -290,6 +296,12 @@ async def init(blocked_accounts=None):
                     raise RuntimeError(f"Telegram session #{index} authorized nahi hai")
                 connected.append(client)
                 me = await client.get_me()
+                if getattr(me, "bot", False):
+                    await client.disconnect()
+                    raise RuntimeError(
+                        f"SESSION_STRINGS entry #{index} belongs to a Telegram bot account; "
+                        "MST requires a normal authorized user account session."
+                    )
                 client._mst_account_id = f"tg-{me.id}"
                 if client._mst_account_id in seen_accounts:
                     raise RuntimeError(
@@ -354,6 +366,7 @@ async def _release(order_key):
         if session.timer:
             session.timer.cancel()
             session.timer = None
+        await session.close()
         await _return_client(session.c)
         log.info("Released MST session for order %s", key)
 
