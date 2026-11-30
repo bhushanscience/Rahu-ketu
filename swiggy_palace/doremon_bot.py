@@ -666,14 +666,49 @@ async def admin_cb(q, ctx, p):
     if not o:
         return await q.message.reply_text("Order nahi mila.")
     if act == "acc":
-        if o["quote_state"] in ("quoted", "negotiating"):
-            return await q.message.reply_text("⚠️ Pehle Palace charge ki negotiation khatam karo.")
+        if not FEATURES["doremon_enabled"]:
+            return await q.message.reply_text("Doremon order service paused hai.")
+        if not FEATURES["mst_enabled"]:
+            return await q.message.reply_text("MST integration paused hai; order accept nahi ho sakta.")
         r = await db.fetchrow("UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='new' RETURNING *", oid)
         if not r:
             return await q.message.reply_text("Ye order ab 'new' nahi hai.")
         await event(oid, f"Accepted by {aid}")
         await refresh(q, oid)
         spawn(run_accept(bot, oid))
+    elif act == "mstapprove":
+        if o["status"] != "awaiting_mst_approval" or not o["pending_qr_file_id"]:
+            return await q.message.reply_text("Pending MST QR approval nahi mila.")
+        attempt_id = await register_qr_attempt(oid, o["user_id"], o["pending_account_id"])
+        try:
+            await bot.send_photo(
+                o["user_id"], o["pending_qr_file_id"],
+                caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(o['pending_qr_amount'])}\nQR scan karke 5 minutes ke andar pay karo, phir ✅ Paid dabao.",
+                reply_markup=pay_kb(oid))
+        except Exception:
+            await review_qr_attempt(attempt_id)
+            return await q.message.reply_text("Customer ko QR deliver nahi hua; attempt manual review me hai.")
+        await db.execute(
+            """UPDATE dm_orders SET status='awaiting_payment',pending_qr_file_id=NULL,
+               pending_qr_amount=NULL,pending_account_id=NULL,pending_bill_text=NULL
+               WHERE id=$1 AND status='awaiting_mst_approval'""", oid)
+        await activate_qr_attempt(attempt_id)
+        await event(oid, f"MST QR manually approved by {aid} and delivered to customer")
+        await q.message.reply_text(f"✅ Order #{oid}: QR customer ko bhej diya.")
+        await refresh(q, oid)
+    elif act == "mstreject":
+        if o["status"] != "awaiting_mst_approval":
+            return await q.message.reply_text("Order manual approval stage me nahi hai.")
+        try:
+            await mst.cancel_order(str(oid))
+        except Exception as e:
+            await notify_admins(bot, f"⚠️ Order #{oid}: MST cancel confirm nahi hua; manual review karein: {e}")
+        await db.execute(
+            "UPDATE dm_orders SET status='rejected',pending_qr_file_id=NULL,pending_qr_amount=NULL,pending_account_id=NULL,pending_bill_text=NULL,done_at=now() WHERE id=$1",
+            oid)
+        await event(oid, f"MST QR rejected by admin {aid}")
+        await bot.send_message(o["user_id"], f"❌ Order #{oid} admin ne reject kar diya.")
+        await refresh(q, oid)
     elif act == "rej":
         await finish_reject(bot, oid, "Admin ne reject kiya")
         await refresh(q, oid)
