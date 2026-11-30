@@ -316,6 +316,11 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def menu_action(update, ctx, act):
     m = update.message
     uid = m.from_user.id
+    if act == "new":
+        banned = await customer_ban_until(uid)
+        if banned:
+            mins = max(1, int((banned - datetime.now(banned.tzinfo)).total_seconds() // 60))
+            return await m.reply_text(f"⛔ Temporary ban active hai. Lagbhag {mins} minute baad naya order try karein.")
     if act == "cancel":
         STATE.pop(uid, None)
         ADMIN_PENDING.pop(uid, None)
@@ -871,6 +876,43 @@ async def panel_cb(q, ctx, p):
         return await q.message.reply_document(f)
 
 
+async def cmd_unban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS or not ctx.args or not ctx.args[0].isdigit():
+        return
+    uid = int(ctx.args[0])
+    await db.execute(
+        "UPDATE dm_customer_qr_guard SET banned_until=NULL,unpaid_count=0,updated_at=now() WHERE user_id=$1", uid
+    )
+    await update.message.reply_text(f"✅ Customer {uid} unbanned. Repeat-ban level history retained.")
+
+
+async def cmd_bans(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    rows = await db.fetch(
+        "SELECT user_id,ban_count,banned_until FROM dm_customer_qr_guard WHERE banned_until>now() ORDER BY banned_until"
+    )
+    if not rows:
+        return await update.message.reply_text("No active customer bans.")
+    lines = [f"{r['user_id']} | repeat level {r['ban_count']} | until {when(r['banned_until'])}" for r in rows]
+    await update.message.reply_text("⛔ Active customer bans:\n" + "\n".join(lines))
+
+
+async def cmd_mst_unpause(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS or not ctx.args:
+        return
+    account_id = ctx.args[0]
+    try:
+        await mst.unblock_account(account_id)
+        await db.execute(
+            "UPDATE dm_mst_account_qr_guard SET is_paused=FALSE,unpaid_count=0,paused_at=NULL,updated_at=now() WHERE account_id=$1",
+            account_id
+        )
+        await update.message.reply_text(f"✅ MST account {account_id} unpaused.")
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Unpause nahi hua: {e}")
+
+
 async def cmd_order(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS or not ctx.args or not ctx.args[0].isdigit():
         return
@@ -912,6 +954,9 @@ async def main():
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("o", cmd_order))
+    app.add_handler(CommandHandler("unban", cmd_unban))
+    app.add_handler(CommandHandler("bans", cmd_bans))
+    app.add_handler(CommandHandler("mstunpause", cmd_mst_unpause))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
