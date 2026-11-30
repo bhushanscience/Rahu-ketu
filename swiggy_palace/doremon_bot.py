@@ -27,6 +27,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import mst_userbot as mst
+import zoner_ai
 
 logging.basicConfig(level=logging.INFO)
 # Telegram HTTP request URLs contain the bot API token; never emit them at INFO level.
@@ -253,6 +254,57 @@ async def menu_action(update, ctx, act):
 
 
 # ---------------- text router ----------------
+async def zoner_context():
+    """Return minimal read-only operational metrics; never include customer links or secrets."""
+    counts = await db.fetch("SELECT status, COUNT(*) AS n FROM dm_orders GROUP BY status")
+    tickets = await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'")
+    tasks = await db.fetch("SELECT status, COUNT(*) AS n FROM dm_mst_tasks GROUP BY status")
+    order_summary = ", ".join(f"{r['status']}={r['n']}" for r in counts) or "no orders"
+    task_summary = ", ".join(f"{r['status']}={r['n']}" for r in tasks) or "no MST tasks"
+    return f"Orders by status: {order_summary}. Open support tickets: {tickets}. MST tasks: {task_summary}."
+
+
+async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return await update.message.reply_text("ZoNer AI admin-only hai.")
+    prompt = " ".join(ctx.args).strip()
+    if not prompt:
+        return await update.message.reply_text("Use: /ai apna sawal likho")
+    try:
+        answer = await zoner_ai.ask(prompt, context=await zoner_context())
+        await update.message.reply_text("🧠 ZoNer AI (Gemini)\n" + answer)
+    except Exception as exc:
+        log.warning("ZoNer AI request failed: %s", type(exc).__name__)
+        await update.message.reply_text(f"ZoNer AI error: {str(exc)[:300]}")
+
+
+async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in ADMIN_IDS:
+        return
+    if uid in ADMIN_PENDING or uid in STATE:
+        return await update.message.reply_text(
+            "Pehle current admin/customer input complete ya /cancel karo; phir AI voice note bhejo."
+        )
+    voice = update.message.voice
+    if not voice:
+        return
+    await update.message.reply_text("🎙️ Voice note samajh raha hoon...")
+    try:
+        tg_file = await ctx.bot.get_file(voice.file_id)
+        audio = bytes(await tg_file.download_as_bytearray())
+        answer = await zoner_ai.ask(
+            "Admin voice instruction ko samjho, zarurat par transcript ka short summary do.",
+            context=await zoner_context(),
+            audio=audio,
+            mime_type=voice.mime_type or "audio/ogg",
+        )
+        await update.message.reply_text("🧠 ZoNer AI (Gemini)\n" + answer)
+    except Exception as exc:
+        log.warning("ZoNer AI voice request failed: %s", type(exc).__name__)
+        await update.message.reply_text(f"Voice AI error: {str(exc)[:300]}")
+
+
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
@@ -288,6 +340,13 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await admin_input(update, ctx, ADMIN_PENDING.pop(uid), t)
     if uid in STATE:
         return await user_input(update, ctx, uid, t)
+    if uid in ADMIN_IDS:
+        try:
+            answer = await zoner_ai.ask(t, context=await zoner_context())
+            return await m.reply_text("🧠 ZoNer AI (Gemini)\n" + answer)
+        except Exception as exc:
+            log.warning("ZoNer AI text request failed: %s", type(exc).__name__)
+            return await m.reply_text(f"ZoNer AI error: {str(exc)[:300]}")
     tk = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open'", uid)
     if tk:
         await notify_admins(ctx.bot, f"🎫 #{tk['id']} | {uid}:\n{t}",
@@ -894,8 +953,10 @@ async def main():
     app.add_handler(CommandHandler("groups", central_command))
     app.add_handler(CommandHandler("channels", central_command))
     app.add_handler(CommandHandler("bots", central_command))
+    app.add_handler(CommandHandler("ai", cmd_ai))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     web_app = web.Application()
