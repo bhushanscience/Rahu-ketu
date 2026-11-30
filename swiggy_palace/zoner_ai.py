@@ -4,6 +4,7 @@ Admin-only assistant foundation. It answers questions and summarizes supplied
 read-only operational context; it never executes orders, payments, DB writes,
 or production actions.
 """
+import asyncio
 import os
 
 import aiohttp
