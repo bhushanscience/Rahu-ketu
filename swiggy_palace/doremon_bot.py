@@ -829,7 +829,10 @@ async def user_cb(q, ctx, p):
         if banned:
             mins = max(1, int((banned - datetime.now(banned.tzinfo)).total_seconds() // 60))
             return await q.message.reply_text(f"⛔ Temporary ban active hai. {mins} minute baad try karein.")
-        live = await db.fetchval("SELECT expires_at FROM dm_payment_attempts WHERE order_id=$1 AND status='pending' ORDER BY id DESC LIMIT 1", oid)
+        latest_attempt = await db.fetchrow("SELECT status,expires_at FROM dm_payment_attempts WHERE order_id=$1 ORDER BY id DESC LIMIT 1", oid)
+        if latest_attempt and latest_attempt["status"] == "review":
+            return await q.message.reply_text("⚠️ Payment verification manual review me hai. Is order ke liye naya QR abhi disabled hai.")
+        live = latest_attempt["expires_at"] if latest_attempt and latest_attempt["status"] == "pending" else None
         if live and live > datetime.now(live.tzinfo):
             return await q.message.reply_text("⏳ Current QR ka 60-second payment session complete hone dein; uske baad new QR request karein.")
         try:
