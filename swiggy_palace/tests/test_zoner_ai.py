@@ -7,6 +7,7 @@ import zoner_ai
 
 @pytest.fixture(autouse=True)
 def reset_provider_state():
+    zoner_ai._route_counter = 0
     for state in zoner_ai._states.values():
         state.failures = 0
         state.open_until = 0
