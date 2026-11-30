@@ -552,6 +552,8 @@ async def admin_input(update, ctx, pend, t):
         if not o:
             return await m.reply_text("Order nahi mila.")
         if kind == "charge":
+            if not FEATURES["feature_palace_charge"]:
+                return await m.reply_text("Palace charge feature admin panel se OFF hai.")
             try:
                 x = float(t)
             except ValueError:
@@ -713,14 +715,20 @@ async def admin_cb(q, ctx, p):
         await finish_reject(bot, oid, "Admin ne reject kiya")
         await refresh(q, oid)
     elif act == "chg":
+        if not FEATURES["feature_palace_charge"]:
+            return await q.message.reply_text("Palace charge feature OFF hai. Admin panel se enable karein.")
         ADMIN_PENDING[aid] = ("charge", oid)
         await q.message.reply_text(f"Order #{oid} ke liye Palace charge (₹) bhejo (0 = free):")
     elif act == "oacc":
+        if not FEATURES["feature_negotiation"]:
+            return await q.message.reply_text("Negotiation feature OFF hai.")
         await db.execute("UPDATE dm_orders SET charge=offer, quote_state='agreed' WHERE id=$1", oid)
         await event(oid, "Offer accept, charge agreed")
         await bot.send_message(o["user_id"], f"✅ Order #{oid}: Palace charge ₹{num(o['offer'])} pakka. Admin ab order accept karega.")
         await refresh(q, oid)
     elif act == "orej":
+        if not FEATURES["feature_negotiation"]:
+            return await q.message.reply_text("Negotiation feature OFF hai.")
         await db.execute("UPDATE dm_orders SET quote_state='quoted', offer=NULL WHERE id=$1", oid)
         rows = [[Btn("✅ Agree", callback_data=f"u:agree:{oid}")]]
         if o["neg_count"] < MAX_NEGOTIATIONS:
@@ -728,6 +736,8 @@ async def admin_cb(q, ctx, p):
         await bot.send_message(o["user_id"], f"Order #{oid}: admin ne offer reject kiya. Palace charge ₹{num(o['charge'])} hi hai.", reply_markup=Mk(rows))
         await refresh(q, oid)
     elif act == "ocnt":
+        if not FEATURES["feature_negotiation"]:
+            return await q.message.reply_text("Negotiation feature OFF hai.")
         ADMIN_PENDING[aid] = ("charge", oid)
         await q.message.reply_text("Naya counter charge (₹) bhejo:")
     elif act == "note":
@@ -982,11 +992,15 @@ async def user_cb(q, ctx, p):
     if not o or o["user_id"] != uid:
         return await q.message.reply_text("Order nahi mila.")
     if act == "agree":
+        if not FEATURES["feature_palace_charge"]:
+            return await q.message.reply_text("Palace charge feature OFF hai.")
         await db.execute("UPDATE dm_orders SET quote_state='agreed' WHERE id=$1", oid)
         await event(oid, "Customer ne charge agree kiya")
         await q.message.reply_text("✅ Theek hai. Admin ab order accept karega.")
         await notify_admins(bot, f"✅ Order #{oid}: customer Palace charge ₹{num(o['charge'])} par agree.")
     elif act == "neg":
+        if not FEATURES["feature_negotiation"]:
+            return await q.message.reply_text("Negotiation feature OFF hai.")
         if o["neg_count"] >= MAX_NEGOTIATIONS:
             return await q.message.reply_text("Negotiation limit khatam.")
         STATE[uid] = {"s": "offer", "oid": oid}
@@ -1039,7 +1053,7 @@ async def user_cb(q, ctx, p):
 async def panel_kb():
     c = {r["status"]: r["n"] for r in await db.fetch("SELECT status, COUNT(*) n FROM dm_orders GROUP BY status")}
     t = await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'")
-    pend = c.get("awaiting_payment", 0) + c.get("processing", 0)
+    pend = c.get("awaiting_payment", 0) + c.get("awaiting_mst_approval", 0) + c.get("processing", 0)
     B = lambda s, d: Btn(s, callback_data=d)
     return Mk([
         [B(f"🆕 New ({c.get('new', 0)})", "p:list:new"), B(f"⏳ Pending ({pend})", "p:list:awaiting_payment")],
@@ -1075,7 +1089,7 @@ async def panel_cb(q, ctx, p):
         await q.message.reply_text(f"✅ MST mode: {FEATURES['mst_mode'].title()}")
         return await q.message.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
     if act == "list":
-        sts = ["awaiting_payment", "processing"] if p[2] == "awaiting_payment" else [p[2]]
+        sts = ["awaiting_payment", "awaiting_mst_approval", "processing"] if p[2] == "awaiting_payment" else [p[2]]
         rows = await db.fetch("SELECT id,user_id,priority FROM dm_orders WHERE status=ANY($1) ORDER BY priority DESC, id DESC LIMIT 20", sts)
         if not rows:
             return await q.message.reply_text("Khali hai.")
