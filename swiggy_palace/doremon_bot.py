@@ -719,6 +719,9 @@ async def mst_queue_worker(bot, worker_id):
     """One polling worker per configured MST account; DB claims are cross-process safe."""
     while True:
         try:
+            if mst.session_pool_status().get("available_accounts", 0) < 1:
+                await asyncio.sleep(3)
+                continue
             job = await queue.claim_job(db, worker_id, lease_seconds=1200)
             if job:
                 await process_mst_job(bot, job, worker_id)
