@@ -972,6 +972,9 @@ async def mst_queue_worker(bot, worker_id):
 
 async def start_mst_queue_workers(bot):
     status = mst.session_pool_status()
+    if not status.get("initialized", False):
+        log.warning("MST session pool is not initialized; durable jobs will wait for a healthy restart")
+        return
     configured = int(status.get("configured_accounts", 0))
     cap = MST_MAX_CONCURRENCY if MST_MAX_CONCURRENCY > 0 else configured
     count = min(configured, cap)
