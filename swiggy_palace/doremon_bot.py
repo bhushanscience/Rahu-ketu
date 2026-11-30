@@ -70,7 +70,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_orders(
  id SERIAL PRIMARY KEY, user_id BIGINT, cart_link TEXT, addr_link TEXT, qty INT DEFAULT 1,
- screenshot_file_id TEXT, pending_qr_file_id TEXT, pending_qr_amount FLOAT8,
+ screenshot_file_id TEXT, screenshot_is_document BOOLEAN DEFAULT FALSE,
+ pending_qr_file_id TEXT, pending_qr_amount FLOAT8,
  pending_account_id TEXT, pending_bill_text TEXT, mst_account_id TEXT, mst_qr_message_id BIGINT,
  priority INT DEFAULT 0, status TEXT DEFAULT 'new', price FLOAT8, charge FLOAT8 DEFAULT 0,
  offer FLOAT8, quote_state TEXT DEFAULT 'none', neg_count INT DEFAULT 0, track TEXT, note TEXT,
@@ -103,6 +104,7 @@ CREATE TABLE IF NOT EXISTS dm_mst_account_qr_guard(
 ALTER TABLE dm_mst_account_qr_guard ADD COLUMN IF NOT EXISTS ban_count INT NOT NULL DEFAULT 0;
 ALTER TABLE dm_mst_account_qr_guard ADD COLUMN IF NOT EXISTS banned_until TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS screenshot_file_id TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS screenshot_is_document BOOLEAN DEFAULT FALSE;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_qr_file_id TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_qr_amount FLOAT8;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_account_id TEXT;
@@ -417,7 +419,10 @@ async def notify_admin_order(bot, o):
     photo_id = o["screenshot_file_id"]
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_photo(admin_id, photo_id, caption=card(o), reply_markup=admin_kb(o))
+            if o["screenshot_is_document"]:
+                await bot.send_document(admin_id, photo_id, caption=card(o), reply_markup=admin_kb(o))
+            else:
+                await bot.send_photo(admin_id, photo_id, caption=card(o), reply_markup=admin_kb(o))
         except Exception:
             log.exception("Could not deliver order screenshot to admin %s", admin_id)
 
@@ -666,8 +671,8 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
             return
         o = await db.fetchrow(
-            "INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,screenshot_file_id) VALUES($1,$2,$3,1,$4) RETURNING *",
-            uid, st["cart"], st["addr"], media_file_id)
+            "INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,screenshot_file_id,screenshot_is_document) VALUES($1,$2,$3,1,$4,$5) RETURNING *",
+            uid, st["cart"], st["addr"], media_file_id, bool(m.document))
         await event(o["id"], "Cart, address aur screenshot receive hua")
         await notify_admin_order(ctx.bot, o)
         await m.reply_text(f"✅ Order #{o['id']} submit ho gaya. Admin review/accept karega.", reply_markup=KB)
