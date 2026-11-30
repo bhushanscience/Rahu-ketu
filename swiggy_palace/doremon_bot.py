@@ -1295,7 +1295,8 @@ async def panel_cb(q, ctx, p):
             f"Active order IDs: {active}\n\n"
             f"Queue: queued {qstate['queued']} | running {qstate['running']} | done {qstate['done']} | failed {qstate['failed']}\n"
             "Auto-retry: disabled for uncertain MST outcomes (duplicate-order protection)\n"
-            "Account controls: /mstpause tg-ACCOUNT_ID and /mstunpause tg-ACCOUNT_ID"
+            "Account controls: /mstpause tg-ACCOUNT_ID and /mstunpause tg-ACCOUNT_ID\n"
+            "Manual review: /resolve ORDER_ID paid TRACKING_URL or /resolve ORDER_ID unpaid"
         )
     if act == "list":
         sts = ["awaiting_payment", "awaiting_mst_approval", "processing"] if p[2] == "awaiting_payment" else [p[2]]
@@ -1435,7 +1436,6 @@ async def cmd_resolve(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await event(oid, f"Admin {update.effective_user.id} manually resolved payment as paid")
         await update.message.reply_text(f"✅ Order #{oid} manually marked paid.")
         await update.message.reply_text(f"Customer tracking: {ctx.args[2]}")
-        await update.message.reply_text(f"Customer ko update bhej diya.")
         await bot_send_resolve_notice(ctx, o["user_id"], oid, "paid", ctx.args[2])
     elif outcome == "unpaid":
         if active:
