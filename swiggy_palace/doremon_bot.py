@@ -46,7 +46,7 @@ ADMIN_PENDING = {}   # admin ka agla text kis kaam ke liye hai
 TASKS = set()
 VERIFYING = set()
 EXPIRY_CHECKING = set()
-QR_PAYMENT_SECONDS = 60
+QR_PAYMENT_SECONDS = 300
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIMESTAMPTZ DEFAULT now());
@@ -279,7 +279,7 @@ async def verify_expired_qr(bot, attempt_id, oid):
             await db.execute("UPDATE dm_orders SET status='active',track=$2,activated_at=now() WHERE id=$1 AND status='awaiting_payment'", oid, result.get("tracking_link"))
             o = await order(oid)
             if o:
-                await event(oid, "MST auto-verification succeeded after 60-second QR window")
+                await event(oid, "MST auto-verification succeeded after the 5-minute customer payment window")
                 await bot.send_message(o["user_id"], f"✅ Payment verified automatically! Order #{oid}\n🚚 Tracking: {result.get('tracking_link')}", disable_web_page_preview=True)
                 await notify_admins(bot, "🟢 Payment auto-verified\n" + card(o), admin_kb(o))
             return
@@ -769,7 +769,7 @@ async def process_mst_job(bot, job, worker_id):
         attempt_id = await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
         try:
             await bot.send_photo(o["user_id"], info["qr_bytes"],
-                caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke 60 seconds ke andar pay karo, phir ✅ Paid dabao.",
+                caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke 5 minutes ke andar pay karo, phir ✅ Paid dabao.",
                 reply_markup=pay_kb(oid))
         except Exception:
             await review_qr_attempt(attempt_id)
@@ -929,7 +929,7 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("⚠️ Payment status manual review me hai. Is order ke liye naya QR disabled hai.")
         if latest_attempt and latest_attempt["status"] == "pending":
             if latest_attempt["expires_at"] > datetime.now(latest_attempt["expires_at"].tzinfo):
-                return await q.message.reply_text("⏳ Current QR ka 60-second payment session complete hone dein.")
+                return await q.message.reply_text("⏳ Current QR ka 5-minute payment session complete hone dein.")
             return await q.message.reply_text("⚠️ Pehle ✅ Paid dabakar MST se purane QR ka status verify karayein. Expired confirm hone ke baad hi New QR milega.")
         if latest_attempt and latest_attempt["status"] not in ("unpaid",):
             return await q.message.reply_text("⚠️ Is QR ka status New QR ke liye eligible nahi hai. Support se contact karein.")
@@ -937,7 +937,7 @@ async def user_cb(q, ctx, p):
             info = await mst.regenerate_qr(str(oid))
             attempt_id = await register_qr_attempt(oid, uid, info.get("account_id"))
             try:
-                await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 60 seconds me payment karein.", reply_markup=pay_kb(oid))
+                await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 5 minutes me payment karein.", reply_markup=pay_kb(oid))
             except Exception:
                 await review_qr_attempt(attempt_id)
                 raise
