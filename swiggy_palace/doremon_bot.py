@@ -720,6 +720,8 @@ async def admin_cb(q, ctx, p):
         await refresh(q, oid)
         spawn(run_accept(bot, oid))
     elif act == "mstapprove":
+        if not FEATURES["mst_enabled"]:
+            return await q.message.reply_text("MST integration paused hai; QR approval abhi disabled hai.")
         if o["status"] != "awaiting_mst_approval" or not o["pending_qr_file_id"]:
             return await q.message.reply_text("Pending MST QR approval nahi mila.")
         if str(oid) not in mst.session_pool_status().get("active_order_keys", []):
@@ -1115,6 +1117,8 @@ async def user_cb(q, ctx, p):
         await q.message.reply_text("⏳ Payment verify ho raha hai (5 min tak lag sakta hai)...")
         spawn(run_verify(bot, oid))
     elif act == "newqr":
+        if not FEATURES["mst_enabled"]:
+            return await q.message.reply_text("MST integration abhi paused hai.")
         if not FEATURES["feature_customer_regenerate_qr"]:
             return await q.message.reply_text("New QR option admin ne OFF rakha hai.")
         if o["status"] != "awaiting_payment":
