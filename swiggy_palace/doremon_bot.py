@@ -1134,19 +1134,25 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("⚠️ Pehle ✅ Paid dabakar MST se purane QR ka status verify karayein. Expired confirm hone ke baad hi New QR milega.")
         if latest_attempt and latest_attempt["status"] not in ("unpaid",):
             return await q.message.reply_text("⚠️ Is QR ka status New QR ke liye eligible nahi hai. Support se contact karein.")
+        info = None
+        attempt_id = None
         try:
             info = await mst.regenerate_qr(str(oid))
             attempt_id = await register_qr_attempt(oid, uid, info.get("account_id"))
             await db.execute(
                 "UPDATE dm_orders SET mst_account_id=$2,mst_qr_message_id=$3 WHERE id=$1",
                 oid, info.get("account_id"), info.get("qr_message_id"))
-            try:
-                await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 5 minutes me payment karein.", reply_markup=pay_kb(oid))
-            except Exception:
-                await review_qr_attempt(attempt_id)
-                raise
+            await bot.send_photo(uid, info["qr_bytes"],
+                caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 5 minutes me payment karein.",
+                reply_markup=pay_kb(oid))
             await activate_qr_attempt(attempt_id)
         except Exception as e:
+            if info is not None:
+                if attempt_id is not None:
+                    await review_qr_attempt(attempt_id)
+                await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='awaiting_payment'", oid)
+                await event(oid, f"New QR delivery/registration uncertain; manual review required: {e}")
+                await notify_admins(bot, f"⚠️ Order #{oid}: New QR generate/deliver outcome uncertain; no further QR will be issued automatically. Manual review required.")
             return await q.message.reply_text(f"⚠️ New QR nahi bana: {e}")
 
 
