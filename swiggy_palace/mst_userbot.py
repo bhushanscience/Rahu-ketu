@@ -1,0 +1,340 @@
+"""
+MST Food Agent userbot (Telethon) - @mstfoodagent
+
+Flow (screenshots ke hisaab se):
+  /start -> Order Directly -> Restaurant Coupon + Extra off -> Start Order
+  -> Swiggy Group Cart Link bhejo -> Swiggy Address Link bhejo
+  -> Sync Cart & Apply Coupon -> Generate QR -> (customer pay kare) -> Verify
+  -> "Payment Verified & Order Confirmed" + Tracking Link
+
+Doremon bot se 4 functions call karo:
+
+    info = await start_order(order_key, group_link, address_link)
+        -> {"amount": "98", "bill_text": "...", "order_id": "...",
+            "upi_intent": "upi://pay?...", "qr_bytes": b"..."}
+        QR + amount customer ko bhejo.
+
+    res = await confirm_payment(order_key)      # jab customer "Paid" dabaye
+        -> {"ok": True, "tracking_link": "...", "order_id": "...", "text": "..."}
+        ya {"ok": False, "error": "expired" / "timeout", "text": "..."}
+
+    info = await regenerate_qr(order_key)       # QR expire ho jaye to
+    await cancel_order(order_key)               # cancel / reject par
+
+order_key = Doremon ka apna order id (string).
+
+ENV (Render me daalo):
+    API_ID, API_HASH
+    SESSION_STRINGS   (ek ya zyada, comma se alag; har account ek time par 1 order)
+Session string banane ke liye:  python mst_userbot.py login
+Test ke liye:  python mst_userbot.py test <group_link> <address_link>
+"""
+import asyncio
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+
+API_ID = int(os.environ.get("API_ID", "0"))
+API_HASH = os.environ.get("API_HASH", "")
+SESSION_STRINGS = [
+    s.strip()
+    for s in os.environ.get("SESSION_STRINGS", os.environ.get("SESSION_STRING", "")).split(",")
+    if s.strip()
+]
+MST_BOT = os.environ.get("MST_BOT", "mstfoodagent")
+
+# MST bot ke button names (text ka hissa kaafi hai)
+BTN_ORDER_DIRECT = "Order Directly"
+BTN_OFFER = "Restaurant Coupon"
+BTN_START = "Start Order"
+BTN_SYNC = "Sync Cart"
+BTN_GEN_QR = "Generate QR"
+BTN_VERIFY = "Verify"
+BTN_NEW_QR = "Generate New QR"
+BTN_CANCEL = "Cancel"
+
+STEP_TIMEOUT = 25        # har step ka intezaar (sec)
+VERIFY_TIMEOUT = 330     # payment verify ka max intezaar (MST bot 5 min me auto-verify karta hai)
+VERIFY_RETRY = 45        # itne sec baad Verify dubara dabao
+HOLD_MAX = 20 * 60       # account itni der se zyada order par atka na rahe
+
+
+class MstError(Exception):
+    pass
+
+
+def _now():
+    return datetime.now(timezone.utc) - timedelta(seconds=5)
+
+
+def _find_button(msg, part):
+    if not msg or not msg.buttons:
+        return None
+    for row in msg.buttons:
+        for b in row:
+            if part.lower() in (b.text or "").lower():
+                return b
+    return None
+
+
+def _urls(msg):
+    t = msg.message or ""
+    urls = re.findall(r"https?://[^\s]+", t)
+    for e in (msg.entities or []):
+        u = getattr(e, "url", None)
+        if u:
+            urls.append(u)
+    return list(dict.fromkeys(urls))
+
+
+class MstSession:
+    def __init__(self, client):
+        self.c = client
+        self.qr_msg_id = None
+        self.timer = None
+
+    async def _base(self):
+        m = await self.c.get_messages(MST_BOT, limit=1)
+        return m[0].id if m else 0
+
+    async def _last_bot_text(self):
+        msgs = await self.c.get_messages(MST_BOT, limit=5)
+        for m in msgs:
+            if not m.out and m.message:
+                return m.message[:300]
+        return ""
+
+    async def _wait(self, base, since, text_has=None, button=None, photo=False, timeout=STEP_TIMEOUT):
+        end = time.time() + timeout
+        while time.time() < end:
+            msgs = await self.c.get_messages(MST_BOT, limit=12)
+            for m in msgs:  # newest first
+                if m.out:
+                    continue
+                fresh = m.id > base or (m.edit_date and m.edit_date > since)
+                if not fresh:
+                    continue
+                txt = (m.message or "").lower()
+                if text_has and not any(t.lower() in txt for t in text_has):
+                    continue
+                if button and not _find_button(m, button):
+                    continue
+                if photo and not m.photo:
+                    continue
+                return m
+            await asyncio.sleep(1.2)
+        raise MstError(f"MST bot ne expected reply nahi diya. Last reply: {await self._last_bot_text()}")
+
+    async def _click(self, m, part):
+        b = _find_button(m, part)
+        if not b:
+            raise MstError(f"Button nahi mila: {part}")
+        try:
+            await b.click()
+        except Exception as e:  # bot callback answer na de to ignore
+            if "Timeout" not in type(e).__name__:
+                raise
+
+    async def _click_and_wait(self, m, part, **wait):
+        base = await self._base()
+        since = _now()
+        await self._click(m, part)
+        return await self._wait(base, since, **wait)
+
+    async def _send_and_wait(self, text, **wait):
+        base = await self._base()
+        since = _now()
+        await self.c.send_message(MST_BOT, text)
+        return await self._wait(base, since, **wait)
+
+    def _qr_info(self, m, bill_text):
+        t = m.message or ""
+        order_id = re.search(r"Order ID:\s*(\d+)", t)
+        upi = re.search(r"upi://pay\?[^\s]+", t.replace("\n", ""))
+        amount = re.search(r"Amount:\s*[₹Rs.\s]*([\d.,]+)", t)
+        self.qr_msg_id = m.id
+        return {
+            "amount": amount.group(1) if amount else None,
+            "bill_text": bill_text,
+            "order_id": order_id.group(1) if order_id else None,
+            "upi_intent": upi.group(0) if upi else None,
+        }
+
+    async def create(self, group_link, address_link):
+        base = await self._base()
+        since = _now()
+        await self.c.send_message(MST_BOT, "/start")
+        m = await self._wait(base, since, button=BTN_ORDER_DIRECT)
+        m = await self._click_and_wait(m, BTN_ORDER_DIRECT, button=BTN_OFFER)
+        m = await self._click_and_wait(m, BTN_OFFER, button=BTN_START)
+        m = await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
+        # session sirf 60 sec ka hai, isliye turant bhejo
+        await self._send_and_wait(group_link, text_has=["Address Link"], timeout=40)
+        m = await self._send_and_wait(address_link, button=BTN_SYNC, timeout=40)
+        m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=60)
+        bill_text = m.message or ""
+        m = await self._click_and_wait(m, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=60)
+        info = self._qr_info(m, bill_text)
+        if not info["amount"]:
+            fp = re.search(r"Final Payable Amount:\s*[₹Rs.\s]*([\d.,]+)", bill_text)
+            info["amount"] = fp.group(1) if fp else None
+        info["qr_bytes"] = await m.download_media(bytes)
+        return info
+
+    async def regenerate(self):
+        msgs = await self.c.get_messages(MST_BOT, limit=12)
+        target = next((m for m in msgs if not m.out and _find_button(m, BTN_NEW_QR)), None)
+        if not target:
+            raise MstError("Generate New QR button nahi mila")
+        m = await self._click_and_wait(target, BTN_NEW_QR, button=BTN_VERIFY, photo=True, timeout=60)
+        info = self._qr_info(m, "")
+        info["qr_bytes"] = await m.download_media(bytes)
+        return info
+
+    async def verify(self):
+        if not self.qr_msg_id:
+            raise MstError("QR bana hi nahi")
+        base = await self._base()
+        since = _now()
+        last_click = 0
+        end = time.time() + VERIFY_TIMEOUT
+        while time.time() < end:
+            if time.time() - last_click >= VERIFY_RETRY:
+                qm = await self.c.get_messages(MST_BOT, ids=self.qr_msg_id)
+                try:
+                    await self._click(qm, BTN_VERIFY)
+                except Exception:
+                    pass  # button hat chuka ho sakta hai (order confirm ho gaya)
+                last_click = time.time()
+            msgs = await self.c.get_messages(MST_BOT, limit=12)
+            for m in msgs:
+                if m.out:
+                    continue
+                fresh = m.id > base or (m.edit_date and m.edit_date > since)
+                if not fresh:
+                    continue
+                t = m.message or ""
+                if "Payment Verified" in t or "Order Confirmed" in t:
+                    urls = _urls(m)
+                    track = next((u for u in urls if "track" in u.lower()), urls[0] if urls else None)
+                    oid = re.search(r"Order ID:\s*(\d+)", t)
+                    return {"ok": True, "tracking_link": track, "order_id": oid.group(1) if oid else None, "text": t}
+                if "EXPIRED" in t.upper():
+                    return {"ok": False, "error": "expired", "text": t}
+            await asyncio.sleep(3)
+        return {"ok": False, "error": "timeout", "text": await self._last_bot_text()}
+
+    async def cancel(self):
+        try:
+            msgs = await self.c.get_messages(MST_BOT, limit=8)
+            target = next((m for m in msgs if not m.out and _find_button(m, BTN_CANCEL)), None)
+            if target:
+                await self._click(target, BTN_CANCEL)
+        except Exception:
+            pass
+
+
+# ---------------- account pool + public functions ----------------
+_pool = None
+_active = {}
+
+
+async def init():
+    global _pool
+    if _pool is not None:
+        return
+    if not SESSION_STRINGS:
+        raise RuntimeError("SESSION_STRINGS khali hai (python mst_userbot.py login se banao)")
+    q = asyncio.Queue()
+    for s in SESSION_STRINGS:
+        c = TelegramClient(StringSession(s), API_ID, API_HASH)
+        await c.connect()
+        if not await c.is_user_authorized():
+            raise RuntimeError("Ek session string valid nahi hai, dubara login karo")
+        q.put_nowait(c)
+    _pool = q
+
+
+def _release(key):
+    s = _active.pop(key, None)
+    if s:
+        if s.timer:
+            s.timer.cancel()
+        _pool.put_nowait(s.c)
+
+
+async def start_order(order_key, group_link, address_link, wait_free=60):
+    await init()
+    if order_key in _active:
+        raise MstError("Is order ka MST session pehle se chal raha hai")
+    try:
+        client = await asyncio.wait_for(_pool.get(), wait_free)
+    except asyncio.TimeoutError:
+        raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo")
+    s = MstSession(client)
+    try:
+        info = await s.create(group_link, address_link)
+    except Exception:
+        await s.cancel()
+        _pool.put_nowait(client)
+        raise
+    _active[order_key] = s
+    s.timer = asyncio.get_event_loop().call_later(
+        HOLD_MAX, lambda: asyncio.ensure_future(cancel_order(order_key))
+    )
+    return info
+
+
+async def confirm_payment(order_key):
+    s = _active.get(order_key)
+    if not s:
+        raise MstError("Is order ka active MST session nahi mila")
+    res = await s.verify()
+    if res.get("ok"):
+        _release(order_key)
+    return res
+
+
+async def regenerate_qr(order_key):
+    s = _active.get(order_key)
+    if not s:
+        raise MstError("Is order ka active MST session nahi mila")
+    return await s.regenerate()
+
+
+async def cancel_order(order_key):
+    s = _active.get(order_key)
+    if s:
+        await s.cancel()
+        _release(order_key)
+
+
+# ---------------- login / test ----------------
+async def _login():
+    async with TelegramClient(StringSession(), API_ID, API_HASH) as c:
+        print("\nSESSION_STRING (isse SESSION_STRINGS env me daalo):\n")
+        print(c.session.save())
+
+
+async def _test(group_link, address_link):
+    info = await start_order("test", group_link, address_link)
+    print({k: v for k, v in info.items() if k != "qr_bytes"})
+    with open("qr_test.jpg", "wb") as f:
+        f.write(info["qr_bytes"] or b"")
+    print("QR qr_test.jpg me save hua. Payment karke Enter dabao...")
+    input()
+    print(await confirm_payment("test"))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "login":
+        asyncio.run(_login())
+    elif len(sys.argv) > 3 and sys.argv[1] == "test":
+        asyncio.run(_test(sys.argv[2], sys.argv[3]))
+    else:
+        print(__doc__)
