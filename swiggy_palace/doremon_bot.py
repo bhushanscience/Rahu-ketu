@@ -1346,15 +1346,43 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
+    restore_failures = []
+    mst_ready = False
     try:
         paused_accounts = await db.fetch("SELECT account_id FROM dm_mst_account_qr_guard WHERE is_paused=TRUE AND (banned_until IS NULL OR banned_until>now())")
         await mst.init(blocked_accounts=[r["account_id"] for r in paused_accounts])
+        mst_ready = True
     except Exception as e:
         log.warning("MST userbot init nahi hua: %s", e)
+
+    # Restore live MST conversations for customer QR sessions surviving a process restart.
+    resumable = await db.fetch(
+        """SELECT id,user_id,status,mst_account_id,mst_qr_message_id FROM dm_orders
+           WHERE status IN ('awaiting_payment','awaiting_mst_approval') ORDER BY id"""
+    )
+    for row in resumable:
+        try:
+            if not mst_ready or not row["mst_account_id"] or not row["mst_qr_message_id"]:
+                raise RuntimeError("Saved MST session identifiers are missing or MST sessions are not ready")
+            await mst.restore_order(str(row["id"]), row["mst_account_id"], row["mst_qr_message_id"])
+            log.info("Restored MST session for Doremon order %s", row["id"])
+        except Exception as e:
+            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status=$2", row["id"], row["status"])
+            await db.execute(
+                "UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')",
+                row["id"])
+            restore_failures.append((row["id"], row["user_id"], str(e)))
+            log.warning("MST session restore failed for order %s: %s", row["id"], e)
 
     async with app:
         await app.start()
         await app.updater.start_polling(drop_pending_updates=True)
+        for oid, uid, error in restore_failures:
+            try:
+                await app.bot.send_message(uid, f"⚠️ Order #{oid}: payment/MST session restart ke baad restore nahi ho saka. Duplicate QR se bachne ke liye order manual review me rakha hai; admin contact karega.")
+            except Exception:
+                pass
+            await notify_admins(app.bot, f"⚠️ Order #{oid} restart recovery failed; status set to manual review. Reason: {error}")
         spawn(autodeliver(app.bot))
         spawn(qr_expiry_worker(app.bot))
         spawn(mst_account_ban_worker(app.bot))
