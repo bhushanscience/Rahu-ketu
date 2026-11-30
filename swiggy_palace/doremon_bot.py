@@ -1472,8 +1472,11 @@ async def main():
     )
     for row in resumable:
         try:
-            stage = row["mst_stage"] or "qr"
+            stage = row["mst_stage"]
+            expected_stage = "bill" if row["status"] == "awaiting_mst_approval" else "qr"
             message_id = row["mst_bill_message_id"] if stage == "bill" else row["mst_qr_message_id"]
+            if stage != expected_stage:
+                raise RuntimeError("Saved MST conversation stage is ambiguous; manual reconciliation required")
             if not mst_ready or not row["mst_account_id"] or not message_id:
                 raise RuntimeError("Saved MST session identifiers are missing or MST sessions are not ready")
             await mst.restore_order(str(row["id"]), row["mst_account_id"], message_id, stage=stage)
