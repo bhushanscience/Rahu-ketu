@@ -161,14 +161,19 @@ async def fail_job(db: Any, job_id: int, worker_id: str, error: str) -> bool:
 
 
 async def recover_expired_jobs(db: Any, lease_seconds: int = 900) -> int:
-    """Requeue jobs whose worker disappeared or was killed during processing."""
+    """Quarantine expired in-flight jobs instead of replaying possibly-created MST orders.
+
+    An interrupted worker may have already created an MST order/QR before the process
+    died. Automatically requeueing it could create a duplicate external order. Mark it
+    failed for manual reconciliation; explicit retry_job() remains available once safe.
+    """
     lease = max(30, int(lease_seconds))
     result = await db.execute(
         """
         UPDATE dm_mst_jobs
-        SET status='queued', worker_id=NULL, locked_at=NULL,
-            available_at=now(), updated_at=now(),
-            last_error=COALESCE(last_error, 'Worker lease expired; recovered after restart')
+        SET status='failed', worker_id=NULL, locked_at=NULL,
+            updated_at=now(),
+            last_error=COALESCE(last_error, 'Worker lease expired; manual reconciliation required to avoid duplicate MST order')
         WHERE status='running'
           AND locked_at < now() - ($1 * interval '1 second')
         """,
