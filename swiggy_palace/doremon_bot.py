@@ -774,7 +774,9 @@ async def run_verify(bot, oid):
                                    admin_kb(n))
     if res.get("error") == "expired":
         attempt_id = await db.fetchval(
-            "UPDATE dm_payment_attempts SET expires_at=LEAST(expires_at,now()) WHERE order_id=$1 AND status='pending' ORDER BY id DESC LIMIT 1 RETURNING id",
+            """UPDATE dm_payment_attempts SET expires_at=LEAST(expires_at,now())
+               WHERE id=(SELECT id FROM dm_payment_attempts WHERE order_id=$1 AND status='pending' ORDER BY id DESC LIMIT 1)
+                 AND status='pending' RETURNING id""",
             oid
         )
         result = await settle_unpaid_qr(attempt_id) if attempt_id else None
