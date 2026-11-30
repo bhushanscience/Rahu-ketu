@@ -393,8 +393,12 @@ async def _release(order_key):
         if session.timer:
             session.timer.cancel()
             session.timer = None
-        await session.close()
-        await _return_client(session.c)
+        try:
+            await session.close()
+        except Exception:
+            log.exception("MST event-handler cleanup failed for order %s", key)
+        finally:
+            await _return_client(session.c)
         log.info("Released MST session for order %s", key)
 
 
@@ -593,7 +597,10 @@ async def restore_order(order_key, account_id, message_id, stage="qr"):
         )
         log.info("Restored MST payment session for order %s on account %s", key, account_id)
     except Exception:
-        await session.close()
+        try:
+            await session.close()
+        except Exception:
+            log.exception("MST restore handler cleanup failed for order %s", key)
         await _return_client(client)
         raise
 
