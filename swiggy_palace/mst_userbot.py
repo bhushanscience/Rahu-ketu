@@ -629,11 +629,13 @@ async def cancel_order(order_key):
     key = str(order_key)
     async with _order_lock(key):
         session = _active.get(key)
-        if session:
-            try:
-                await session.cancel()
-            finally:
-                await _release(key)
+        if not session:
+            return False
+        try:
+            await session.cancel()
+        finally:
+            await _release(key)
+        return True
 
 
 async def block_account(account_id):
