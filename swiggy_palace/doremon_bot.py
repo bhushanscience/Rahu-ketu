@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS dm_orders(
  screenshot_file_id TEXT, screenshot_is_document BOOLEAN DEFAULT FALSE,
  pending_qr_file_id TEXT, pending_qr_amount FLOAT8,
  pending_account_id TEXT, pending_bill_text TEXT, mst_account_id TEXT, mst_qr_message_id BIGINT,
+ mst_bill_message_id BIGINT, mst_stage TEXT,
  priority INT DEFAULT 0, status TEXT DEFAULT 'new', price FLOAT8, charge FLOAT8 DEFAULT 0,
  offer FLOAT8, quote_state TEXT DEFAULT 'none', neg_count INT DEFAULT 0, track TEXT, note TEXT,
  assigned TEXT, mst_order_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), activated_at TIMESTAMPTZ, done_at TIMESTAMPTZ);
@@ -111,6 +112,8 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_account_id TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_bill_text TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_account_id TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_qr_message_id BIGINT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_bill_message_id BIGINT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_stage TEXT;
 """
 
 MENU = [
