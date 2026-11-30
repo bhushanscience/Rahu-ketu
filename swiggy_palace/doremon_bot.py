@@ -746,6 +746,8 @@ async def admin_cb(q, ctx, p):
     elif act == "mstreject":
         if o["status"] != "awaiting_mst_approval":
             return await q.message.reply_text("Order manual approval stage me nahi hai.")
+        if str(oid) not in mst.session_pool_status().get("active_order_keys", []):
+            return await q.message.reply_text("MST session active nahi hai; safe cancel confirm nahi kar sakte. Manual reconciliation required.")
         try:
             await mst.cancel_order(str(oid))
         except Exception as e:
@@ -757,6 +759,8 @@ async def admin_cb(q, ctx, p):
         await bot.send_message(o["user_id"], f"❌ Order #{oid} admin ne reject kar diya.")
         await refresh(q, oid)
     elif act == "rej":
+        if o["status"] == "review" and str(oid) not in mst.session_pool_status().get("active_order_keys", []):
+            return await q.message.reply_text("MST session active nahi hai. External order cancel confirm kiye bina status reject nahi kar sakte; manual reconciliation required.")
         await finish_reject(bot, oid, "Admin ne reject kiya")
         await refresh(q, oid)
     elif act == "chg":
