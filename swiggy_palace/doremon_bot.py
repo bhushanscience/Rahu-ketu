@@ -773,7 +773,20 @@ async def run_verify(bot, oid):
         return await notify_admins(bot, "🟢 Payment verified\n" + card(n) + (f"\n\n💰 Palace charge collect karna hai: ₹{num(o['charge'])}" if (o["charge"] or 0) > 0 else ""),
                                    admin_kb(n))
     if res.get("error") == "expired":
-        return await bot.send_message(o["user_id"], "⏰ QR expire ho gaya. Agar pay nahi kiya to New QR lo.",
+        attempt_id = await db.fetchval(
+            "UPDATE dm_payment_attempts SET expires_at=LEAST(expires_at,now()) WHERE order_id=$1 AND status='pending' ORDER BY id DESC LIMIT 1 RETURNING id",
+            oid
+        )
+        result = await settle_unpaid_qr(attempt_id) if attempt_id else None
+        if result:
+            if result["account_paused"]:
+                await mst.block_account(result["account_id"])
+                await notify_admins(bot, f"🚫 MST account {result['account_id']} paused after 3 unpaid QR sessions.")
+            if result["banned_until"]:
+                await bot.send_message(o["user_id"], "⛔ 3 unpaid QR attempts ho gaye. Temporary ban active hai; repeat violations par duration double hoti hai.")
+                return await notify_admins(bot, f"⛔ Customer {o['user_id']} temporary banned after 3 unpaid QR sessions.")
+            await bot.send_message(o["user_id"], f"⚠️ Unpaid QR warning {result['unpaid_count']}/3.")
+        return await bot.send_message(o["user_id"], "⏰ MST ne QR expired confirm kiya. Ab New QR request kar sakte hain.",
                                       reply_markup=Mk([[Btn("🔄 New QR", callback_data=f"u:newqr:{oid}")]]))
     await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Thodi der baad Paid dabao ya Support se baat karo.", reply_markup=pay_kb(oid))
     await notify_admins(bot, f"⚠️ Order #{oid} verify nahi hua: {res.get('text', '')[:200]}")
@@ -829,12 +842,17 @@ async def user_cb(q, ctx, p):
         if banned:
             mins = max(1, int((banned - datetime.now(banned.tzinfo)).total_seconds() // 60))
             return await q.message.reply_text(f"⛔ Temporary ban active hai. {mins} minute baad try karein.")
+        if oid in VERIFYING:
+            return await q.message.reply_text("⏳ Payment verification chal raha hai. Result aane dein.")
         latest_attempt = await db.fetchrow("SELECT status,expires_at FROM dm_payment_attempts WHERE order_id=$1 ORDER BY id DESC LIMIT 1", oid)
-        if latest_attempt and latest_attempt["status"] == "review":
-            return await q.message.reply_text("⚠️ Payment verification manual review me hai. Is order ke liye naya QR abhi disabled hai.")
-        live = latest_attempt["expires_at"] if latest_attempt and latest_attempt["status"] == "pending" else None
-        if live and live > datetime.now(live.tzinfo):
-            return await q.message.reply_text("⏳ Current QR ka 60-second payment session complete hone dein; uske baad new QR request karein.")
+        if latest_attempt and latest_attempt["status"] in ("review", "sending"):
+            return await q.message.reply_text("⚠️ Payment status manual review me hai. Is order ke liye naya QR disabled hai.")
+        if latest_attempt and latest_attempt["status"] == "pending":
+            if latest_attempt["expires_at"] > datetime.now(latest_attempt["expires_at"].tzinfo):
+                return await q.message.reply_text("⏳ Current QR ka 60-second payment session complete hone dein.")
+            return await q.message.reply_text("⚠️ Pehle ✅ Paid dabakar MST se purane QR ka status verify karayein. Expired confirm hone ke baad hi New QR milega.")
+        if latest_attempt and latest_attempt["status"] not in ("unpaid",):
+            return await q.message.reply_text("⚠️ Is QR ka status New QR ke liye eligible nahi hai. Support se contact karein.")
         try:
             info = await mst.regenerate_qr(str(oid))
             attempt_id = await register_qr_attempt(oid, uid, info.get("account_id"))
