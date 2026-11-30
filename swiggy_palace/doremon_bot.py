@@ -627,6 +627,7 @@ async def admin_input(update, ctx, pend, t):
         if not 0 <= value <= 20:
             return await m.reply_text("Allowed range 0-20 hai.")
         MST_MAX_CONCURRENCY = value
+        mst.MAX_CONCURRENT_ORDERS = value
         await put_setting("mst_max_concurrency", str(value))
         return await m.reply_text(f"✅ MST max concurrency {value or 'Auto'} save ho gaya. Naya worker count next service restart par apply hoga.")
     if kind == "mst_timeout":
@@ -1351,6 +1352,7 @@ async def main():
         MST_MAX_CONCURRENCY = max(0, min(20, int(saved_settings.get("mst_max_concurrency", "0") or 0)))
     except (TypeError, ValueError):
         MST_MAX_CONCURRENCY = 0
+    mst.MAX_CONCURRENT_ORDERS = MST_MAX_CONCURRENCY
     for timing_key in MST_TIMING_LIMITS:
         stored = saved_settings.get("mst_" + timing_key.lower())
         if stored and stored.isdigit():
