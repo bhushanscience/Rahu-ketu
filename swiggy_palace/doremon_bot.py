@@ -775,7 +775,9 @@ async def admin_cb(q, ctx, p):
         if not locked:
             return await q.message.reply_text("Order already process ho raha hai.")
         try:
-            await mst.cancel_order(str(oid))
+            cancelled = await mst.cancel_order(str(oid))
+            if not cancelled:
+                raise RuntimeError("MST session disappeared before cancellation")
         except Exception as e:
             await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='rejected'", oid)
             await notify_admins(bot, f"⚠️ Order #{oid}: MST cancel confirm nahi hua; manual review karein: {e}")
@@ -868,7 +870,9 @@ async def finish_reject(bot, oid, reason):
         return False
     if str(oid) in mst.session_pool_status().get("active_order_keys", []):
         try:
-            await mst.cancel_order(str(oid))
+            cancelled = await mst.cancel_order(str(oid))
+            if not cancelled:
+                raise RuntimeError("MST session disappeared before cancellation")
         except Exception as e:
             await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1", oid)
             await event(oid, f"MST cancellation uncertain; manual review required: {e}")
