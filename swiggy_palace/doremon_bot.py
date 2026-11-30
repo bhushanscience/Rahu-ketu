@@ -254,7 +254,9 @@ async def settle_unpaid_qr(attempt_id):
                            SET is_paused=TRUE,paused_at=now(),
                                banned_until=now()+make_interval(mins => (15 * power(2,ban_count))::int),
                                ban_count=ban_count+1,unpaid_count=0,updated_at=now()
-                           WHERE account_id=$1 RETURNING banned_until,ban_count""", account_id
+                           WHERE account_id=$1
+                           RETURNING banned_until,ban_count,
+                             GREATEST(1,CEIL(EXTRACT(EPOCH FROM (banned_until-now()))/60)::int) AS ban_minutes""", account_id
                     )
                     account_paused = True
             else:
@@ -263,7 +265,8 @@ async def settle_unpaid_qr(attempt_id):
                     "unpaid_count": customer["unpaid_count"], "banned_until": banned_until,
                     "account_id": account_id, "account_paused": account_paused,
                     "account_banned_until": account_ban["banned_until"] if account_ban else None,
-                    "account_ban_count": account_ban["ban_count"] if account_ban else None}
+                    "account_ban_count": account_ban["ban_count"] if account_ban else None,
+                    "account_ban_minutes": account_ban["ban_minutes"] if account_ban else None}
 
 
 async def verify_expired_qr(bot, attempt_id, oid):
@@ -289,8 +292,8 @@ async def verify_expired_qr(bot, attempt_id, oid):
                 uid = outcome["user_id"]
                 if outcome["account_paused"]:
                     await mst.block_account(outcome["account_id"])
-                    ban_mins = max(1, int((outcome["account_banned_until"] - datetime.now(timezone.utc)).total_seconds() // 60))
-                    await notify_admins(bot, f"🚫 MST account {outcome['account_id']} temporarily banned for about {ban_mins} minutes after 3 confirmed unpaid QR sessions (ban level {outcome['account_ban_count']}). It will be restored automatically.")
+                    ban_mins = outcome["account_ban_minutes"]
+                    await notify_admins(bot, f"🚫 MST account {outcome['account_id']} temporarily banned for {ban_mins} minutes after 3 confirmed unpaid QR sessions (ban level {outcome['account_ban_count']}). It will be restored automatically.")
                 if outcome["banned_until"]:
                     await bot.send_message(uid, "⛔ 3 unpaid QR attempts ho gaye. Temporary ban active hai; repeat violations par duration double hoti hai.")
                     await notify_admins(bot, f"⛔ Customer {uid} temporarily banned after 3 unpaid QR sessions.")
