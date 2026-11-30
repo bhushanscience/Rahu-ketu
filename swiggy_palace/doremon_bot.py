@@ -1163,6 +1163,8 @@ async def user_cb(q, ctx, p):
         STATE[uid] = {"s": "offer", "oid": oid}
         await q.message.reply_text(f"🤝 Aap Palace charge kitna dena chahte ho? (₹{num(o['charge'])} se kam, number bhejo)")
     elif act == "cancel":
+        if oid in VERIFYING:
+            return await q.message.reply_text("⏳ Order par ek verification/QR action chal raha hai. Uske complete hone dein.")
         if o["status"] == "review":
             return await q.message.reply_text("⚠️ Order manual review me hai. Duplicate order se bachne ke liye admin confirmation ke bina cancel nahi hoga.")
         if o["status"] == "processing":
@@ -1199,6 +1201,7 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("⚠️ Pehle ✅ Paid dabakar MST se purane QR ka status verify karayein. Expired confirm hone ke baad hi New QR milega.")
         if latest_attempt and latest_attempt["status"] not in ("unpaid",):
             return await q.message.reply_text("⚠️ Is QR ka status New QR ke liye eligible nahi hai. Support se contact karein.")
+        VERIFYING.add(oid)
         info = None
         attempt_id = None
         try:
@@ -1218,6 +1221,8 @@ async def user_cb(q, ctx, p):
             await event(oid, f"New QR delivery/registration uncertain; manual review required: {e}")
             await notify_admins(bot, f"⚠️ Order #{oid}: New QR generate/deliver outcome uncertain; no further QR will be issued automatically. Manual review required.")
             return await q.message.reply_text(f"⚠️ New QR nahi bana: {e}")
+        finally:
+            VERIFYING.discard(oid)
 
 
 # ---------------- admin panel ----------------
