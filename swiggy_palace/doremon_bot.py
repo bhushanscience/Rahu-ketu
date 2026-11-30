@@ -666,8 +666,9 @@ async def process_mst_job(bot, job, worker_id):
         await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1 AND status='processing'", oid, price, info.get("order_id"))
         await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
         await bot.send_photo(o["user_id"], info["qr_bytes"],
-            caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ QR ~5 min me expire hota hai.",
+            caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke 60 seconds ke andar pay karo, phir ✅ Paid dabao.",
             reply_markup=pay_kb(oid))
+        await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
         charge = o["charge"] or 0
         fid = await setting("palace_qr")
         if charge > 0:
@@ -725,6 +726,7 @@ async def run_verify(bot, oid):
         return await notify_admins(bot, f"⚠️ Order #{oid} verify error: {e}")
     VERIFYING.discard(oid)
     if res.get("ok"):
+        await db.execute("UPDATE dm_payment_attempts SET status='paid',resolved_at=now() WHERE order_id=$1 AND status='pending'", oid)
         await db.execute("UPDATE dm_orders SET status='active', track=$2, activated_at=now() WHERE id=$1", oid, res.get("tracking_link"))
         await event(oid, "Payment verified, tracking mila")
         extra = f"\n\n💝 Palace charge ₹{num(o['charge'])} bhi pay karna na bhoolo." if (o["charge"] or 0) > 0 else ""
@@ -785,11 +787,19 @@ async def user_cb(q, ctx, p):
     elif act == "newqr":
         if o["status"] != "awaiting_payment":
             return await q.message.reply_text("Order payment stage me nahi hai.")
+        banned = await customer_ban_until(uid)
+        if banned:
+            mins = max(1, int((banned - datetime.now(banned.tzinfo)).total_seconds() // 60))
+            return await q.message.reply_text(f"⛔ Temporary ban active hai. {mins} minute baad try karein.")
+        live = await db.fetchval("SELECT expires_at FROM dm_payment_attempts WHERE order_id=$1 AND status='pending' ORDER BY id DESC LIMIT 1", oid)
+        if live and live > datetime.now(live.tzinfo):
+            return await q.message.reply_text("⏳ Current QR ka 60-second payment session complete hone dein; uske baad new QR request karein.")
         try:
             info = await mst.regenerate_qr(str(oid))
+            await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 60 seconds me payment karein.", reply_markup=pay_kb(oid))
+            await register_qr_attempt(oid, uid, info.get("account_id"))
         except Exception as e:
             return await q.message.reply_text(f"⚠️ New QR nahi bana: {e}")
-        await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}", reply_markup=pay_kb(oid))
 
 
 # ---------------- admin panel ----------------
@@ -913,7 +923,8 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
     try:
-        await mst.init()
+        paused_accounts = await db.fetch("SELECT account_id FROM dm_mst_account_qr_guard WHERE is_paused=TRUE")
+        await mst.init(blocked_accounts=[r["account_id"] for r in paused_accounts])
     except Exception as e:
         log.warning("MST userbot init nahi hua: %s", e)
 
@@ -921,6 +932,7 @@ async def main():
         await app.start()
         await app.updater.start_polling(drop_pending_updates=True)
         spawn(autodeliver(app.bot))
+        spawn(qr_expiry_worker(app.bot))
         if mst.session_pool_status().get("configured_accounts", 0) > 0:
             await start_mst_queue_workers(app.bot)
         else:
