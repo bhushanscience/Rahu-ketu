@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS dm_settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS dm_payment_attempts(
  id BIGSERIAL PRIMARY KEY, order_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
  mst_account_id TEXT, status TEXT NOT NULL DEFAULT 'pending'
-   CHECK(status IN ('pending','paid','unpaid','review')),
+   CHECK(status IN ('sending','pending','paid','unpaid','review')),
  qr_sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
  expires_at TIMESTAMPTZ NOT NULL,
  resolved_at TIMESTAMPTZ
@@ -190,22 +190,22 @@ async def customer_ban_until(uid):
 
 async def register_qr_attempt(oid, uid, account_id):
     return await db.fetchval(
-        """INSERT INTO dm_payment_attempts(order_id,user_id,mst_account_id,expires_at)
-           VALUES($1,$2,$3,now()+($4 * interval '1 second')) RETURNING id""",
-        int(oid), int(uid), str(account_id or "unknown"), QR_PAYMENT_SECONDS
+        """INSERT INTO dm_payment_attempts(order_id,user_id,mst_account_id,status,expires_at)
+           VALUES($1,$2,$3,'sending',now()+interval '10 minutes') RETURNING id""",
+        int(oid), int(uid), str(account_id or "unknown")
     )
 
 
 async def activate_qr_attempt(attempt_id):
     await db.execute(
-        "UPDATE dm_payment_attempts SET qr_sent_at=now(),expires_at=now()+($2 * interval '1 second') WHERE id=$1 AND status='pending'",
+        "UPDATE dm_payment_attempts SET status='pending',qr_sent_at=now(),expires_at=now()+($2 * interval '1 second') WHERE id=$1 AND status='sending'",
         int(attempt_id), QR_PAYMENT_SECONDS
     )
 
 
 async def review_qr_attempt(attempt_id):
     await db.execute(
-        "UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE id=$1 AND status='pending'",
+        "UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE id=$1 AND status='sending'",
         int(attempt_id)
     )
 
@@ -755,7 +755,7 @@ async def run_verify(bot, oid):
         return await notify_admins(bot, f"⚠️ Order #{oid} verify error: {e}")
     VERIFYING.discard(oid)
     if res.get("ok"):
-        await db.execute("UPDATE dm_payment_attempts SET status='paid',resolved_at=now() WHERE order_id=$1 AND status='pending'", oid)
+        await db.execute("UPDATE dm_payment_attempts SET status='paid',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')", oid)
         await db.execute("UPDATE dm_orders SET status='active', track=$2, activated_at=now() WHERE id=$1", oid, res.get("tracking_link"))
         await event(oid, "Payment verified, tracking mila")
         extra = f"\n\n💝 Palace charge ₹{num(o['charge'])} bhi pay karna na bhoolo." if (o["charge"] or 0) > 0 else ""
