@@ -754,9 +754,15 @@ async def run_verify(bot, oid):
         res = await mst.confirm_payment(str(oid))
     except Exception as e:
         VERIFYING.discard(oid)
-        await bot.send_message(o["user_id"], "⚠️ Verify me dikkat aayi. Support se contact karo.")
-        return await notify_admins(bot, f"⚠️ Order #{oid} verify error: {e}")
+        await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')", oid)
+        if o:
+            await bot.send_message(o["user_id"], "⚠️ Payment status confirm nahi ho saka. Duplicate payment/order se bachne ke liye naya QR abhi disabled hai. Support se contact karein.")
+        return await notify_admins(bot, f"⚠️ Order #{oid} verify error; payment status ambiguous, QR retry disabled and manual reconciliation required: {e}")
     VERIFYING.discard(oid)
+    if res.get("error") == "timeout":
+        await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')", oid)
+        await bot.send_message(o["user_id"], "⚠️ Payment status abhi confirm nahi hua. Safety ke liye naya QR disabled hai. Admin manually check karega.")
+        return await notify_admins(bot, f"⚠️ Order #{oid}: MST verification timeout; possible late/ambiguous payment. No new QR will be generated until manual review.")
     if res.get("ok"):
         await db.execute("UPDATE dm_payment_attempts SET status='paid',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')", oid)
         await db.execute("UPDATE dm_orders SET status='active', track=$2, activated_at=now() WHERE id=$1", oid, res.get("tracking_link"))
