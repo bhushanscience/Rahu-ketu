@@ -752,7 +752,7 @@ async def admin_cb(q, ctx, p):
         except Exception as e:
             if attempt_id is not None:
                 await review_qr_attempt(attempt_id)
-            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='awaiting_mst_approval'", oid)
+            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status IN ('awaiting_mst_approval','awaiting_payment')", oid)
             await event(oid, f"Manual approval/QR delivery uncertain; manual review required: {e}")
             await notify_admins(bot, f"⚠️ Order #{oid}: manual approval ke baad QR generation/delivery uncertain. Further QR disabled; manual review required.")
             return await q.message.reply_text(f"⚠️ QR safe tarike se deliver nahi hua; Order #{oid} manual review me hai.")
@@ -1465,14 +1465,16 @@ async def main():
 
     # Restore live MST conversations for customer QR sessions surviving a process restart.
     resumable = await db.fetch(
-        """SELECT id,user_id,status,mst_account_id,mst_qr_message_id FROM dm_orders
+        """SELECT id,user_id,status,mst_account_id,mst_qr_message_id,mst_bill_message_id,mst_stage FROM dm_orders
            WHERE status IN ('awaiting_payment','awaiting_mst_approval') ORDER BY id"""
     )
     for row in resumable:
         try:
-            if not mst_ready or not row["mst_account_id"] or not row["mst_qr_message_id"]:
+            stage = row["mst_stage"] or "qr"
+            message_id = row["mst_bill_message_id"] if stage == "bill" else row["mst_qr_message_id"]
+            if not mst_ready or not row["mst_account_id"] or not message_id:
                 raise RuntimeError("Saved MST session identifiers are missing or MST sessions are not ready")
-            await mst.restore_order(str(row["id"]), row["mst_account_id"], row["mst_qr_message_id"])
+            await mst.restore_order(str(row["id"]), row["mst_account_id"], message_id, stage=stage)
             log.info("Restored MST session for Doremon order %s", row["id"])
         except Exception as e:
             await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status=$2", row["id"], row["status"])
