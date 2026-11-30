@@ -52,6 +52,12 @@ class AccountPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mst._available_account_ids, {"tg-123"})
         self.assertNotIn("tg-123", mst._blocked_accounts)
 
+    async def test_blocked_client_is_never_returned_to_pool(self):
+        await mst.block_account("tg-123")
+        await mst._return_client(self.client)
+        self.assertEqual(mst._pool.qsize(), 0)
+        self.assertFalse(self.client.is_connected())
+
     async def test_unpause_refuses_an_account_with_a_leased_order(self):
         mst._leased_account_ids.add("tg-123")
         with self.assertRaises(mst.MstError):
