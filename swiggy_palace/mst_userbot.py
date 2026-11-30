@@ -30,6 +30,7 @@ Session string banane ke liye:  python mst_userbot.py login
 Test ke liye:  python mst_userbot.py test <group_link> <address_link>
 """
 import asyncio
+import logging
 import os
 import re
 import sys
@@ -355,11 +356,26 @@ if __name__ == "__main__":
     else:
         print(__doc__)
 
-# ---------------- Central System: authorized account overview ----------------
-async def central_snapshot(limit=100):
-    """Discover only dialogs visible to the signed-in Telegram user account."""
+# ---------------- Central System: cached authorized account overview ----------------
+# The same Telegram user session is shared with order automation. Central scans must
+# not issue one history request per dialog or create a second client/session.
+_CENTRAL_CACHE = None
+_CENTRAL_CACHE_AT = 0.0
+_CENTRAL_CACHE_TTL = 60.0
+_CENTRAL_REFRESH_TASK = None
+_CENTRAL_SESSION_WAIT = 8
+
+
+async def _build_central_snapshot(limit=100):
     await init()
-    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        client = await asyncio.wait_for(_pool.get(), _CENTRAL_SESSION_WAIT)
+    except asyncio.TimeoutError as exc:
+        raise MstError(
+            "MST Telegram session abhi order processing mein busy hai. "
+            "Central list ka cached result use karo ya order finish hone ke baad refresh karo."
+        ) from exc
+
     try:
         groups, channels, bots = [], [], []
         async for d in client.iter_dialogs(limit=limit):
@@ -379,27 +395,89 @@ async def central_snapshot(limit=100):
                 if getattr(mute_until, "tzinfo", None) is None:
                     mute_until = mute_until.replace(tzinfo=timezone.utc)
                 item["muted"] = mute_until > datetime.now(timezone.utc)
-            try:
-                recent = await client.get_messages(entity, limit=20)
-                incoming = next((x for x in recent if not x.out), None)
-                outgoing = next((x for x in recent if x.out), None)
-                last = recent[0] if recent else None
-                item["last_activity"] = last.date.isoformat() if last and last.date else None
-                item["reply_status"] = (
-                    "Replied" if outgoing and (not incoming or outgoing.id > incoming.id)
-                    else "Not replied" if incoming else "No recent incoming"
-                )
-            except Exception:
-                item["reply_status"] = "Unavailable"
+
+            # Dialog already carries its latest message. Reuse it instead of making
+            # up to 80 additional get_messages RPC calls on every Central refresh.
+            last = getattr(d, "message", None)
+            if last:
+                item["last_activity"] = last.date.isoformat() if last.date else None
+                item["reply_status"] = "Replied" if getattr(last, "out", False) else "Not replied"
+            else:
+                item["reply_status"] = "No recent activity"
+
             if getattr(entity, "bot", False):
                 bots.append(item)
             elif getattr(d, "is_group", False):
                 groups.append(item)
             elif getattr(d, "is_channel", False):
                 channels.append(item)
+
         return {"groups": groups, "channels": channels, "bots": bots}
+    except Exception as exc:
+        if type(exc).__name__ == "AuthKeyDuplicatedError":
+            raise MstError(
+                "Telegram session kisi doosre IP/device par bhi active hai. "
+                "Is session ko ek hi host par chalao; Colab aur Render par same session saath mat chalao."
+            ) from exc
+        raise
     finally:
         _pool.put_nowait(client)
+
+
+async def _refresh_central_cache(limit=100):
+    global _CENTRAL_CACHE, _CENTRAL_CACHE_AT
+    data = await _build_central_snapshot(limit=limit)
+    _CENTRAL_CACHE = data
+    _CENTRAL_CACHE_AT = time.monotonic()
+    return data
+
+
+def _schedule_central_refresh(limit=100):
+    global _CENTRAL_REFRESH_TASK
+    if _CENTRAL_REFRESH_TASK is not None and not _CENTRAL_REFRESH_TASK.done():
+        return
+
+    task = asyncio.create_task(_refresh_central_cache(limit=limit))
+    _CENTRAL_REFRESH_TASK = task
+
+    def _refresh_done(done):
+        global _CENTRAL_REFRESH_TASK
+        if _CENTRAL_REFRESH_TASK is done:
+            _CENTRAL_REFRESH_TASK = None
+        if done.cancelled():
+            return
+        error = done.exception()
+        if error:
+            logging.getLogger(__name__).warning(
+                "Central snapshot refresh failed; keeping last cached snapshot: %s", error
+            )
+
+    task.add_done_callback(_refresh_done)
+
+
+async def central_snapshot(limit=100):
+    """Return a fast cached snapshot and refresh it in the background every 60 seconds."""
+    try:
+        await init()
+    except Exception as exc:
+        if type(exc).__name__ == "AuthKeyDuplicatedError":
+            raise MstError(
+                "Telegram session kisi doosre IP/device par bhi active hai. "
+                "Is session ko ek hi host par chalao; Colab aur Render par same session saath mat chalao."
+            ) from exc
+        raise
+    cache_age = time.monotonic() - _CENTRAL_CACHE_AT
+    if _CENTRAL_CACHE is not None:
+        if cache_age >= _CENTRAL_CACHE_TTL:
+            _schedule_central_refresh(limit=limit)
+        return _CENTRAL_CACHE
+
+    # First request has no cache yet; wait for one lightweight dialog scan.
+    if _CENTRAL_REFRESH_TASK is not None and not _CENTRAL_REFRESH_TASK.done():
+        return await _CENTRAL_REFRESH_TASK
+
+    _schedule_central_refresh(limit=limit)
+    return await _CENTRAL_REFRESH_TASK
 
 
 async def central_set_muted(peer_id, muted):
@@ -414,6 +492,11 @@ async def central_set_muted(peer_id, muted):
             peer=types.InputNotifyPeer(peer=peer),
             settings=types.InputPeerNotifySettings(mute_until=until)
         ))
+        if _CENTRAL_CACHE is not None:
+            for category in ("groups", "channels", "bots"):
+                for item in _CENTRAL_CACHE.get(category, []):
+                    if item["id"] == int(peer_id):
+                        item["muted"] = bool(muted)
         return True
     finally:
         _pool.put_nowait(client)
