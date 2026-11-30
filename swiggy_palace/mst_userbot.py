@@ -457,7 +457,15 @@ def _schedule_central_refresh(limit=100):
 
 async def central_snapshot(limit=100):
     """Return a fast cached snapshot and refresh it in the background every 60 seconds."""
-    await init()
+    try:
+        await init()
+    except Exception as exc:
+        if type(exc).__name__ == "AuthKeyDuplicatedError":
+            raise MstError(
+                "Telegram session kisi doosre IP/device par bhi active hai. "
+                "Is session ko ek hi host par chalao; Colab aur Render par same session saath mat chalao."
+            ) from exc
+        raise
     cache_age = time.monotonic() - _CENTRAL_CACHE_AT
     if _CENTRAL_CACHE is not None:
         if cache_age >= _CENTRAL_CACHE_TTL:
