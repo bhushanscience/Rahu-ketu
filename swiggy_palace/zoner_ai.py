@@ -85,7 +85,7 @@ async def _gemini(session, prompt, context, audio, mime_type):
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise ZonerAIError("Gemini key not configured")
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
     user_parts = []
     content = _user_content(prompt, context)
     if content:
