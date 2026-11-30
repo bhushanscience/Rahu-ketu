@@ -781,9 +781,38 @@ async def process_mst_job(bot, job, worker_id):
                 price = float(str(info["amount"]).replace(",", ""))
             except ValueError:
                 pass
-        # Mark payment stage only after MST has returned a QR.
-        await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1 AND status='processing'", oid, price, info.get("order_id"))
-        await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
+        mode = FEATURES["mst_mode"]
+        target_status = "awaiting_mst_approval" if mode == "manual" else "awaiting_payment"
+        await db.execute(
+            "UPDATE dm_orders SET status=$4, price=$2, mst_order_id=$3 WHERE id=$1 AND status='processing'",
+            oid, price, info.get("order_id"), target_status)
+        await event(oid, f"MST QR ready, Swiggy ₹{num(price)}; mode={mode}")
+        if mode == "manual":
+            if not ADMIN_IDS:
+                raise RuntimeError("Manual Approval mode requires at least one ADMIN_ID")
+            caption = (f"🛂 Manual approval required | Order #{oid}\n"
+                       f"💰 Swiggy amount: ₹{num(price)}\n"
+                       f"🧾 MST bill:\n{(info.get('bill_text') or '')[:2500]}")
+            first_id = next(iter(ADMIN_IDS))
+            admin_msg = await bot.send_photo(
+                first_id, info["qr_bytes"], caption=caption,
+                reply_markup=Mk([[Btn("✅ Approve & send QR", callback_data=f"a:mstapprove:{oid}"),
+                                  Btn("❌ Reject MST order", callback_data=f"a:mstreject:{oid}")]]))
+            file_id = admin_msg.photo[-1].file_id
+            for admin_id in ADMIN_IDS:
+                if admin_id == first_id:
+                    continue
+                await bot.send_photo(admin_id, file_id, caption=caption,
+                    reply_markup=Mk([[Btn("✅ Approve & send QR", callback_data=f"a:mstapprove:{oid}"),
+                                      Btn("❌ Reject MST order", callback_data=f"a:mstreject:{oid}")]]))
+            await db.execute(
+                """UPDATE dm_orders SET pending_qr_file_id=$2,pending_qr_amount=$3,
+                   pending_account_id=$4,pending_bill_text=$5 WHERE id=$1 AND status='awaiting_mst_approval'""",
+                oid, file_id, price, info.get("account_id"), info.get("bill_text"))
+            await queue.complete_job(db, job["id"], worker_id)
+            await notify_admins(bot, f"🛂 Order #{oid}: MST QR admin approval ke liye hold par hai.")
+            return
+
         attempt_id = await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
         try:
             await bot.send_photo(o["user_id"], info["qr_bytes"],
@@ -793,7 +822,7 @@ async def process_mst_job(bot, job, worker_id):
             await review_qr_attempt(attempt_id)
             raise
         await activate_qr_attempt(attempt_id)
-        charge = o["charge"] or 0
+        charge = (o["charge"] or 0) if FEATURES["feature_palace_charge"] else 0
         fid = await setting("palace_qr")
         if charge > 0:
             if fid:
@@ -801,7 +830,7 @@ async def process_mst_job(bot, job, worker_id):
             else:
                 await bot.send_message(o["user_id"], f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
         await queue.complete_job(db, job["id"], worker_id)
-        await notify_admins(bot, f"✅ Order #{oid}: QR customer ko bhej diya. Swiggy ₹{num(price)} | Palace charge ₹{num(charge)}")
+        await notify_admins(bot, f"✅ Order #{oid}: QR customer ko bhej diya. Swiggy ₹{num(price)}")
     except Exception as e:
         log.exception("MST queue job failed for order %s", oid)
         # Do not blindly retry after MST may have created an order/QR: that could duplicate it.
