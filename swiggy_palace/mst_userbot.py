@@ -404,6 +404,9 @@ async def regenerate_qr(order_key):
         session = _active.get(key)
         if not session:
             raise MstError("Is order ka active MST session nahi mila")
+        account_id = str(getattr(session.c, "_mst_account_id", "unknown"))
+        if account_id in _blocked_accounts:
+            raise MstError("MST account 3 unpaid QR ke baad paused hai; admin review required")
         info = await session.regenerate()
         info["account_id"] = str(getattr(session.c, "_mst_account_id", "unknown"))
         return info
