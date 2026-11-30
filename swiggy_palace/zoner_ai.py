@@ -27,7 +27,7 @@ async def ask(prompt="", *, context="", audio=None, mime_type="audio/ogg"):
     if not api_key:
         raise ZonerAIError("Gemini configure nahi hai. Render me GEMINI_API_KEY set karo.")
 
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
     system_instruction = (
         "You are ZoNer AI, an administrative assistant for the Doremon/Rahu Ketu "
         "order-management system. Understand Hindi, Hinglish and English. "
