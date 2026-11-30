@@ -199,8 +199,9 @@ class MstSession:
         amount = re.search(r"Final Payable Amount:\s*[₹Rs.\s]*([\d.,]+)", self.bill_text)
         if not amount:
             amount = re.search(r"Amount:\s*[₹Rs.\s]*([\d.,]+)", self.bill_text)
+        order_id = re.search(r"Order ID:\s*(\d+)", self.bill_text)
         return {"bill_text": self.bill_text, "amount": amount.group(1) if amount else None,
-                "bill_message_id": m.id}
+                "order_id": order_id.group(1) if order_id else None, "bill_message_id": m.id}
 
     async def generate_qr(self):
         if not self.bill_message:
