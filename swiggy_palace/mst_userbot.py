@@ -409,7 +409,7 @@ async def central_set_muted(peer_id, muted):
     try:
         entity = await client.get_entity(int(peer_id))
         peer = await client.get_input_entity(entity)
-        until = int(time.time()) + 10 * 365 * 24 * 60 * 60 if muted else 0
+        until = (datetime.now(timezone.utc) + timedelta(days=3650)) if muted else datetime.fromtimestamp(0, timezone.utc)
         await client(functions.account.UpdateNotifySettingsRequest(
             peer=types.InputNotifyPeer(peer=peer),
             settings=types.InputPeerNotifySettings(mute_until=until)
