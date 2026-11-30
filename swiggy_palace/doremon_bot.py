@@ -6,7 +6,7 @@ Files: doremon_bot.py + mst_userbot.py (dono ek hi folder me)  ->  python doremo
 
 Order flow:
   Customer: New Order -> cart link -> address link -> qty  => admin ko card jata hai
-  Admin: (optional) Set Charge -> customer Agree / Negotiate (sirf Palace charge par)
+  Admin: optional Palace Charge/Negotiation features are OFF by default and admin-controlled.
   Admin: Accept -> MST userbot Swiggy bill + QR banata hai -> customer ko QR
   Customer: Paid -> MST verify -> tracking link -> 1 ghante baad auto-deliver (open ticket na ho to)
 Tables ke naam dm_ se shuru hote hain, purani tables se takraoge nahi.
@@ -1006,10 +1006,10 @@ async def run_verify(bot, oid):
         await db.execute("UPDATE dm_payment_attempts SET status='paid',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')", oid)
         await db.execute("UPDATE dm_orders SET status='active', track=$2, activated_at=now() WHERE id=$1", oid, res.get("tracking_link"))
         await event(oid, "Payment verified, tracking mila")
-        extra = f"\n\n💝 Palace charge ₹{num(o['charge'])} bhi pay karna na bhoolo." if (o["charge"] or 0) > 0 else ""
+        extra = f"\n\n💝 Palace charge ₹{num(o['charge'])} bhi pay karna na bhoolo." if FEATURES["feature_palace_charge"] and (o["charge"] or 0) > 0 else ""
         await bot.send_message(o["user_id"], f"✅ Order #{oid} confirm!\n🚚 Tracking: {res.get('tracking_link')}{extra}", disable_web_page_preview=True)
         n = await order(oid)
-        return await notify_admins(bot, "🟢 Payment verified\n" + card(n) + (f"\n\n💰 Palace charge collect karna hai: ₹{num(o['charge'])}" if (o["charge"] or 0) > 0 else ""),
+        return await notify_admins(bot, "🟢 Payment verified\n" + card(n) + (f"\n\n💰 Palace charge collect karna hai: ₹{num(o['charge'])}" if FEATURES["feature_palace_charge"] and (o["charge"] or 0) > 0 else ""),
                                    admin_kb(n))
     if res.get("error") == "expired":
         attempt_id = await db.fetchval(
