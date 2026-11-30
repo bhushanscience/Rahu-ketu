@@ -179,7 +179,7 @@ class MstSession:
         self.qr_message = m
         return {"amount": amount.group(1) if amount else None, "bill_text": bill_text,
                 "order_id": order_id.group(1) if order_id else None,
-                "upi_intent": upi.group(0) if upi else None}
+                "upi_intent": upi.group(0) if upi else None, "qr_message_id": m.id}
 
     async def create(self, group_link, address_link):
         await self.c.send_message(MST_BOT, "/start")
@@ -447,6 +447,66 @@ async def start_order(order_key, group_link, address_link, wait_free=60):
     finally:
         async with _pool_lock:
             _starting.discard(key)
+
+
+async def restore_order(order_key, account_id, qr_message_id):
+    """Rebuild a live MST payment session after process restart using the saved QR message ID."""
+    key = str(order_key)
+    account_id = str(account_id)
+    await init()
+    async with _pool_lock:
+        if key in _active or key in _starting:
+            return
+        if account_id in _blocked_accounts:
+            raise MstError(f"MST account {account_id} is paused")
+        if account_id in _leased_account_ids:
+            raise MstError(f"MST account {account_id} is already leased")
+        client = _clients_by_account.get(account_id)
+        if client is None:
+            raise MstError(f"MST account {account_id} is not configured")
+        if account_id not in _available_account_ids:
+            raise MstError(f"MST account {account_id} is not available for session recovery")
+        keep = []
+        found = None
+        while True:
+            try:
+                item = _pool.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if str(getattr(item, "_mst_account_id", "")) == account_id:
+                found = item
+            else:
+                keep.append(item)
+        for item in keep:
+            _pool.put_nowait(item)
+        if found is None:
+            raise MstError(f"MST account {account_id} could not be leased for recovery")
+        _available_account_ids.discard(account_id)
+        _leased_account_ids.add(account_id)
+    session = MstSession(client)
+    try:
+        if not client.is_connected():
+            await client.connect()
+        if not await client.is_user_authorized():
+            raise MstError(f"MST account {account_id} is no longer authorized")
+        # Fetch one known message by ID (not chat history) from the verified user account.
+        message = await client.get_messages(MST_BOT, ids=int(qr_message_id))
+        if isinstance(message, (list, tuple)):
+            message = message[0] if message else None
+        if not message or not message.photo or not _find_button(message, BTN_VERIFY):
+            raise MstError(f"Saved MST QR message {qr_message_id} is unavailable or no longer verifiable")
+        session.qr_msg_id = int(qr_message_id)
+        session.qr_message = message
+        session.recent_messages.append(message)
+        _active[key] = session
+        session.timer = asyncio.get_running_loop().call_later(
+            HOLD_MAX, lambda: asyncio.create_task(cancel_order(key))
+        )
+        log.info("Restored MST payment session for order %s on account %s", key, account_id)
+    except Exception:
+        await session.close()
+        await _return_client(client)
+        raise
 
 
 async def confirm_payment(order_key):
