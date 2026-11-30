@@ -250,6 +250,7 @@ _pool_lock = asyncio.Lock()
 _active = {}
 _starting = set()
 _order_locks = {}
+_blocked_accounts = set()
 
 
 def _order_lock(order_key):
@@ -261,8 +262,10 @@ def _order_lock(order_key):
     return lock
 
 
-async def init():
-    """Initialize all configured sessions once, safely under concurrent calls."""
+async def init(blocked_accounts=None):
+    """Initialize configured sessions, excluding persistently paused accounts."""
+    if blocked_accounts:
+        _blocked_accounts.update(str(x) for x in blocked_accounts)
     global _pool
     if _pool is not None:
         return
@@ -282,7 +285,11 @@ async def init():
                 if not await client.is_user_authorized():
                     raise RuntimeError(f"Telegram session #{index} authorized nahi hai")
                 connected.append(client)
-                q.put_nowait(client)
+                client._mst_account_id = f"mst-{index}"
+                if client._mst_account_id not in _blocked_accounts:
+                    q.put_nowait(client)
+                else:
+                    log.warning("MST account %s is paused; not adding it to pool", client._mst_account_id)
         except Exception:
             for client in connected:
                 try:
@@ -297,6 +304,12 @@ async def init():
 async def _return_client(client):
     """Return a healthy client to the pool; never requeue a dead/unauthorized one."""
     if client is None or _pool is None:
+        return
+    if str(getattr(client, "_mst_account_id", "")) in _blocked_accounts:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
         return
     try:
         if not client.is_connected():
@@ -347,6 +360,7 @@ async def start_order(order_key, group_link, address_link, wait_free=60):
             raise MstError("Allocated Telegram account authorized nahi hai")
         session = MstSession(client)
         info = await session.create(group_link, address_link)
+        info["account_id"] = str(getattr(client, "_mst_account_id", "unknown"))
         # Publish as active only after MST successfully creates the QR.
         _active[key] = session
         session.timer = asyncio.get_running_loop().call_later(
@@ -388,7 +402,9 @@ async def regenerate_qr(order_key):
         session = _active.get(key)
         if not session:
             raise MstError("Is order ka active MST session nahi mila")
-        return await session.regenerate()
+        info = await session.regenerate()
+        info["account_id"] = str(getattr(session.c, "_mst_account_id", "unknown"))
+        return info
 
 
 async def cancel_order(order_key):
@@ -400,6 +416,28 @@ async def cancel_order(order_key):
                 await session.cancel()
             finally:
                 await _release(key)
+
+
+async def block_account(account_id):
+    """Remove a paused account from the available pool; active work is released safely later."""
+    account_id = str(account_id)
+    _blocked_accounts.add(account_id)
+    if _pool is not None:
+        keep = []
+        while True:
+            try:
+                client = _pool.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if str(getattr(client, "_mst_account_id", "")) == account_id:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            else:
+                keep.append(client)
+        for client in keep:
+            _pool.put_nowait(client)
 
 
 def session_pool_status():
