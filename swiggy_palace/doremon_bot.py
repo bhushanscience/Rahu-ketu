@@ -240,6 +240,7 @@ async def settle_unpaid_qr(attempt_id):
                        WHERE user_id=$1 RETURNING banned_until""", a["user_id"]
                 )
             account_paused = False
+            account_ban = None
             account_id = a["mst_account_id"]
             if account_id and account_id != "unknown":
                 ar = await conn.fetchrow(
