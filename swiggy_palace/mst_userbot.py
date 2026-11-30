@@ -404,7 +404,18 @@ async def _take_client(wait_free):
         return client
 
 
-async def start_order(order_key, group_link, address_link, wait_free=60):
+async def reserve_account(wait_free=0):
+    """Atomically reserve one authorized MST account before a queue job is claimed."""
+    await init()
+    return await _take_client(wait_free)
+
+
+async def release_reserved_account(client):
+    """Return an unused reservation when the durable queue has no ready job."""
+    await _return_client(client)
+
+
+async def start_order(order_key, group_link, address_link, wait_free=60, reserved_client=None):
     key = str(order_key)
     await init()
     # Reserve the key before waiting for an account. Concurrent duplicate calls
@@ -413,10 +424,16 @@ async def start_order(order_key, group_link, address_link, wait_free=60):
         if key in _active or key in _starting:
             raise MstError("Is order ka MST session pehle se chal raha hai")
         _starting.add(key)
-    client = None
+    client = reserved_client
     session = None
     try:
-        client = await _take_client(wait_free)
+        if client is None:
+            client = await _take_client(wait_free)
+        else:
+            account_id = str(getattr(client, "_mst_account_id", ""))
+            async with _pool_lock:
+                if account_id not in _leased_account_ids or account_id in _blocked_accounts:
+                    raise MstError("Reserved MST account lease is no longer valid")
         if not client.is_connected():
             await client.connect()
         if not await client.is_user_authorized():
