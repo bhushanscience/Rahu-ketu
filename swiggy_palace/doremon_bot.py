@@ -437,6 +437,8 @@ async def menu_action(update, ctx, act):
     m = update.message
     uid = m.from_user.id
     if act == "new":
+        if not FEATURES["doremon_enabled"]:
+            return await m.reply_text("⏸️ Order service abhi temporarily paused hai.")
         banned = await customer_ban_until(uid)
         if banned:
             mins = max(1, int((banned - datetime.now(banned.tzinfo)).total_seconds() // 60))
@@ -522,43 +524,10 @@ async def user_input(update, ctx, uid, t):
         u = link(t, "onelink", "swiggy")
         if not u:
             return await m.reply_text("❌ Ye address link nahi lag raha. Dubara bhejo.")
-        STATE[uid] = {"s": "qty", "cart": st["cart"], "addr": u}
-        return await m.reply_text("🔢 Quantity kitni hai? (number bhejo, normal order ke liye 1)")
-    if s == "qty":
-        banned = await customer_ban_until(uid)
-        if banned:
-            STATE.pop(uid, None)
-            mins = max(1, int((banned - datetime.now(banned.tzinfo)).total_seconds() // 60))
-            return await m.reply_text(f"⛔ Temporary ban active hai. {mins} minute baad naya order try karein.")
-        if not t.isdigit() or not (1 <= int(t) <= 999):
-            return await m.reply_text("Number bhejo, jaise 1")
-        STATE.pop(uid)
-        dup = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')",
-                                uid, st["cart"])
-        if dup:
-            return await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
-        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty) VALUES($1,$2,$3,$4) RETURNING *",
-                              uid, st["cart"], st["addr"], int(t))
-        await event(o["id"], "Order bana")
-        await notify_admins(ctx.bot, card(o), admin_kb(o))
-        return await m.reply_text(f"✅ Order #{o['id']} mil gaya. Admin ke accept karne ka wait karo.", reply_markup=KB)
-    if s == "offer":
-        o = await order(st["oid"])
-        try:
-            x = float(t)
-        except ValueError:
-            return await m.reply_text("Amount number me bhejo, jaise 10")
-        if not o:
-            return STATE.pop(uid, None)
-        if x < 0 or x >= (o["charge"] or 0):
-            return await m.reply_text(f"Offer 0 se ₹{num(o['charge'])} ke beech hona chahiye.")
-        STATE.pop(uid)
-        await db.execute("UPDATE dm_orders SET offer=$2, quote_state='negotiating', neg_count=neg_count+1 WHERE id=$1", o["id"], x)
-        await event(o["id"], f"Customer offer ₹{x:g} (charge ₹{o['charge']:g})")
-        b = lambda t_, a: Btn(t_, callback_data=f"a:{a}:{o['id']}")
-        await notify_admins(ctx.bot, f"🤝 Order #{o['id']}: customer Palace charge ₹{x:g} dena chahta hai (aapka ₹{o['charge']:g})",
-                            Mk([[b("✅ Accept offer", "oacc"), b("🔁 Counter", "ocnt")], [b("❌ Reject offer", "orej")]]))
-        return await m.reply_text("✅ Offer admin ko bhej diya.")
+        STATE[uid] = {"s": "photo", "cart": st["cart"], "addr": u}
+        return await m.reply_text("📷 Ab cart ka screenshot/photo bhejo. Quantity option nahi hai; order details admin ko mil jayengi.")
+    if s == "photo":
+        return await m.reply_text("📷 Order submit karne ke liye screenshot photo bhejo.")
     if s == "reqf":
         field = st["f"]
         u = link(t, "swig.gy", "/gc/") if field == "cart_link" else link(t, "onelink", "swiggy")
@@ -645,6 +614,26 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ADMIN_PENDING.pop(uid)
         await put_setting("palace_qr", m.photo[-1].file_id)
         await m.reply_text("✅ Palace QR save ho gaya.")
+        return
+    if uid in STATE and STATE[uid].get("s") == "photo":
+        st = STATE.pop(uid)
+        banned = await customer_ban_until(uid)
+        if banned:
+            mins = max(1, int((banned - datetime.now(banned.tzinfo)).total_seconds() // 60))
+            await m.reply_text(f"⛔ Temporary ban active hai. {mins} minute baad naya order try karein.")
+            return
+        dup = await db.fetchval(
+            "SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_mst_approval','awaiting_payment','active')",
+            uid, st["cart"])
+        if dup:
+            await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
+            return
+        o = await db.fetchrow(
+            "INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,screenshot_file_id) VALUES($1,$2,$3,1,$4) RETURNING *",
+            uid, st["cart"], st["addr"], m.photo[-1].file_id)
+        await event(o["id"], "Cart, address aur screenshot receive hua")
+        await notify_admin_order(ctx.bot, o)
+        await m.reply_text(f"✅ Order #{o['id']} submit ho gaya. Admin review/accept karega.", reply_markup=KB)
 
 
 # ---------------- callbacks ----------------
