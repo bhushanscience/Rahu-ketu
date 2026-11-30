@@ -625,6 +625,7 @@ async def unblock_account(account_id):
 def session_pool_status():
     """Non-secret operational snapshot for the admin panel."""
     return {
+        "initialized": _pool is not None,
         "configured_accounts": len(SESSION_STRINGS),
         "available_accounts": _pool.qsize() if _pool is not None else 0,
         "active_orders": len(_active),
