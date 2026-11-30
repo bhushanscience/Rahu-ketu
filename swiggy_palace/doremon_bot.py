@@ -254,6 +254,28 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
     t = (m.text or "").strip()
+    if uid in ADMIN_IDS:
+        low = t.lower()
+        if low in ("central", "central system", "summary", "sabhi groups", "groups summary", "group summary"):
+            return await central_command(update, type("Ctx", (), {"args": ["groups"]})())
+        if low in ("channels summary", "channel summary", "sabhi channels"):
+            return await central_command(update, type("Ctx", (), {"args": ["channels"]})())
+        if low in ("bots summary", "bot summary", "sabhi bots", "all bots status"):
+            return await central_command(update, type("Ctx", (), {"args": ["bots"]})())
+        if low.startswith("mute ") or low.startswith("unmute "):
+            muted = low.startswith("mute ")
+            target = t.split(" ", 1)[1].strip().lower()
+            try:
+                data = await mst.central_snapshot(limit=80)
+                matches = [x for category in ("groups", "channels") for x in data[category]
+                           if target == str(x["id"]) or target == (x.get("username") or "").lower()
+                           or target == x["name"].lower()]
+                if len(matches) != 1:
+                    return await update.message.reply_text("Exact ek match nahi mila. /central se list kholo aur item select karo.")
+                await mst.central_set_muted(matches[0]["id"], muted)
+                return await update.message.reply_text(f"{'Muted' if muted else 'Unmuted'}: {matches[0]['name']}")
+            except Exception as e:
+                return await update.message.reply_text(f"Central action fail: {str(e)[:200]}")
     act = ACTION.get(t)
     if act:
         return await menu_action(update, ctx, act)
@@ -640,6 +662,42 @@ async def user_cb(q, ctx, p):
 
 
 # ---------------- admin panel ----------------
+async def central_menu_text(kind="groups"):
+    data = await mst.central_snapshot(limit=80)
+    labels = {"groups": "👥 Groups", "channels": "📢 Channels", "bots": "🤖 Bots"}
+    items = data.get(kind, [])
+    lines = [f"🧠 CENTRAL SYSTEM · {labels.get(kind, kind)}",
+             f"Groups: {len(data['groups'])} | Channels: {len(data['channels'])} | Bots: {len(data['bots'])}", ""]
+    if not items:
+        lines.append("Is category mein koi accessible dialog nahi mila.")
+    else:
+        for i, x in enumerate(items[:25], 1):
+            mute = "Muted" if x.get("muted") else "Unmuted"
+            reply = x.get("reply_status", "-")
+            lines.append(f"{i}. {x['name']} · {reply} · {mute}")
+    rows = [[Btn("👥 Groups", callback_data="p:central:groups"),
+             Btn("📢 Channels", callback_data="p:central:channels")],
+            [Btn("🤖 Bots", callback_data="p:central:bots")]]
+    for x in items[:18]:
+        rows.append([Btn((x["name"][:35] + (" 🔕" if x.get("muted") else " 🔔")),
+                         callback_data=f"p:centerdetail:{x['id']}:{kind}")])
+    return "\n".join(lines), Mk(rows)
+
+
+async def central_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return await update.message.reply_text("Sirf admin ke liye.")
+    kind = ctx.args[0].lower() if ctx.args else "groups"
+    if kind not in ("groups", "channels", "bots"):
+        kind = "groups"
+    try:
+        text, kb = await central_menu_text(kind)
+        await update.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+    except Exception as e:
+        log.exception("Central System scan failed")
+        await update.message.reply_text(f"Central scan nahi ho paya: {str(e)[:250]}")
+
+
 async def panel_kb():
     c = {r["status"]: r["n"] for r in await db.fetch("SELECT status, COUNT(*) n FROM dm_orders GROUP BY status")}
     t = await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'")
@@ -660,6 +718,41 @@ async def panel_kb():
 async def panel_cb(q, ctx, p):
     act = p[1]
     aid = q.from_user.id
+    if act == "central":
+        kind = p[2] if len(p) > 2 and p[2] in ("groups", "channels", "bots") else "groups"
+        try:
+            text, kb = await central_menu_text(kind)
+            return await q.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+        except Exception as e:
+            log.exception("Central System scan failed")
+            return await q.message.reply_text(f"Central scan error: {str(e)[:250]}")
+    if act == "centerdetail":
+        peer_id = int(p[2])
+        kind = p[3] if len(p) > 3 else "groups"
+        data = await mst.central_snapshot(limit=80)
+        item = next((x for x in data.get(kind, []) if x["id"] == peer_id), None)
+        if not item:
+            return await q.message.reply_text("Dialog ab accessible nahi hai. Central list refresh karo.")
+        state = "Muted" if item.get("muted") else "Unmuted"
+        reply = item.get("reply_status", "-")
+        action = "0" if item.get("muted") else "1"
+        label = "🔔 Unmute" if item.get("muted") else "🔕 Mute"
+        return await q.message.reply_text(
+            f"📌 {item['name']}\nType: {kind}\nReply status: {reply}\nNotifications: {state}\n"
+            f"Last activity: {item.get('last_activity') or '-'}",
+            reply_markup=Mk([[Btn(label, callback_data=f"p:centermute:{peer_id}:{action}:{kind}")],
+                             [Btn("⬅️ Back", callback_data=f"p:central:{kind}")]]))
+    if act == "centermute":
+        peer_id = int(p[2])
+        muted = p[3] == "1"
+        kind = p[4] if len(p) > 4 else "groups"
+        try:
+            await mst.central_set_muted(peer_id, muted)
+            return await q.message.reply_text("🔕 Notifications muted." if muted else "🔔 Notifications unmuted.",
+                                              reply_markup=Mk([[Btn("⬅️ Central System", callback_data=f"p:central:{kind}")]]))
+        except Exception as e:
+            log.exception("Central mute toggle failed")
+            return await q.message.reply_text(f"Setting change nahi hui: {str(e)[:250]}")
     if act == "mst":
         rows = await db.fetch("""SELECT t.order_id,t.status,t.attempts,t.last_error,t.updated_at,
             o.user_id FROM dm_mst_tasks t LEFT JOIN dm_orders o ON o.id=t.order_id
@@ -787,6 +880,11 @@ async def main():
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("o", cmd_order))
+    app.add_handler(CommandHandler("central", central_command))
+    app.add_handler(CommandHandler("summary", central_command))
+    app.add_handler(CommandHandler("groups", central_command))
+    app.add_handler(CommandHandler("channels", central_command))
+    app.add_handler(CommandHandler("bots", central_command))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
