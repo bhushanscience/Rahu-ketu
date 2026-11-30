@@ -460,7 +460,7 @@ async def release_reserved_account(client):
     await _return_client(client)
 
 
-async def start_order(order_key, group_link, address_link, wait_free=60, reserved_client=None):
+async def start_order(order_key, group_link, address_link, wait_free=60, reserved_client=None, manual_approval=False):
     key = str(order_key)
     await init()
     # Reserve the key before waiting for an account. Concurrent duplicate calls
@@ -484,9 +484,14 @@ async def start_order(order_key, group_link, address_link, wait_free=60, reserve
         if not await client.is_user_authorized():
             raise MstError("Allocated Telegram account authorized nahi hai")
         session = MstSession(client)
-        info = await session.create(group_link, address_link)
+        if manual_approval:
+            info = await session.create_bill(group_link, address_link)
+            info["stage"] = "bill"
+        else:
+            info = await session.create(group_link, address_link)
+            info["stage"] = "qr"
         info["account_id"] = str(getattr(client, "_mst_account_id", "unknown"))
-        # Publish as active only after MST successfully creates the QR.
+        # Publish as active only after MST has created the bill (and QR in automatic mode).
         _active[key] = session
         session.timer = asyncio.get_running_loop().call_later(
             HOLD_MAX, lambda: asyncio.create_task(cancel_order(key))
@@ -511,7 +516,18 @@ async def start_order(order_key, group_link, address_link, wait_free=60, reserve
             _starting.discard(key)
 
 
-async def restore_order(order_key, account_id, qr_message_id):
+async def generate_qr(order_key):
+    key = str(order_key)
+    session = _active.get(key)
+    if not session:
+        raise MstError("MST session is not active for this order")
+    info = await session.generate_qr()
+    info["account_id"] = str(getattr(session.c, "_mst_account_id", "unknown"))
+    info["stage"] = "qr"
+    return info
+
+
+async def restore_order(order_key, account_id, message_id, stage="qr"):
     """Rebuild a live MST payment session after process restart using the saved QR message ID."""
     key = str(order_key)
     account_id = str(account_id)
@@ -552,15 +568,23 @@ async def restore_order(order_key, account_id, qr_message_id):
         if not await client.is_user_authorized():
             raise MstError(f"MST account {account_id} is no longer authorized")
         # Fetch one known message by ID (not chat history) from the verified user account.
-        message = await client.get_messages(MST_BOT, ids=int(qr_message_id))
+        message = await client.get_messages(MST_BOT, ids=int(message_id))
         if isinstance(message, (list, tuple)):
             message = message[0] if message else None
-        if not message or not message.photo or not _find_button(message, BTN_VERIFY):
-            raise MstError(f"Saved MST QR message {qr_message_id} is unavailable or no longer verifiable")
-        session.qr_msg_id = int(qr_message_id)
-        session.min_message_id = int(qr_message_id)
-        session.qr_message = message
+        if not message:
+            raise MstError(f"Saved MST message {message_id} is unavailable")
+        session.min_message_id = int(message_id)
         session.recent_messages.append(message)
+        if stage == "bill":
+            if not _find_button(message, BTN_GEN_QR):
+                raise MstError(f"Saved MST bill message {message_id} has no Generate QR button")
+            session.bill_message = message
+            session.bill_text = message.message or ""
+        else:
+            if not message.photo or not _find_button(message, BTN_VERIFY):
+                raise MstError(f"Saved MST QR message {message_id} is unavailable or no longer verifiable")
+            session.qr_msg_id = int(message_id)
+            session.qr_message = message
         _active[key] = session
         session.timer = asyncio.get_running_loop().call_later(
             HOLD_MAX, lambda: asyncio.create_task(cancel_order(key))
