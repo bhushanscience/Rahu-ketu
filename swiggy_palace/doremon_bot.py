@@ -848,13 +848,14 @@ async def run_accept(bot, oid):
 
 async def process_mst_job(bot, job, worker_id, reserved_client=None):
     oid = int(job["order_id"])
-    o = await order(oid)
-    if not o or o["status"] != "processing":
-        await queue.fail_job(db, job["id"], worker_id, "Order missing or no longer processing")
-        if reserved_client is not None:
-            await mst.release_reserved_account(reserved_client)
-        return
     try:
+        o = await order(oid)
+        if not o or o["status"] != "processing":
+            await queue.fail_job(db, job["id"], worker_id, "Order missing or no longer processing")
+            if reserved_client is not None:
+                await mst.release_reserved_account(reserved_client)
+                reserved_client = None
+            return
         info = await mst.start_order(
             str(oid), o["cart_link"], o["addr_link"], reserved_client=reserved_client)
         reserved_client = None  # active MstSession now owns the account lease
