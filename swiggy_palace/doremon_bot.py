@@ -1147,12 +1147,11 @@ async def user_cb(q, ctx, p):
                 reply_markup=pay_kb(oid))
             await activate_qr_attempt(attempt_id)
         except Exception as e:
-            if info is not None:
-                if attempt_id is not None:
-                    await review_qr_attempt(attempt_id)
-                await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='awaiting_payment'", oid)
-                await event(oid, f"New QR delivery/registration uncertain; manual review required: {e}")
-                await notify_admins(bot, f"⚠️ Order #{oid}: New QR generate/deliver outcome uncertain; no further QR will be issued automatically. Manual review required.")
+            if attempt_id is not None:
+                await review_qr_attempt(attempt_id)
+            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='awaiting_payment'", oid)
+            await event(oid, f"New QR delivery/registration uncertain; manual review required: {e}")
+            await notify_admins(bot, f"⚠️ Order #{oid}: New QR generate/deliver outcome uncertain; no further QR will be issued automatically. Manual review required.")
             return await q.message.reply_text(f"⚠️ New QR nahi bana: {e}")
 
 
