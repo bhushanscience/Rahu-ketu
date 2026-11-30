@@ -1,0 +1,759 @@
+"""
+DOREMON Swiggy bot  (python-telegram-bot 21 + asyncpg/Neon + mst_userbot.py)
+
+ENV: BOT_TOKEN, DATABASE_URL, ADMIN_IDS (comma), API_ID, API_HASH, SESSION_STRINGS, PORT
+Files: doremon_bot.py + mst_userbot.py (dono ek hi folder me)  ->  python doremon_bot.py
+
+Order flow:
+  Customer: New Order -> cart link -> address link -> qty  => admin ko card jata hai
+  Admin: (optional) Set Charge -> customer Agree / Negotiate (sirf Palace charge par)
+  Admin: Accept -> MST userbot Swiggy bill + QR banata hai -> customer ko QR
+  Customer: Paid -> MST verify -> tracking link -> 1 ghante baad auto-deliver (open ticket na ho to)
+Tables ke naam dm_ se shuru hote hain, purani tables se takraoge nahi.
+"""
+import asyncio
+import csv
+import io
+import logging
+import os
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import asyncpg
+from aiohttp import web
+from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Mk, ReplyKeyboardMarkup, Update
+from telegram.error import BadRequest
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+
+import mst_userbot as mst
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("doremon")
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+PORT = int(os.environ.get("PORT", "10000"))
+IST = ZoneInfo("Asia/Kolkata")
+MAX_NEGOTIATIONS = 3
+AUTO_DELIVER_MIN = 60
+
+db: asyncpg.Pool = None
+STATE = {}           # customer ka chalu step
+ADMIN_PENDING = {}   # admin ka agla text kis kaam ke liye hai
+TASKS = set()
+VERIFYING = set()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_orders(
+ id SERIAL PRIMARY KEY, user_id BIGINT, cart_link TEXT, addr_link TEXT, qty INT DEFAULT 1,
+ priority INT DEFAULT 0, status TEXT DEFAULT 'new', price FLOAT8, charge FLOAT8 DEFAULT 0,
+ offer FLOAT8, quote_state TEXT DEFAULT 'none', neg_count INT DEFAULT 0, track TEXT, note TEXT,
+ assigned TEXT, mst_order_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), activated_at TIMESTAMPTZ, done_at TIMESTAMPTZ);
+CREATE TABLE IF NOT EXISTS dm_events(id SERIAL PRIMARY KEY, order_id INT, ts TIMESTAMPTZ DEFAULT now(), text TEXT);
+CREATE TABLE IF NOT EXISTS dm_tickets(id SERIAL PRIMARY KEY, user_id BIGINT, status TEXT DEFAULT 'open', created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_reviews(user_id BIGINT PRIMARY KEY, stars INT, ts TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_settings(key TEXT PRIMARY KEY, value TEXT);
+"""
+
+MENU = [
+    ["🟢 🛒 New Order", "🔵 📦 My Orders"],
+    ["🔵 🎁 Today's Offer", "🔵 📜 History"],
+    ["🔴 💬 Support", "🟢 ⭐ Rate Us"],
+    ["🟢 💝 Tip", "🔵 📞 Contact"],
+    ["🔵 ℹ️ Help", "🔴 ❌ Cancel"],
+    ["🔴 🛠 Admin Panel"],
+]
+KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
+ACTION = {
+    "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
+    "🔵 📜 History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
+    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
+}
+STATUS = {
+    "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
+    "active": "🟢 Active", "completed": "✅ Completed", "rejected": "❌ Rejected",
+}
+
+
+# ---------------- helpers ----------------
+def num(x):
+    return "-" if x is None else f"{x:g}"
+
+
+def when(dt):
+    return dt.astimezone(IST).strftime("%d-%b %H:%M")
+
+
+def link(text, *hosts):
+    for u in re.findall(r"https?://\S+", text or ""):
+        if any(h in u for h in hosts):
+            return u
+    return None
+
+
+def spawn(coro):
+    async def run():
+        try:
+            await coro
+        except Exception:
+            log.exception("background task failed")
+    t = asyncio.create_task(run())
+    TASKS.add(t)
+    t.add_done_callback(TASKS.discard)
+
+
+def card(o):
+    head = "🆕 New order" if o["status"] == "new" else "📋 Order"
+    return (
+        f"{head}\n"
+        f"📦 Order #{o['id']}  {STATUS.get(o['status'], o['status'])}\n"
+        f"👤 {o['user_id']}\n"
+        f"📍 {o['addr_link']}\n"
+        f"🛒 {o['cart_link']}\n"
+        f"🔢 Qty: {o['qty']}   ⭐ Priority: {o['priority']}\n"
+        f"💰 Price: ₹{num(o['price'])} | Palace charge: ₹{num(o['charge'])}\n"
+        f"🚚 {o['track'] or '-'}\n"
+        f"📝 {o['note'] or '-'}\n"
+        f"🕒 {when(o['created_at'])}"
+    )
+
+
+def admin_kb(o):
+    i = o["id"]
+
+    def b(t, a, *x):
+        return Btn(t, callback_data=":".join(["a", a, str(i), *map(str, x)]))
+    rows = []
+    if o["status"] == "new":
+        rows += [[b("✅ Accept", "acc"), b("❌ Reject", "rej")], [b("💰 Set Charge", "chg")]]
+    elif o["status"] in ("awaiting_payment", "active"):
+        rows.append([b("❌ Reject", "rej")])
+    rows += [
+        [b("📝 Note", "note"), b("💬 Message user", "msg")],
+        [b("🔼 Priority", "pri"), b("📜 History", "his")],
+        [b("✏️ Edit", "edit"), b("👤 Assign", "asg")],
+        [b("📍 Request address", "rqa"), b("🛒 Request new cart", "rqc")],
+        [b("🗑 Delete", "del")],
+    ]
+    return Mk(rows)
+
+
+def pay_kb(oid):
+    return Mk([[Btn("✅ Paid", callback_data=f"u:paid:{oid}"), Btn("🔄 New QR", callback_data=f"u:newqr:{oid}")],
+               [Btn("❌ Cancel order", callback_data=f"u:cancel:{oid}")]])
+
+
+async def order(oid):
+    return await db.fetchrow("SELECT * FROM dm_orders WHERE id=$1", oid)
+
+
+async def event(oid, text):
+    await db.execute("INSERT INTO dm_events(order_id,text) VALUES($1,$2)", oid, text)
+
+
+async def setting(key, default=None):
+    v = await db.fetchval("SELECT value FROM dm_settings WHERE key=$1", key)
+    return v if v is not None else default
+
+
+async def put_setting(key, value):
+    await db.execute("INSERT INTO dm_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2", key, value)
+
+
+async def rating():
+    r = await db.fetchrow("SELECT COALESCE(AVG(stars),0) a, COUNT(*) n FROM dm_reviews")
+    return float(r["a"]), r["n"]
+
+
+async def notify_admins(bot, text, kb=None):
+    for a in ADMIN_IDS:
+        try:
+            await bot.send_message(a, text, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            log.warning("admin %s ko message nahi gaya", a)
+
+
+async def refresh(q, oid):
+    o = await order(oid)
+    if not o:
+        return
+    try:
+        await q.edit_message_text(card(o), reply_markup=admin_kb(o), disable_web_page_preview=True)
+    except BadRequest:
+        pass
+
+
+# ---------------- customer: start + menu ----------------
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    u = update.effective_user
+    await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT DO NOTHING", u.id, u.full_name)
+    avg, n = await rating()
+    await update.message.reply_text(
+        f"👋 Swiggy Palace me swagat hai!\n⭐ {avg:.1f}/5  ({n} reviews)\n\nNiche se option chuno 👇", reply_markup=KB)
+
+
+async def menu_action(update, ctx, act):
+    m = update.message
+    uid = m.from_user.id
+    if act == "cancel":
+        STATE.pop(uid, None)
+        ADMIN_PENDING.pop(uid, None)
+        return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=KB)
+    STATE.pop(uid, None)
+    ADMIN_PENDING.pop(uid, None)
+    if act == "new":
+        STATE[uid] = {"s": "cart"}
+        return await m.reply_text("🛒 Apna *Swiggy Group Cart link* bhejo\n(https://swig.gy/gc/...)", parse_mode="Markdown")
+    if act in ("mine", "hist"):
+        sts = ("new", "processing", "awaiting_payment", "active") if act == "mine" else ("completed", "rejected")
+        rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND status=ANY($2) ORDER BY id DESC LIMIT 10", uid, list(sts))
+        if not rows:
+            return await m.reply_text("Koi order nahi mila.")
+        out = [f"#{o['id']}  {STATUS[o['status']]}  ₹{num(o['price'])}" + (f"\n🚚 {o['track']}" if o["track"] else "") for o in rows]
+        return await m.reply_text("\n\n".join(out), disable_web_page_preview=True)
+    if act == "offer":
+        return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
+                                  reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
+    if act == "support":
+        tk = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open'", uid)
+        if tk:
+            return await m.reply_text("🎫 Aapka ticket already open hai. Seedha yahin message likho, admin reply karega.")
+        tid = await db.fetchval("INSERT INTO dm_tickets(user_id) VALUES($1) RETURNING id", uid)
+        await notify_admins(ctx.bot, f"🎫 Naya ticket #{tid} from {uid}")
+        return await m.reply_text("🎫 Ticket khul gaya. Apni problem yahin likho.",
+                                  reply_markup=Mk([[Btn("🔒 Ticket band karo", callback_data=f"u:tclose:{tid}")]]))
+    if act == "rate":
+        avg, n = await rating()
+        return await m.reply_text(f"⭐ Abhi rating: {avg:.1f}/5 ({n} reviews)\nApni rating do:",
+                                  reply_markup=Mk([[Btn("⭐" * i, callback_data=f"u:rate:{i}") for i in (1, 2, 3)],
+                                                   [Btn("⭐" * i, callback_data=f"u:rate:{i}") for i in (4, 5)]]))
+    if act == "tip":
+        fid = await setting("palace_qr")
+        if fid:
+            return await m.reply_photo(fid, caption="💝 Tip dene ke liye scan karo. Shukriya!")
+        return await m.reply_text("💝 Tip ka QR abhi set nahi hai.")
+    if act == "contact":
+        return await m.reply_text("📞 " + await setting("contact", "Admin se support option se baat karo."))
+    if act == "help":
+        return await m.reply_text(await setting("help", "ℹ️ New Order dabao, cart link + address link bhejo. Admin accept karega, phir QR milega, pay karke Paid dabao."))
+    if act == "admin":
+        if m.from_user.id not in ADMIN_IDS:
+            return await m.reply_text("Sirf admin ke liye.")
+        return await m.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
+
+
+# ---------------- text router ----------------
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = update.message
+    uid = m.from_user.id
+    t = (m.text or "").strip()
+    act = ACTION.get(t)
+    if act:
+        return await menu_action(update, ctx, act)
+    if uid in ADMIN_PENDING:
+        return await admin_input(update, ctx, ADMIN_PENDING.pop(uid), t)
+    if uid in STATE:
+        return await user_input(update, ctx, uid, t)
+    tk = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open'", uid)
+    if tk:
+        await notify_admins(ctx.bot, f"🎫 #{tk['id']} | {uid}:\n{t}",
+                            Mk([[Btn("↩️ Reply", callback_data=f"a:tre:{uid}"), Btn("🔒 Close", callback_data=f"a:tcl:{tk['id']}")]]))
+        return await m.reply_text("✅ Admin ko bhej diya.")
+    await m.reply_text("Menu se option chuno 👇", reply_markup=KB)
+
+
+async def user_input(update, ctx, uid, t):
+    m = update.message
+    st = STATE[uid]
+    s = st["s"]
+    if s == "cart":
+        u = link(t, "swig.gy", "/gc/")
+        if not u:
+            return await m.reply_text("❌ Ye Swiggy group cart link nahi lag raha. Dubara bhejo (https://swig.gy/gc/...)")
+        STATE[uid] = {"s": "addr", "cart": u}
+        return await m.reply_text("📍 Ab *Swiggy Address link* bhejo\n(https://swiggy.onelink.me/...)", parse_mode="Markdown")
+    if s == "addr":
+        u = link(t, "onelink", "swiggy")
+        if not u:
+            return await m.reply_text("❌ Ye address link nahi lag raha. Dubara bhejo.")
+        STATE[uid] = {"s": "qty", "cart": st["cart"], "addr": u}
+        return await m.reply_text("🔢 Quantity kitni hai? (number bhejo, normal order ke liye 1)")
+    if s == "qty":
+        if not t.isdigit() or not (1 <= int(t) <= 999):
+            return await m.reply_text("Number bhejo, jaise 1")
+        STATE.pop(uid)
+        dup = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')",
+                                uid, st["cart"])
+        if dup:
+            return await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
+        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty) VALUES($1,$2,$3,$4) RETURNING *",
+                              uid, st["cart"], st["addr"], int(t))
+        await event(o["id"], "Order bana")
+        await notify_admins(ctx.bot, card(o), admin_kb(o))
+        return await m.reply_text(f"✅ Order #{o['id']} mil gaya. Admin ke accept karne ka wait karo.", reply_markup=KB)
+    if s == "offer":
+        o = await order(st["oid"])
+        try:
+            x = float(t)
+        except ValueError:
+            return await m.reply_text("Amount number me bhejo, jaise 10")
+        if not o:
+            return STATE.pop(uid, None)
+        if x < 0 or x >= (o["charge"] or 0):
+            return await m.reply_text(f"Offer 0 se ₹{num(o['charge'])} ke beech hona chahiye.")
+        STATE.pop(uid)
+        await db.execute("UPDATE dm_orders SET offer=$2, quote_state='negotiating', neg_count=neg_count+1 WHERE id=$1", o["id"], x)
+        await event(o["id"], f"Customer offer ₹{x:g} (charge ₹{o['charge']:g})")
+        b = lambda t_, a: Btn(t_, callback_data=f"a:{a}:{o['id']}")
+        await notify_admins(ctx.bot, f"🤝 Order #{o['id']}: customer Palace charge ₹{x:g} dena chahta hai (aapka ₹{o['charge']:g})",
+                            Mk([[b("✅ Accept offer", "oacc"), b("🔁 Counter", "ocnt")], [b("❌ Reject offer", "orej")]]))
+        return await m.reply_text("✅ Offer admin ko bhej diya.")
+    if s == "reqf":
+        field = st["f"]
+        u = link(t, "swig.gy", "/gc/") if field == "cart_link" else link(t, "onelink", "swiggy")
+        if not u:
+            return await m.reply_text("❌ Sahi link bhejo.")
+        STATE.pop(uid)
+        await db.execute(f"UPDATE dm_orders SET {field}=$2 WHERE id=$1", st["oid"], u)
+        await event(st["oid"], f"Customer ne {field} update kiya")
+        o = await order(st["oid"])
+        await notify_admins(ctx.bot, "🔄 Customer ne link update kiya:\n" + card(o), admin_kb(o))
+        return await m.reply_text("✅ Update ho gaya.")
+
+
+# ---------------- admin text input ----------------
+async def admin_input(update, ctx, pend, t):
+    m = update.message
+    bot = ctx.bot
+    kind = pend[0]
+    if kind in ("charge", "note", "msg", "asg", "edit"):
+        oid = pend[1]
+        o = await order(oid)
+        if not o:
+            return await m.reply_text("Order nahi mila.")
+        if kind == "charge":
+            try:
+                x = float(t)
+            except ValueError:
+                return await m.reply_text("Number bhejo, jaise 20")
+            await db.execute("UPDATE dm_orders SET charge=$2, offer=NULL, quote_state=$3 WHERE id=$1", oid, x, "quoted" if x > 0 else "agreed")
+            await event(oid, f"Palace charge ₹{x:g} set")
+            if x > 0:
+                n = o["neg_count"]
+                rows = [[Btn("✅ Agree", callback_data=f"u:agree:{oid}")]]
+                if n < MAX_NEGOTIATIONS:
+                    rows[0].append(Btn("🤝 Negotiate", callback_data=f"u:neg:{oid}"))
+                rows.append([Btn("❌ Cancel order", callback_data=f"u:cancel:{oid}")])
+                await bot.send_message(o["user_id"],
+                                       f"💰 Order #{oid}: Palace charge ₹{x:g}\n(Swiggy ka bill alag hai, wo QR me dikhega.)",
+                                       reply_markup=Mk(rows))
+        elif kind == "note":
+            await db.execute("UPDATE dm_orders SET note=$2 WHERE id=$1", oid, t)
+        elif kind == "msg":
+            await bot.send_message(o["user_id"], f"📩 Admin (Order #{oid}):\n{t}")
+        elif kind == "asg":
+            await db.execute("UPDATE dm_orders SET assigned=$2 WHERE id=$1", oid, t)
+            await event(oid, f"Assigned: {t}")
+        elif kind == "edit":
+            f = pend[2]
+            if f == "qty":
+                if not t.isdigit():
+                    return await m.reply_text("Number bhejo.")
+                await db.execute("UPDATE dm_orders SET qty=$2 WHERE id=$1", oid, int(t))
+            else:
+                await db.execute(f"UPDATE dm_orders SET {'cart_link' if f == 'cart' else 'addr_link'}=$2 WHERE id=$1", oid, t)
+            await event(oid, f"Edit {f}")
+        o = await order(oid)
+        return await m.reply_text(card(o), reply_markup=admin_kb(o), disable_web_page_preview=True)
+    if kind == "treply":
+        await bot.send_message(pend[1], f"👨‍💼 Admin:\n{t}")
+        return await m.reply_text("✅ Bhej diya.")
+    if kind == "bcast":
+        ids = [r["id"] for r in await db.fetch("SELECT id FROM dm_users")]
+        ok = 0
+        for i in ids:
+            try:
+                await bot.send_message(i, t)
+                ok += 1
+            except Exception:
+                pass
+            await asyncio.sleep(0.05)
+        return await m.reply_text(f"📢 {ok}/{len(ids)} users ko gaya.")
+    if kind == "setting":
+        await put_setting(pend[1], t)
+        return await m.reply_text("✅ Save ho gaya.")
+    if kind == "qr":
+        ADMIN_PENDING[m.from_user.id] = pend
+        return await m.reply_text("QR ki *photo* bhejo (text nahi).", parse_mode="Markdown")
+
+
+async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = update.message
+    uid = m.from_user.id
+    if uid in ADMIN_IDS and ADMIN_PENDING.get(uid, ("",))[0] == "qr":
+        ADMIN_PENDING.pop(uid)
+        await put_setting("palace_qr", m.photo[-1].file_id)
+        await m.reply_text("✅ Palace QR save ho gaya.")
+
+
+# ---------------- callbacks ----------------
+async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    p = q.data.split(":")
+    if p[0] in ("a", "p"):
+        if q.from_user.id not in ADMIN_IDS:
+            return await q.message.reply_text("Sirf admin ke liye.")
+        return await (admin_cb if p[0] == "a" else panel_cb)(q, ctx, p)
+    return await user_cb(q, ctx, p)
+
+
+async def admin_cb(q, ctx, p):
+    act = p[1]
+    bot = ctx.bot
+    aid = q.from_user.id
+    if act == "tre":
+        ADMIN_PENDING[aid] = ("treply", int(p[2]))
+        return await q.message.reply_text("Reply likho:")
+    if act == "tcl":
+        tid = int(p[2])
+        r = await db.fetchrow("UPDATE dm_tickets SET status='closed' WHERE id=$1 RETURNING user_id", tid)
+        if r:
+            await bot.send_message(r["user_id"], "🔒 Aapka ticket band kar diya gaya.")
+        return await q.message.reply_text(f"Ticket #{tid} band.")
+    oid = int(p[2])
+    o = await order(oid)
+    if not o:
+        return await q.message.reply_text("Order nahi mila.")
+    if act == "acc":
+        if o["quote_state"] in ("quoted", "negotiating"):
+            return await q.message.reply_text("⚠️ Pehle Palace charge ki negotiation khatam karo.")
+        r = await db.fetchrow("UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='new' RETURNING *", oid)
+        if not r:
+            return await q.message.reply_text("Ye order ab 'new' nahi hai.")
+        await event(oid, f"Accepted by {aid}")
+        await refresh(q, oid)
+        spawn(run_accept(bot, oid))
+    elif act == "rej":
+        await finish_reject(bot, oid, "Admin ne reject kiya")
+        await refresh(q, oid)
+    elif act == "chg":
+        ADMIN_PENDING[aid] = ("charge", oid)
+        await q.message.reply_text(f"Order #{oid} ke liye Palace charge (₹) bhejo (0 = free):")
+    elif act == "oacc":
+        await db.execute("UPDATE dm_orders SET charge=offer, quote_state='agreed' WHERE id=$1", oid)
+        await event(oid, "Offer accept, charge agreed")
+        await bot.send_message(o["user_id"], f"✅ Order #{oid}: Palace charge ₹{num(o['offer'])} pakka. Admin ab order accept karega.")
+        await refresh(q, oid)
+    elif act == "orej":
+        await db.execute("UPDATE dm_orders SET quote_state='quoted', offer=NULL WHERE id=$1", oid)
+        rows = [[Btn("✅ Agree", callback_data=f"u:agree:{oid}")]]
+        if o["neg_count"] < MAX_NEGOTIATIONS:
+            rows[0].append(Btn("🤝 Negotiate", callback_data=f"u:neg:{oid}"))
+        await bot.send_message(o["user_id"], f"Order #{oid}: admin ne offer reject kiya. Palace charge ₹{num(o['charge'])} hi hai.", reply_markup=Mk(rows))
+        await refresh(q, oid)
+    elif act == "ocnt":
+        ADMIN_PENDING[aid] = ("charge", oid)
+        await q.message.reply_text("Naya counter charge (₹) bhejo:")
+    elif act == "note":
+        ADMIN_PENDING[aid] = ("note", oid)
+        await q.message.reply_text("Note likho:")
+    elif act == "msg":
+        ADMIN_PENDING[aid] = ("msg", oid)
+        await q.message.reply_text("Customer ko kya message bhejna hai?")
+    elif act == "asg":
+        ADMIN_PENDING[aid] = ("asg", oid)
+        await q.message.reply_text("Kisko assign karna hai? (naam/ID)")
+    elif act == "pri":
+        await db.execute("UPDATE dm_orders SET priority=(priority+1)%4 WHERE id=$1", oid)
+        await refresh(q, oid)
+    elif act == "his":
+        rows = await db.fetch("SELECT ts,text FROM dm_events WHERE order_id=$1 ORDER BY id", oid)
+        txt = "\n".join(f"{when(r['ts'])}  {r['text']}" for r in rows) or "Koi history nahi."
+        extra = f"\n\nAssigned: {o['assigned']}" if o["assigned"] else ""
+        await q.message.reply_text(f"📜 Order #{oid}\n{txt}{extra}")
+    elif act == "edit":
+        await q.message.reply_text("Kya edit karna hai?", reply_markup=Mk([[
+            Btn("🔢 Qty", callback_data=f"a:ef:{oid}:qty"), Btn("🛒 Cart", callback_data=f"a:ef:{oid}:cart"),
+            Btn("📍 Address", callback_data=f"a:ef:{oid}:addr")]]))
+    elif act == "ef":
+        ADMIN_PENDING[aid] = ("edit", oid, p[3])
+        await q.message.reply_text("Nayi value bhejo:")
+    elif act in ("rqa", "rqc"):
+        f = "addr_link" if act == "rqa" else "cart_link"
+        STATE[o["user_id"]] = {"s": "reqf", "f": f, "oid": oid}
+        await bot.send_message(o["user_id"], f"Order #{oid}: admin ko {'naya address link' if act == 'rqa' else 'naya cart link'} chahiye. Abhi bhejo:")
+        await q.message.reply_text("✅ Customer ko request bhej di.")
+    elif act == "del":
+        if len(p) > 3 and p[3] == "y":
+            try:
+                await mst.cancel_order(str(oid))
+            except Exception:
+                pass
+            await db.execute("DELETE FROM dm_events WHERE order_id=$1", oid)
+            await db.execute("DELETE FROM dm_orders WHERE id=$1", oid)
+            await q.edit_message_text(f"🗑 Order #{oid} delete ho gaya.")
+        else:
+            await q.message.reply_text(f"Order #{oid} pakka delete karna hai?",
+                                       reply_markup=Mk([[Btn("Haan delete", callback_data=f"a:del:{oid}:y")]]))
+
+
+async def finish_reject(bot, oid, reason):
+    o = await order(oid)
+    if not o or o["status"] in ("completed", "rejected"):
+        return
+    try:
+        await mst.cancel_order(str(oid))
+    except Exception:
+        pass
+    await db.execute("UPDATE dm_orders SET status='rejected', done_at=now() WHERE id=$1", oid)
+    await event(oid, reason)
+    try:
+        await bot.send_message(o["user_id"], f"❌ Order #{oid} reject/cancel ho gaya.")
+    except Exception:
+        pass
+
+
+async def run_accept(bot, oid):
+    o = await order(oid)
+    try:
+        info = await mst.start_order(str(oid), o["cart_link"], o["addr_link"])
+    except Exception as e:
+        await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1", oid)
+        await event(oid, f"MST error: {e}")
+        return await notify_admins(bot, f"⚠️ Order #{oid} MST error:\n{e}\n\nOrder wapas 'new' me hai, dubara Accept karo.")
+    price = None
+    if info.get("amount"):
+        try:
+            price = float(info["amount"].replace(",", ""))
+        except ValueError:
+            pass
+    await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1", oid, price, info.get("order_id"))
+    await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
+    charge = o["charge"] or 0
+    await bot.send_photo(o["user_id"], info["qr_bytes"],
+                         caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ QR ~5 min me expire hota hai.",
+                         reply_markup=pay_kb(oid))
+    fid = await setting("palace_qr")
+    if charge > 0:
+        if fid:
+            await bot.send_photo(o["user_id"], fid, caption=f"💝 Palace charge: ₹{num(charge)}\nIsko is QR par pay karo.")
+        else:
+            await bot.send_message(o["user_id"], f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
+    await notify_admins(bot, f"✅ Order #{oid}: QR customer ko bhej diya. Swiggy ₹{num(price)} | Palace charge ₹{num(charge)}")
+
+
+async def run_verify(bot, oid):
+    o = await order(oid)
+    try:
+        res = await mst.confirm_payment(str(oid))
+    except Exception as e:
+        VERIFYING.discard(oid)
+        await bot.send_message(o["user_id"], "⚠️ Verify me dikkat aayi. Support se contact karo.")
+        return await notify_admins(bot, f"⚠️ Order #{oid} verify error: {e}")
+    VERIFYING.discard(oid)
+    if res.get("ok"):
+        await db.execute("UPDATE dm_orders SET status='active', track=$2, activated_at=now() WHERE id=$1", oid, res.get("tracking_link"))
+        await event(oid, "Payment verified, tracking mila")
+        extra = f"\n\n💝 Palace charge ₹{num(o['charge'])} bhi pay karna na bhoolo." if (o["charge"] or 0) > 0 else ""
+        await bot.send_message(o["user_id"], f"✅ Order #{oid} confirm!\n🚚 Tracking: {res.get('tracking_link')}{extra}", disable_web_page_preview=True)
+        n = await order(oid)
+        return await notify_admins(bot, "🟢 Payment verified\n" + card(n) + (f"\n\n💰 Palace charge collect karna hai: ₹{num(o['charge'])}" if (o["charge"] or 0) > 0 else ""),
+                                   admin_kb(n))
+    if res.get("error") == "expired":
+        return await bot.send_message(o["user_id"], "⏰ QR expire ho gaya. Agar pay nahi kiya to New QR lo.",
+                                      reply_markup=Mk([[Btn("🔄 New QR", callback_data=f"u:newqr:{oid}")]]))
+    await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Thodi der baad Paid dabao ya Support se baat karo.", reply_markup=pay_kb(oid))
+    await notify_admins(bot, f"⚠️ Order #{oid} verify nahi hua: {res.get('text', '')[:200]}")
+
+
+async def user_cb(q, ctx, p):
+    act = p[1]
+    bot = ctx.bot
+    uid = q.from_user.id
+    if act == "offer":
+        try:
+            await q.edit_message_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
+                                      reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
+        except BadRequest:
+            pass
+        return
+    if act == "rate":
+        await db.execute("INSERT INTO dm_reviews(user_id,stars) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET stars=$2, ts=now()", uid, int(p[2]))
+        avg, n = await rating()
+        return await q.message.reply_text(f"🙏 Thanks! Rating: ⭐ {avg:.1f}/5 ({n} reviews)")
+    if act == "tclose":
+        await db.execute("UPDATE dm_tickets SET status='closed' WHERE id=$1 AND user_id=$2", int(p[2]), uid)
+        return await q.message.reply_text("🔒 Ticket band ho gaya.")
+    oid = int(p[2])
+    o = await order(oid)
+    if not o or o["user_id"] != uid:
+        return await q.message.reply_text("Order nahi mila.")
+    if act == "agree":
+        await db.execute("UPDATE dm_orders SET quote_state='agreed' WHERE id=$1", oid)
+        await event(oid, "Customer ne charge agree kiya")
+        await q.message.reply_text("✅ Theek hai. Admin ab order accept karega.")
+        await notify_admins(bot, f"✅ Order #{oid}: customer Palace charge ₹{num(o['charge'])} par agree.")
+    elif act == "neg":
+        if o["neg_count"] >= MAX_NEGOTIATIONS:
+            return await q.message.reply_text("Negotiation limit khatam.")
+        STATE[uid] = {"s": "offer", "oid": oid}
+        await q.message.reply_text(f"🤝 Aap Palace charge kitna dena chahte ho? (₹{num(o['charge'])} se kam, number bhejo)")
+    elif act == "cancel":
+        if o["status"] == "processing":
+            return await q.message.reply_text("Order abhi process ho raha hai, thodi der baad try karo.")
+        await finish_reject(bot, oid, "Customer ne cancel kiya")
+        await notify_admins(bot, f"❌ Order #{oid} customer ne cancel kiya.")
+    elif act == "paid":
+        if o["status"] != "awaiting_payment" or oid in VERIFYING:
+            return await q.message.reply_text("Verify chal raha hai ya order payment stage me nahi hai.")
+        VERIFYING.add(oid)
+        await q.message.reply_text("⏳ Payment verify ho raha hai (5 min tak lag sakta hai)...")
+        spawn(run_verify(bot, oid))
+    elif act == "newqr":
+        if o["status"] != "awaiting_payment":
+            return await q.message.reply_text("Order payment stage me nahi hai.")
+        try:
+            info = await mst.regenerate_qr(str(oid))
+        except Exception as e:
+            return await q.message.reply_text(f"⚠️ New QR nahi bana: {e}")
+        await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}", reply_markup=pay_kb(oid))
+
+
+# ---------------- admin panel ----------------
+async def panel_kb():
+    c = {r["status"]: r["n"] for r in await db.fetch("SELECT status, COUNT(*) n FROM dm_orders GROUP BY status")}
+    t = await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'")
+    pend = c.get("awaiting_payment", 0) + c.get("processing", 0)
+    B = lambda s, d: Btn(s, callback_data=d)
+    return Mk([
+        [B(f"🆕 New ({c.get('new', 0)})", "p:list:new"), B(f"⏳ Pending ({pend})", "p:list:awaiting_payment")],
+        [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
+        [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
+        [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
+        [B("📢 Broadcast", "p:bcast"), B("🎁 Offer", "p:setting:offer")],
+        [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
+        [B("ℹ️ Help text", "p:setting:help"), B("📤 Export CSV", "p:csv")],
+    ])
+
+
+async def panel_cb(q, ctx, p):
+    act = p[1]
+    aid = q.from_user.id
+    if act == "list":
+        sts = ["awaiting_payment", "processing"] if p[2] == "awaiting_payment" else [p[2]]
+        rows = await db.fetch("SELECT id,user_id,priority FROM dm_orders WHERE status=ANY($1) ORDER BY priority DESC, id DESC LIMIT 20", sts)
+        if not rows:
+            return await q.message.reply_text("Khali hai.")
+        return await q.message.reply_text("Order chuno:", reply_markup=Mk(
+            [[Btn(f"#{r['id']} · {r['user_id']} · ⭐{r['priority']}", callback_data=f"p:open:{r['id']}")] for r in rows]))
+    if act == "open":
+        o = await order(int(p[2]))
+        if not o:
+            return await q.message.reply_text("Order nahi mila.")
+        return await q.message.reply_text(card(o), reply_markup=admin_kb(o), disable_web_page_preview=True)
+    if act == "tickets":
+        rows = await db.fetch("SELECT id,user_id FROM dm_tickets WHERE status='open' ORDER BY id")
+        if not rows:
+            return await q.message.reply_text("Koi open ticket nahi.")
+        for r in rows:
+            await q.message.reply_text(f"🎫 #{r['id']} | {r['user_id']}", reply_markup=Mk([[
+                Btn("↩️ Reply", callback_data=f"a:tre:{r['user_id']}"), Btn("🔒 Close", callback_data=f"a:tcl:{r['id']}")]]))
+        return
+    if act == "cust":
+        n = await db.fetchval("SELECT COUNT(*) FROM dm_users")
+        return await q.message.reply_text(f"👥 Total customers: {n}")
+    if act == "report":
+        r = await db.fetchrow("""SELECT COUNT(*) FILTER (WHERE created_at::date = (now() AT TIME ZONE 'Asia/Kolkata')::date) today,
+            COUNT(*) FILTER (WHERE status IN ('active','completed')) done, COALESCE(SUM(charge) FILTER (WHERE status IN ('active','completed')),0) ch FROM dm_orders""")
+        avg, n = await rating()
+        return await q.message.reply_text(f"📊 Aaj ke orders: {r['today']}\n✅ Total confirmed: {r['done']}\n💰 Palace charge total: ₹{r['ch']:g}\n⭐ Rating {avg:.1f} ({n})")
+    if act == "bcast":
+        ADMIN_PENDING[aid] = ("bcast",)
+        return await q.message.reply_text("Broadcast ka message bhejo:")
+    if act == "setting":
+        ADMIN_PENDING[aid] = ("setting", p[2])
+        return await q.message.reply_text(f"'{p[2]}' ka naya text bhejo:")
+    if act == "qr":
+        ADMIN_PENDING[aid] = ("qr",)
+        return await q.message.reply_text("Palace QR ki photo bhejo:")
+    if act == "csv":
+        rows = await db.fetch("SELECT * FROM dm_orders ORDER BY id")
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["id", "user_id", "status", "price", "charge", "qty", "cart_link", "addr_link", "track", "created_at"])
+        for o in rows:
+            w.writerow([o["id"], o["user_id"], o["status"], o["price"], o["charge"], o["qty"], o["cart_link"], o["addr_link"], o["track"], o["created_at"]])
+        f = io.BytesIO(buf.getvalue().encode())
+        f.name = "orders.csv"
+        return await q.message.reply_document(f)
+
+
+async def cmd_order(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS or not ctx.args or not ctx.args[0].isdigit():
+        return
+    o = await order(int(ctx.args[0]))
+    if o:
+        await update.message.reply_text(card(o), reply_markup=admin_kb(o), disable_web_page_preview=True)
+
+
+# ---------------- background + main ----------------
+async def autodeliver(bot):
+    while True:
+        await asyncio.sleep(60)
+        try:
+            rows = await db.fetch(
+                "SELECT id,user_id FROM dm_orders WHERE status='active' AND activated_at < now() - make_interval(mins => $1) "
+                "AND user_id NOT IN (SELECT user_id FROM dm_tickets WHERE status='open')", AUTO_DELIVER_MIN)
+            for r in rows:
+                await db.execute("UPDATE dm_orders SET status='completed', done_at=now() WHERE id=$1", r["id"])
+                await event(r["id"], "Auto-delivered")
+                try:
+                    await bot.send_message(r["user_id"], f"📦 Order #{r['id']} deliver mark ho gaya. Rating do 👇",
+                                           reply_markup=Mk([[Btn("⭐" * i, callback_data=f"u:rate:{i}") for i in (1, 2, 3)],
+                                                            [Btn("⭐" * i, callback_data=f"u:rate:{i}") for i in (4, 5)]]))
+                except Exception:
+                    pass
+        except Exception:
+            log.exception("autodeliver error")
+
+
+async def health(_):
+    return web.Response(text="ok")
+
+
+async def main():
+    global db
+    db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
+    await db.execute(SCHEMA)
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("o", cmd_order))
+    app.add_handler(CallbackQueryHandler(cb))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+
+    try:
+        await mst.init()
+    except Exception as e:
+        log.warning("MST userbot init nahi hua: %s", e)
+
+    async with app:
+        await app.start()
+        await app.updater.start_polling(drop_pending_updates=True)
+        spawn(autodeliver(app.bot))
+        log.info("Doremon bot chal raha hai")
+        await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
