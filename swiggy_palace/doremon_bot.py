@@ -713,6 +713,8 @@ async def admin_cb(q, ctx, p):
     elif act == "mstapprove":
         if o["status"] != "awaiting_mst_approval" or not o["pending_qr_file_id"]:
             return await q.message.reply_text("Pending MST QR approval nahi mila.")
+        if str(oid) not in mst.session_pool_status().get("active_order_keys", []):
+            return await q.message.reply_text("MST payment session active nahi hai. Restart recovery/manual review complete hone tak QR customer ko mat bhejo.")
         attempt_id = await register_qr_attempt(oid, o["user_id"], o["pending_account_id"])
         try:
             await bot.send_photo(
