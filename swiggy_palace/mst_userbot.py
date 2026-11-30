@@ -382,8 +382,11 @@ async def _take_client(wait_free):
     while True:
         remaining = max(0, deadline - time.monotonic())
         try:
-            client = await asyncio.wait_for(_pool.get(), remaining)
-        except asyncio.TimeoutError:
+            if remaining <= 0:
+                client = _pool.get_nowait()
+            else:
+                client = await asyncio.wait_for(_pool.get(), remaining)
+        except (asyncio.TimeoutError, asyncio.QueueEmpty):
             raise MstError("Saare userbot accounts busy hain; order persistent queue me wait kare")
         account_id = str(getattr(client, "_mst_account_id", ""))
         async with _pool_lock:
