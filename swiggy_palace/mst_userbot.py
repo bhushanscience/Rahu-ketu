@@ -409,6 +409,7 @@ async def start_order(order_key, group_link, address_link, wait_free=60):
             raise MstError("Is order ka MST session pehle se chal raha hai")
         _starting.add(key)
     client = None
+    session = None
     try:
         client = await _take_client(wait_free)
         if not client.is_connected():
@@ -429,8 +430,11 @@ async def start_order(order_key, group_link, address_link, wait_free=60):
     except Exception:
         if client is not None:
             try:
-                # Best-effort cancel only if the MST flow got far enough.
-                await MstSession(client).cancel()
+                # Reuse the event-bound session so cleanup can see the messages
+                # already received during this MST conversation.
+                if session is not None:
+                    await session.cancel()
+                    await session.close()
             except Exception:
                 log.exception("MST cleanup failed for order %s", key)
             await _return_client(client)
