@@ -874,50 +874,47 @@ async def process_mst_job(bot, job, worker_id, reserved_client=None):
                 await mst.release_reserved_account(reserved_client)
                 reserved_client = None
             return
-        info = await mst.start_order(
-            str(oid), o["cart_link"], o["addr_link"], reserved_client=reserved_client)
-        reserved_client = None  # active MstSession now owns the account lease
-        price = None
-        if info.get("amount"):
-            try:
-                price = float(str(info["amount"]).replace(",", ""))
-            except ValueError:
-                pass
         mode = FEATURES["mst_mode"]
-        await db.execute(
-            """UPDATE dm_orders SET price=$2,mst_order_id=$3,mst_account_id=$4,
-               mst_qr_message_id=$5 WHERE id=$1 AND status='processing'""",
-            oid, price, info.get("order_id"), info.get("account_id"), info.get("qr_message_id"))
-        await event(oid, f"MST QR ready, Swiggy ₹{num(price)}; mode={mode}")
+        info = await mst.start_order(
+            str(oid), o["cart_link"], o["addr_link"],
+            reserved_client=reserved_client, manual_approval=(mode == "manual"))
+        reserved_client = None  # active MstSession now owns the account lease
+        try:
+            price = float(str(info["amount"]).replace(",", ""))
+        except (TypeError, ValueError):
+            raise RuntimeError("MST payable amount could not be parsed; manual review required")
         if mode == "manual":
             if not ADMIN_IDS:
                 raise RuntimeError("Manual Approval mode requires at least one ADMIN_ID")
             caption = (f"🛂 Manual approval required | Order #{oid}\n"
                        f"💰 Swiggy amount: ₹{num(price)}\n"
                        f"🧾 MST bill:\n{(info.get('bill_text') or '')[:2500]}")
-            file_id = None
+            delivered = 0
             for admin_id in ADMIN_IDS:
                 try:
-                    photo = info["qr_bytes"] if file_id is None else file_id
-                    admin_msg = await bot.send_photo(admin_id, photo, caption=caption)
-                    if file_id is None:
-                        file_id = admin_msg.photo[-1].file_id
+                    await bot.send_message(admin_id, caption)
+                    delivered += 1
                 except Exception:
-                    log.exception("Could not send manual-approval QR to admin %s", admin_id)
-            if not file_id:
-                raise RuntimeError("MST QR could not be delivered to any admin")
+                    log.exception("Could not send MST bill for approval to admin %s", admin_id)
+            if not delivered:
+                raise RuntimeError("MST bill could not be delivered to any admin")
             await db.execute(
-                """UPDATE dm_orders SET status='awaiting_mst_approval',pending_qr_file_id=$2,
-                   pending_qr_amount=$3,pending_account_id=$4,pending_bill_text=$5,
-                   mst_account_id=$4,mst_qr_message_id=$6
+                """UPDATE dm_orders SET status='awaiting_mst_approval',price=$2,mst_order_id=$3,
+                   mst_account_id=$4,mst_bill_message_id=$5,mst_stage='bill'
                    WHERE id=$1 AND status='processing'""",
-                oid, file_id, price, info.get("account_id"), info.get("bill_text"), info.get("qr_message_id"))
-            controls = Mk([[Btn("✅ Approve & send QR", callback_data=f"a:mstapprove:{oid}"),
+                oid, price, info.get("order_id"), info.get("account_id"), info.get("bill_message_id"))
+            controls = Mk([[Btn("✅ Approve & generate QR", callback_data=f"a:mstapprove:{oid}"),
                             Btn("❌ Reject MST order", callback_data=f"a:mstreject:{oid}")]])
-            await notify_admins(bot, f"🛂 Order #{oid}: MST QR admin approval ke liye hold par hai.", controls)
+            await notify_admins(bot, f"🛂 Order #{oid}: bill ready; admin approval is required before QR generation.", controls)
+            await event(oid, f"MST bill prepared; waiting for admin approval; ₹{num(price)}")
             await queue.complete_job(db, job["id"], worker_id)
             return
 
+        await db.execute(
+            """UPDATE dm_orders SET price=$2,mst_order_id=$3,mst_account_id=$4,
+               mst_qr_message_id=$5,mst_stage='qr' WHERE id=$1 AND status='processing'""",
+            oid, price, info.get("order_id"), info.get("account_id"), info.get("qr_message_id"))
+        await event(oid, f"MST QR generated, Swiggy ₹{num(price)}; mode={mode}")
         attempt_id = await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
         try:
             await bot.send_photo(o["user_id"], info["qr_bytes"],
