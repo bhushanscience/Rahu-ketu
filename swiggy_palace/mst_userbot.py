@@ -472,6 +472,7 @@ def session_pool_status():
         "active_orders": len(_active),
         "starting_orders": len(_starting),
         "active_order_keys": list(_active.keys()),
+        "paused_accounts": sorted(_blocked_accounts),
     }
 
 
