@@ -343,7 +343,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid in ADMIN_IDS:
         try:
             answer = await zoner_ai.ask(t, context=await zoner_context())
-            return await m.reply_text("🧠 ZoNer AI (Gemini)\\n" + answer)
+            return await m.reply_text("🧠 ZoNer AI (Gemini)\n" + answer)
         except Exception as exc:
             log.warning("ZoNer AI text request failed: %s", type(exc).__name__)
             return await m.reply_text(f"ZoNer AI error: {str(exc)[:300]}")
