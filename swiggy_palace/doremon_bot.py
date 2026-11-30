@@ -29,6 +29,9 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 import mst_userbot as mst
 
 logging.basicConfig(level=logging.INFO)
+# Telegram HTTP request URLs contain the bot API token; never emit them at INFO level.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("doremon")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
