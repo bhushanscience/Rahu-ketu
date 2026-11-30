@@ -846,14 +846,18 @@ async def run_accept(bot, oid):
         await notify_admins(bot, f"⚠️ Order #{oid} queue me add nahi hua: {e}")
 
 
-async def process_mst_job(bot, job, worker_id):
+async def process_mst_job(bot, job, worker_id, reserved_client=None):
     oid = int(job["order_id"])
     o = await order(oid)
     if not o or o["status"] != "processing":
         await queue.fail_job(db, job["id"], worker_id, "Order missing or no longer processing")
+        if reserved_client is not None:
+            await mst.release_reserved_account(reserved_client)
         return
     try:
-        info = await mst.start_order(str(oid), o["cart_link"], o["addr_link"])
+        info = await mst.start_order(
+            str(oid), o["cart_link"], o["addr_link"], reserved_client=reserved_client)
+        reserved_client = None  # active MstSession now owns the account lease
         price = None
         if info.get("amount"):
             try:
@@ -915,6 +919,8 @@ async def process_mst_job(bot, job, worker_id):
         await queue.complete_job(db, job["id"], worker_id)
         await notify_admins(bot, f"✅ Order #{oid}: QR customer ko bhej diya. Swiggy ₹{num(price)}")
     except Exception as e:
+        if reserved_client is not None:
+            await mst.release_reserved_account(reserved_client)
         log.exception("MST queue job failed for order %s", oid)
         # Do not blindly retry after MST may have created an order/QR: that could duplicate it.
         await queue.fail_job(db, job["id"], worker_id, str(e))
@@ -923,23 +929,34 @@ async def process_mst_job(bot, job, worker_id):
 
 
 async def mst_queue_worker(bot, worker_id):
-    """One polling worker per configured MST account; DB claims are cross-process safe."""
+    """Reserve a real MST account before claiming a durable job."""
     while True:
+        reserved_client = None
         try:
             if not FEATURES["mst_enabled"]:
                 await asyncio.sleep(3)
                 continue
-            if mst.session_pool_status().get("available_accounts", 0) < 1:
-                await asyncio.sleep(3)
+            try:
+                reserved_client = await mst.reserve_account(wait_free=0)
+            except mst.MstError:
+                await asyncio.sleep(2)
                 continue
             job = await queue.claim_job(db, worker_id, lease_seconds=1200)
             if job:
-                await process_mst_job(bot, job, worker_id)
+                client = reserved_client
+                reserved_client = None
+                await process_mst_job(bot, job, worker_id, client)
             else:
+                await mst.release_reserved_account(reserved_client)
+                reserved_client = None
                 await asyncio.sleep(2)
         except asyncio.CancelledError:
+            if reserved_client is not None:
+                await mst.release_reserved_account(reserved_client)
             raise
         except Exception:
+            if reserved_client is not None:
+                await mst.release_reserved_account(reserved_client)
             log.exception("MST queue worker %s failed", worker_id)
             await asyncio.sleep(5)
 
@@ -947,11 +964,10 @@ async def mst_queue_worker(bot, worker_id):
 async def start_mst_queue_workers(bot):
     status = mst.session_pool_status()
     configured = int(status.get("configured_accounts", 0))
-    available = int(status.get("available_accounts", 0))
     cap = MST_MAX_CONCURRENCY if MST_MAX_CONCURRENCY > 0 else configured
-    count = min(configured, available, cap)
+    count = min(configured, cap)
     if count < 1:
-        log.warning("MST sessions are not ready; queue remains durable and workers are not started")
+        log.warning("MST sessions are not configured; queue remains durable and workers are not started")
         return
     await queue.recover_expired_jobs(db, lease_seconds=1200)
     for index in range(count):
