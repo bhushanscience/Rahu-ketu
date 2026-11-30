@@ -267,11 +267,9 @@ class MstSession:
     async def cancel(self):
         target = next((m for m in reversed(self.recent_messages)
                        if not getattr(m, "out", False) and _find_button(m, BTN_CANCEL)), None)
-        if target:
-            try:
-                await self._click(target, BTN_CANCEL)
-            except Exception:
-                log.exception("MST cancel button click failed")
+        if not target:
+            raise MstError("MST cancel button unavailable; external order state is uncertain")
+        await self._click(target, BTN_CANCEL)
 
 
 # ---------------- account pool + public functions ----------------
