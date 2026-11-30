@@ -112,7 +112,7 @@ ACTION = {
     "💬 Support": "support", "ℹ️ Help": "help",
 }
 STATUS = {
-    "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
+    "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_mst_approval": "🛂 MST Approval", "awaiting_payment": "💳 Payment",
     "active": "🟢 Active", "completed": "✅ Completed", "rejected": "❌ Rejected",
 }
 
@@ -152,8 +152,9 @@ def card(o):
         f"👤 {o['user_id']}\n"
         f"📍 {o['addr_link']}\n"
         f"🛒 {o['cart_link']}\n"
-        f"🔢 Qty: {o['qty']}   ⭐ Priority: {o['priority']}\n"
-        f"💰 Price: ₹{num(o['price'])} | Palace charge: ₹{num(o['charge'])}\n"
+        f"⭐ Priority: {o['priority']}\n"
+        f"💰 MST amount: ₹{num(o['price'])}\n"
+        f"📷 Screenshot: {'received' if o['screenshot_file_id'] else 'missing'}\n"
         f"🚚 {o['track'] or '-'}\n"
         f"📝 {o['note'] or '-'}\n"
         f"🕒 {when(o['created_at'])}"
@@ -167,7 +168,11 @@ def admin_kb(o):
         return Btn(t, callback_data=":".join(["a", a, str(i), *map(str, x)]))
     rows = []
     if o["status"] == "new":
-        rows += [[b("✅ Accept", "acc"), b("❌ Reject", "rej")], [b("💰 Set Charge", "chg")]]
+        rows += [[b("✅ Accept", "acc"), b("❌ Reject", "rej")]]
+        if FEATURES["feature_palace_charge"]:
+            rows.append([b("💰 Set Charge", "chg")])
+    elif o["status"] == "awaiting_mst_approval":
+        rows += [[b("✅ Approve MST QR", "mstapprove"), b("❌ Reject MST QR", "mstreject")]]
     elif o["status"] in ("awaiting_payment", "active"):
         rows.append([b("❌ Reject", "rej")])
     rows += [
@@ -181,8 +186,10 @@ def admin_kb(o):
 
 
 def pay_kb(oid):
-    return Mk([[Btn("✅ Paid", callback_data=f"u:paid:{oid}"), Btn("🔄 New QR", callback_data=f"u:newqr:{oid}")],
-               [Btn("❌ Cancel order", callback_data=f"u:cancel:{oid}")]])
+    row = [Btn("✅ Paid", callback_data=f"u:paid:{oid}")]
+    if FEATURES["feature_customer_regenerate_qr"]:
+        row.append(Btn("🔄 New QR", callback_data=f"u:newqr:{oid}"))
+    return Mk([row, [Btn("❌ Cancel order", callback_data=f"u:cancel:{oid}")]])
 
 
 async def order(oid):
@@ -396,6 +403,15 @@ async def notify_admins(bot, text, kb=None):
             await bot.send_message(a, text, reply_markup=kb, disable_web_page_preview=True)
         except Exception:
             log.warning("admin %s ko message nahi gaya", a)
+
+async def notify_admin_order(bot, o):
+    photo_id = o["screenshot_file_id"]
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_photo(admin_id, photo_id, caption=card(o), reply_markup=admin_kb(o))
+        except Exception:
+            log.exception("Could not deliver order screenshot to admin %s", admin_id)
+
 
 
 async def refresh(q, oid):
