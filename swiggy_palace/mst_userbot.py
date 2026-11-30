@@ -252,6 +252,8 @@ _starting = set()
 _order_locks = {}
 _blocked_accounts = set()
 _clients_by_account = {}
+_available_account_ids = set()
+_leased_account_ids = set()
 
 
 def _order_lock(order_key):
@@ -279,6 +281,7 @@ async def init(blocked_accounts=None):
             raise RuntimeError("SESSION_STRINGS khali hai (private environment variable me set karo)")
         q = asyncio.Queue()
         connected = []
+        seen_accounts = set()
         try:
             for index, session_string in enumerate(SESSION_STRINGS, start=1):
                 client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
@@ -288,9 +291,15 @@ async def init(blocked_accounts=None):
                 connected.append(client)
                 me = await client.get_me()
                 client._mst_account_id = f"tg-{me.id}"
+                if client._mst_account_id in seen_accounts:
+                    raise RuntimeError(
+                        f"Same Telegram account multiple SESSION_STRINGS me configured hai: {client._mst_account_id}"
+                    )
+                seen_accounts.add(client._mst_account_id)
                 _clients_by_account[client._mst_account_id] = client
                 if client._mst_account_id not in _blocked_accounts:
                     q.put_nowait(client)
+                    _available_account_ids.add(client._mst_account_id)
                 else:
                     log.warning("MST account %s is paused; not adding it to pool", client._mst_account_id)
         except Exception:
@@ -299,32 +308,39 @@ async def init(blocked_accounts=None):
                     await client.disconnect()
                 except Exception:
                     log.exception("Failed to disconnect partially initialized session")
+            _clients_by_account.clear()
+            _available_account_ids.clear()
             raise
         _pool = q
         log.info("MST session pool ready: %d authorized account(s)", q.qsize())
 
 
 async def _return_client(client):
-    """Return a healthy client to the pool; never requeue a dead/unauthorized one."""
+    """Return a healthy client once; blocked, leased or unauthorized accounts stay out."""
     if client is None or _pool is None:
         return
-    if str(getattr(client, "_mst_account_id", "")) in _blocked_accounts:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-        return
+    account_id = str(getattr(client, "_mst_account_id", ""))
     try:
         if not client.is_connected():
             await client.connect()
-        if await client.is_user_authorized():
-            async with _pool_lock:
-                _pool.put_nowait(client)
-            return
-        log.error("MST account became unauthorized; keeping it out of the pool")
-        await client.disconnect()
+        authorized = await client.is_user_authorized()
     except Exception:
-        log.exception("MST account could not be recovered; keeping it out of the pool")
+        authorized = False
+        log.exception("MST account %s could not be recovered", account_id)
+    async with _pool_lock:
+        _leased_account_ids.discard(account_id)
+        if not authorized or account_id in _blocked_accounts:
+            should_disconnect = True
+        elif account_id in _available_account_ids:
+            # Idempotent return: never insert the same Telegram client twice.
+            should_disconnect = False
+        else:
+            _pool.put_nowait(client)
+            _available_account_ids.add(account_id)
+            should_disconnect = False
+    if should_disconnect:
+        if not authorized:
+            log.error("MST account %s became unauthorized; keeping it out of the pool", account_id)
         try:
             await client.disconnect()
         except Exception:
@@ -342,6 +358,34 @@ async def _release(order_key):
         log.info("Released MST session for order %s", key)
 
 
+async def _take_client(wait_free):
+    """Take one account and atomically mark it leased, respecting concurrent pauses."""
+    deadline = time.monotonic() + max(0, wait_free)
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        try:
+            client = await asyncio.wait_for(_pool.get(), remaining)
+        except asyncio.TimeoutError:
+            raise MstError("Saare userbot accounts busy hain; order persistent queue me wait kare")
+        account_id = str(getattr(client, "_mst_account_id", ""))
+        async with _pool_lock:
+            _available_account_ids.discard(account_id)
+            if account_id in _blocked_accounts:
+                blocked = True
+            else:
+                _leased_account_ids.add(account_id)
+                blocked = False
+        if blocked:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                raise MstError("MST account paused hai; available account ka wait timeout ho gaya")
+            continue
+        return client
+
+
 async def start_order(order_key, group_link, address_link, wait_free=60):
     key = str(order_key)
     await init()
@@ -353,10 +397,7 @@ async def start_order(order_key, group_link, address_link, wait_free=60):
         _starting.add(key)
     client = None
     try:
-        try:
-            client = await asyncio.wait_for(_pool.get(), max(0, wait_free))
-        except asyncio.TimeoutError:
-            raise MstError("Saare userbot accounts busy hain; order persistent queue me wait kare")
+        client = await _take_client(wait_free)
         if not client.is_connected():
             await client.connect()
         if not await client.is_user_authorized():
@@ -425,43 +466,58 @@ async def cancel_order(order_key):
 
 
 async def block_account(account_id):
-    """Remove a paused account from the available pool; active work is released safely later."""
+    """Atomically pause an account and remove it from the available pool."""
     account_id = str(account_id)
-    _blocked_accounts.add(account_id)
-    if _pool is not None:
-        keep = []
-        while True:
-            try:
-                client = _pool.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if str(getattr(client, "_mst_account_id", "")) == account_id:
+    to_disconnect = []
+    async with _pool_lock:
+        _blocked_accounts.add(account_id)
+        if _pool is not None:
+            keep = []
+            while True:
                 try:
-                    await client.disconnect()
-                except Exception:
-                    pass
-            else:
-                keep.append(client)
-        for client in keep:
-            _pool.put_nowait(client)
+                    client = _pool.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                cid = str(getattr(client, "_mst_account_id", ""))
+                if cid == account_id:
+                    _available_account_ids.discard(cid)
+                    to_disconnect.append(client)
+                else:
+                    keep.append(client)
+            for client in keep:
+                _pool.put_nowait(client)
+    for client in to_disconnect:
+        try:
+            await client.disconnect()
+        except Exception:
+            log.exception("Could not disconnect paused MST account %s", account_id)
 
 
 async def unblock_account(account_id):
-    """Reconnect and return an administratively unpaused account to the pool."""
+    """Reconnect and return an administratively unpaused account exactly once."""
     account_id = str(account_id)
-    if any(str(getattr(s.c, "_mst_account_id", "")) == account_id for s in _active.values()):
-        raise MstError("Account par active MST order hai; order settle/cancel hone ke baad unpause karein")
-    client = _clients_by_account.get(account_id)
-    if client is None:
-        raise MstError("Account runtime me nahi mila; service restart ke baad retry karein")
-    _blocked_accounts.discard(account_id)
+    async with _pool_lock:
+        if account_id in _leased_account_ids or any(
+            str(getattr(s.c, "_mst_account_id", "")) == account_id for s in _active.values()
+        ):
+            raise MstError("Account par active MST order hai; order settle/cancel hone ke baad unpause karein")
+        if account_id in _available_account_ids:
+            _blocked_accounts.discard(account_id)
+            return
+        client = _clients_by_account.get(account_id)
+        if client is None:
+            raise MstError("Account runtime me nahi mila; service restart ke baad retry karein")
     if not client.is_connected():
         await client.connect()
     if not await client.is_user_authorized():
-        _blocked_accounts.add(account_id)
         raise MstError("Telegram account authorized nahi hai")
     async with _pool_lock:
-        _pool.put_nowait(client)
+        if account_id in _leased_account_ids:
+            raise MstError("Account par naya MST order start ho gaya; baad me retry karein")
+        if account_id not in _available_account_ids:
+            _blocked_accounts.discard(account_id)
+            _pool.put_nowait(client)
+            _available_account_ids.add(account_id)
 
 
 def session_pool_status():
