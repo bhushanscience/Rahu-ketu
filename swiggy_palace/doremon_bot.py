@@ -814,6 +814,9 @@ async def mst_queue_worker(bot, worker_id):
     """One polling worker per configured MST account; DB claims are cross-process safe."""
     while True:
         try:
+            if not FEATURES["mst_enabled"]:
+                await asyncio.sleep(3)
+                continue
             if mst.session_pool_status().get("available_accounts", 0) < 1:
                 await asyncio.sleep(3)
                 continue
@@ -978,12 +981,31 @@ async def panel_kb():
         [B("📢 Broadcast", "p:bcast"), B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
         [B("ℹ️ Help text", "p:setting:help"), B("📤 Export CSV", "p:csv")],
+        [B(f"Doremon: {'ON' if FEATURES['doremon_enabled'] else 'OFF'}", "p:toggle:doremon_enabled"),
+         B(f"MST: {'ON' if FEATURES['mst_enabled'] else 'OFF'}", "p:toggle:mst_enabled")],
+        [B(f"MST Mode: {FEATURES['mst_mode'].title()}", "p:mode")],
+        [B(f"Palace Charge: {'ON' if FEATURES['feature_palace_charge'] else 'OFF'}", "p:toggle:feature_palace_charge"),
+         B(f"Negotiation: {'ON' if FEATURES['feature_negotiation'] else 'OFF'}", "p:toggle:feature_negotiation")],
+        [B(f"Customer New QR: {'ON' if FEATURES['feature_customer_regenerate_qr'] else 'OFF'}", "p:toggle:feature_customer_regenerate_qr")],
     ])
 
 
 async def panel_cb(q, ctx, p):
     act = p[1]
     aid = q.from_user.id
+    if act == "toggle":
+        key = p[2]
+        if key not in FEATURES or key == "mst_mode":
+            return await q.message.reply_text("Unknown setting.")
+        FEATURES[key] = not FEATURES[key]
+        await put_setting(key, str(FEATURES[key]).lower())
+        await q.message.reply_text(f"✅ {key} = {'ON' if FEATURES[key] else 'OFF'}")
+        return await q.message.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
+    if act == "mode":
+        FEATURES["mst_mode"] = "manual" if FEATURES["mst_mode"] == "automatic" else "automatic"
+        await put_setting("mst_mode", FEATURES["mst_mode"])
+        await q.message.reply_text(f"✅ MST mode: {FEATURES['mst_mode'].title()}")
+        return await q.message.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
     if act == "list":
         sts = ["awaiting_payment", "processing"] if p[2] == "awaiting_payment" else [p[2]]
         rows = await db.fetch("SELECT id,user_id,priority FROM dm_orders WHERE status=ANY($1) ORDER BY priority DESC, id DESC LIMIT 20", sts)
@@ -1107,6 +1129,14 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
     await db.execute(SCHEMA)
+    saved_settings = {r["key"]: r["value"] for r in await db.fetch("SELECT key,value FROM dm_settings")}
+    for key, default in FEATURES.items():
+        if key not in saved_settings:
+            await put_setting(key, str(default).lower())
+        elif key == "mst_mode":
+            FEATURES[key] = saved_settings[key] if saved_settings[key] in ("automatic", "manual") else default
+        else:
+            FEATURES[key] = str(saved_settings[key]).lower() in ("1", "true", "on", "yes")
     # Expired MST temporary bans are cleared before session-pool initialization.
     await db.execute(
         """UPDATE dm_mst_account_qr_guard
