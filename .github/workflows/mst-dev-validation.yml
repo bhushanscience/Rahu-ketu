@@ -1,0 +1,42 @@
+name: MST development validation
+
+on:
+  push:
+    branches:
+      - userbot-engine-hardening-2026-11-30
+    paths:
+      - "swiggy_palace/**"
+      - ".github/workflows/mst-dev-validation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: swiggy_palace
+    steps:
+      - name: Checkout development branch
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: swiggy_palace/requirements.txt
+      - name: Install runtime dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Compile all Python modules
+        run: python -m compileall -q .
+      - name: Import-check bot modules with dummy configuration
+        env:
+          BOT_TOKEN: "000000000:development-validation-placeholder"
+          DATABASE_URL: "postgresql://validation:validation@127.0.0.1:5432/validation"
+          API_ID: "1"
+          API_HASH: "development-validation-placeholder"
+          SESSION_STRINGS: ""
+        run: python -c "import doremon_bot, mst_userbot, mst_queue; print('Import checks passed')"
