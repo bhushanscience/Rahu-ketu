@@ -56,6 +56,10 @@ CREATE TABLE IF NOT EXISTS dm_events(id SERIAL PRIMARY KEY, order_id INT, ts TIM
 CREATE TABLE IF NOT EXISTS dm_tickets(id SERIAL PRIMARY KEY, user_id BIGINT, status TEXT DEFAULT 'open', created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_reviews(user_id BIGINT PRIMARY KEY, stars INT, ts TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS dm_mst_tasks(
+ order_id INT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'queued', attempts INT NOT NULL DEFAULT 0,
+ last_error TEXT, started_at TIMESTAMPTZ, updated_at TIMESTAMPTZ DEFAULT now()
+);
 """
 
 MENU = [
@@ -436,6 +440,9 @@ async def admin_cb(q, ctx, p):
             return await q.message.reply_text("Ye order ab 'new' nahi hai.")
         await event(oid, f"Accepted by {aid}")
         await refresh(q, oid)
+        await db.execute("""INSERT INTO dm_mst_tasks(order_id,status,updated_at)
+            VALUES($1,'queued',now()) ON CONFLICT(order_id) DO UPDATE
+            SET status='queued', last_error=NULL, updated_at=now()""", oid)
         spawn(run_accept(bot, oid))
     elif act == "rej":
         await finish_reject(bot, oid, "Admin ne reject kiya")
@@ -519,9 +526,16 @@ async def finish_reject(bot, oid, reason):
 
 async def run_accept(bot, oid):
     o = await order(oid)
+    if not o:
+        return
+    await db.execute("""INSERT INTO dm_mst_tasks(order_id,status,attempts,started_at,updated_at)
+        VALUES($1,'running',1,now(),now())
+        ON CONFLICT(order_id) DO UPDATE SET status='running',
+        attempts=dm_mst_tasks.attempts+1, last_error=NULL, started_at=now(), updated_at=now()""", oid)
     try:
         info = await mst.start_order(str(oid), o["cart_link"], o["addr_link"])
     except Exception as e:
+        await db.execute("UPDATE dm_mst_tasks SET status='failed', last_error=$2, updated_at=now() WHERE order_id=$1", oid, str(e)[:1000])
         await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1", oid)
         await event(oid, f"MST error: {e}")
         return await notify_admins(bot, f"⚠️ Order #{oid} MST error:\n{e}\n\nOrder wapas 'new' me hai, dubara Accept karo.")
@@ -531,6 +545,7 @@ async def run_accept(bot, oid):
             price = float(info["amount"].replace(",", ""))
         except ValueError:
             pass
+    await db.execute("UPDATE dm_mst_tasks SET status='waiting_payment', last_error=NULL, updated_at=now() WHERE order_id=$1", oid)
     await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1", oid, price, info.get("order_id"))
     await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
     charge = o["charge"] or 0
@@ -556,6 +571,7 @@ async def run_verify(bot, oid):
         return await notify_admins(bot, f"⚠️ Order #{oid} verify error: {e}")
     VERIFYING.discard(oid)
     if res.get("ok"):
+        await db.execute("UPDATE dm_mst_tasks SET status='completed', updated_at=now() WHERE order_id=$1", oid)
         await db.execute("UPDATE dm_orders SET status='active', track=$2, activated_at=now() WHERE id=$1", oid, res.get("tracking_link"))
         await event(oid, "Payment verified, tracking mila")
         extra = f"\n\n💝 Palace charge ₹{num(o['charge'])} bhi pay karna na bhoolo." if (o["charge"] or 0) > 0 else ""
@@ -634,7 +650,8 @@ async def panel_kb():
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
-        [B("📢 Broadcast", "p:bcast"), B("🎁 Offer", "p:setting:offer")],
+        [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
+        [B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
         [B("ℹ️ Help text", "p:setting:help"), B("📤 Export CSV", "p:csv")],
     ])
@@ -643,6 +660,44 @@ async def panel_kb():
 async def panel_cb(q, ctx, p):
     act = p[1]
     aid = q.from_user.id
+    if act == "mst":
+        rows = await db.fetch("""SELECT t.order_id,t.status,t.attempts,t.last_error,t.updated_at,
+            o.user_id FROM dm_mst_tasks t LEFT JOIN dm_orders o ON o.id=t.order_id
+            ORDER BY t.updated_at DESC LIMIT 15""")
+        counts = await db.fetch("SELECT status,COUNT(*) n FROM dm_mst_tasks GROUP BY status")
+        summary = {r["status"]: r["n"] for r in counts}
+        msg = ("🤖 MST USERBOT CONTROL\n"
+               f"⏳ Queued: {summary.get('queued',0)} | ⚙️ Running: {summary.get('running',0)}\n"
+               f"💳 Waiting payment: {summary.get('waiting_payment',0)}\n"
+               f"✅ Completed: {summary.get('completed',0)} | ❌ Failed: {summary.get('failed',0)}\n\n")
+        if not rows:
+            return await q.message.reply_text(msg + "Abhi koi MST task record nahi hai.")
+        buttons = []
+        for r in rows:
+            buttons.append([Btn(f"#{r['order_id']} · {r['status']} · try {r['attempts']}", callback_data=f"p:mstopen:{r['order_id']}")])
+        return await q.message.reply_text(msg + "Recent tasks:", reply_markup=Mk(buttons))
+    if act == "mstopen":
+        oid = int(p[2])
+        t = await db.fetchrow("SELECT * FROM dm_mst_tasks WHERE order_id=$1", oid)
+        o = await order(oid)
+        if not t or not o:
+            return await q.message.reply_text("Task/order record nahi mila.")
+        out = (f"🤖 MST Task · Order #{oid}\nStatus: {t['status']}\nAttempts: {t['attempts']}\n"
+               f"Updated: {when(t['updated_at'])}\nLast error: {(t['last_error'] or '-')[:700]}\n\n" + card(o))
+        kb = Mk([[Btn("🔁 Retry MST", callback_data=f"p:mretry:{oid}")]]) if t["status"] == "failed" and o["status"] == "new" else None
+        return await q.message.reply_text(out, reply_markup=kb, disable_web_page_preview=True)
+    if act == "mretry":
+        oid = int(p[2])
+        t = await db.fetchrow("SELECT status FROM dm_mst_tasks WHERE order_id=$1", oid)
+        if not t or t["status"] != "failed":
+            return await q.message.reply_text("Sirf failed MST task retry ho sakta hai.")
+        r = await db.fetchrow("UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='new' RETURNING id", oid)
+        if not r:
+            return await q.message.reply_text("Order retry ke liye 'new' status me nahi hai.")
+        await db.execute("UPDATE dm_mst_tasks SET status='queued',last_error=NULL,updated_at=now() WHERE order_id=$1", oid)
+        await event(oid, f"MST retry requested by admin {aid}")
+        spawn(run_accept(ctx.bot, oid))
+        return await q.message.reply_text(f"🔁 Order #{oid} MST retry queue me daal diya.")
     if act == "list":
         sts = ["awaiting_payment", "processing"] if p[2] == "awaiting_payment" else [p[2]]
         rows = await db.fetch("SELECT id,user_id,priority FROM dm_orders WHERE status=ANY($1) ORDER BY priority DESC, id DESC LIMIT 20", sts)
