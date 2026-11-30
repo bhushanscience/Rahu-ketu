@@ -104,6 +104,7 @@ class MstSession:
         self.recent_messages = []
         self.last_text = ""
         self.created_at = datetime.now(timezone.utc)
+        self.min_message_id = 0
         self._new_handler = self._capture
         self._edit_handler = self._capture
         client.add_event_handler(self._new_handler, events.NewMessage(from_users=MST_BOT))
@@ -111,7 +112,7 @@ class MstSession:
 
     async def _capture(self, event):
         msg = event.message
-        if not msg:
+        if not msg or int(getattr(msg, "id", 0) or 0) < self.min_message_id:
             return
         stamp = getattr(msg, "edit_date", None) or getattr(msg, "date", None)
         if stamp and stamp < self.created_at - timedelta(seconds=3):
@@ -182,7 +183,8 @@ class MstSession:
                 "upi_intent": upi.group(0) if upi else None, "qr_message_id": m.id}
 
     async def create(self, group_link, address_link):
-        await self.c.send_message(MST_BOT, "/start")
+        start_message = await self.c.send_message(MST_BOT, "/start")
+        self.min_message_id = int(start_message.id) + 1
         m = await self._wait(button=BTN_ORDER_DIRECT)
         m = await self._click_and_wait(m, BTN_ORDER_DIRECT, button=BTN_OFFER)
         m = await self._click_and_wait(m, BTN_OFFER, button=BTN_START)
@@ -539,6 +541,7 @@ async def restore_order(order_key, account_id, qr_message_id):
         if not message or not message.photo or not _find_button(message, BTN_VERIFY):
             raise MstError(f"Saved MST QR message {qr_message_id} is unavailable or no longer verifiable")
         session.qr_msg_id = int(qr_message_id)
+        session.min_message_id = int(qr_message_id)
         session.qr_message = message
         session.recent_messages.append(message)
         _active[key] = session
