@@ -950,8 +950,10 @@ async def run_verify(bot, oid):
                 await bot.send_message(o["user_id"], "⛔ 3 unpaid QR attempts ho gaye. Temporary ban active hai; repeat violations par duration double hoti hai.")
                 return await notify_admins(bot, f"⛔ Customer {o['user_id']} temporary banned after 3 unpaid QR sessions.")
             await bot.send_message(o["user_id"], f"⚠️ Unpaid QR warning {result['unpaid_count']}/3.")
-        return await bot.send_message(o["user_id"], "⏰ MST ne QR expired confirm kiya. Ab New QR request kar sakte hain.",
-                                      reply_markup=Mk([[Btn("🔄 New QR", callback_data=f"u:newqr:{oid}")]]))
+        if FEATURES["feature_customer_regenerate_qr"]:
+            return await bot.send_message(o["user_id"], "⏰ MST ne QR expired confirm kiya. Ab New QR request kar sakte hain.",
+                                          reply_markup=Mk([[Btn("🔄 New QR", callback_data=f"u:newqr:{oid}")]]))
+        return await bot.send_message(o["user_id"], "⏰ MST ne QR expired confirm kiya. Admin ko manual review ke liye notify kar diya gaya hai.")
     await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')", oid)
     await bot.send_message(o["user_id"], "⚠️ MST se payment status clear nahi mila. Duplicate order se bachne ke liye naya QR disabled hai. Support se contact karein.")
     await notify_admins(bot, f"⚠️ Order #{oid}: unexpected MST verification response; payment quarantined for manual review: {res.get('text', '')[:200]}")
@@ -1001,6 +1003,8 @@ async def user_cb(q, ctx, p):
         await q.message.reply_text("⏳ Payment verify ho raha hai (5 min tak lag sakta hai)...")
         spawn(run_verify(bot, oid))
     elif act == "newqr":
+        if not FEATURES["feature_customer_regenerate_qr"]:
+            return await q.message.reply_text("New QR option admin ne OFF rakha hai.")
         if o["status"] != "awaiting_payment":
             return await q.message.reply_text("Order payment stage me nahi hai.")
         banned = await customer_ban_until(uid)
@@ -1156,6 +1160,12 @@ async def cmd_mst_unpause(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Unpause nahi hua: {e}")
 
 
+async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return await update.message.reply_text("Sirf admin ke liye.")
+    await update.message.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
+
+
 async def cmd_order(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS or not ctx.args or not ctx.args[0].isdigit():
         return
@@ -1212,6 +1222,7 @@ async def main():
     await queue.init_queue(db)
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("o", cmd_order))
     app.add_handler(CommandHandler("unban", cmd_unban))
     app.add_handler(CommandHandler("bans", cmd_bans))
