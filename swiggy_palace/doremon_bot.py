@@ -644,7 +644,10 @@ async def admin_input(update, ctx, pend, t):
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
+    media_file_id = m.photo[-1].file_id if m.photo else (m.document.file_id if m.document else None)
     if uid in ADMIN_IDS and ADMIN_PENDING.get(uid, ("",))[0] == "qr":
+        if not m.photo:
+            return await m.reply_text("Palace QR ko photo ke roop me bhejo.")
         ADMIN_PENDING.pop(uid)
         await put_setting("palace_qr", m.photo[-1].file_id)
         await m.reply_text("✅ Palace QR save ho gaya.")
@@ -664,7 +667,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         o = await db.fetchrow(
             "INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,screenshot_file_id) VALUES($1,$2,$3,1,$4) RETURNING *",
-            uid, st["cart"], st["addr"], m.photo[-1].file_id)
+            uid, st["cart"], st["addr"], media_file_id)
         await event(o["id"], "Cart, address aur screenshot receive hua")
         await notify_admin_order(ctx.bot, o)
         await m.reply_text(f"✅ Order #{o['id']} submit ho gaya. Admin review/accept karega.", reply_markup=KB)
@@ -1359,7 +1362,7 @@ async def main():
     app.add_handler(CommandHandler("mstpause", cmd_mst_pause))
     app.add_handler(CommandHandler("mstunpause", cmd_mst_unpause))
     app.add_handler(CallbackQueryHandler(cb))
-    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     web_app = web.Application()
