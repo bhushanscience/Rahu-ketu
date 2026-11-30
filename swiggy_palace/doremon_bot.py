@@ -254,9 +254,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
     t = (m.text or "").strip()
-    if uid in ADMIN_IDS:
+    if uid in ADMIN_IDS and uid not in ADMIN_PENDING and uid not in STATE:
         low = t.lower()
-        if low in ("central", "central system", "summary", "sabhi groups", "groups summary", "group summary"):
+        if low in ("central", "central system", "summary", "all summary", "sabhi bots ka status batao", "sabhi ka summary"):
+            return await central_command(update, type("Ctx", (), {"args": ["all"]})())
+        if low in ("sabhi groups", "groups summary", "group summary"):
             return await central_command(update, type("Ctx", (), {"args": ["groups"]})())
         if low in ("channels summary", "channel summary", "sabhi channels"):
             return await central_command(update, type("Ctx", (), {"args": ["channels"]})())
@@ -665,7 +667,7 @@ async def user_cb(q, ctx, p):
 async def central_menu_text(kind="groups"):
     data = await mst.central_snapshot(limit=80)
     labels = {"groups": "👥 Groups", "channels": "📢 Channels", "bots": "🤖 Bots"}
-    items = data.get(kind, [])
+    items = data.get(kind, []) if kind in data else []
     lines = [f"🧠 CENTRAL SYSTEM · {labels.get(kind, kind)}",
              f"Groups: {len(data['groups'])} | Channels: {len(data['channels'])} | Bots: {len(data['bots'])}", ""]
     if not items:
@@ -719,7 +721,7 @@ async def panel_cb(q, ctx, p):
     act = p[1]
     aid = q.from_user.id
     if act == "central":
-        kind = p[2] if len(p) > 2 and p[2] in ("groups", "channels", "bots") else "groups"
+        kind = p[2] if len(p) > 2 and p[2] in ("all", "groups", "channels", "bots") else "all"
         try:
             text, kb = await central_menu_text(kind)
             return await q.message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
