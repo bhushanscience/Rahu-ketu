@@ -1125,7 +1125,8 @@ async def panel_kb():
     return Mk([
         [B(f"🆕 New ({c.get('new', 0)})", "p:list:new"), B(f"⏳ Pending ({pend})", "p:list:awaiting_payment")],
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
-        [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
+        [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"),
+         B(f"⚠️ Review ({c.get('review', 0)})", "p:list:review"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
         [B("📢 Broadcast", "p:bcast"), B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
@@ -1186,6 +1187,7 @@ async def panel_cb(q, ctx, p):
             f"Paused accounts: {paused}\n"
             f"Active order IDs: {active}\n\n"
             f"Queue: queued {qstate['queued']} | running {qstate['running']} | done {qstate['done']} | failed {qstate['failed']}\n"
+            "Auto-retry: disabled for uncertain MST outcomes (duplicate-order protection)\n"
             "Account controls: /mstpause tg-ACCOUNT_ID and /mstunpause tg-ACCOUNT_ID"
         )
     if act == "list":
