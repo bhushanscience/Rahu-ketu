@@ -67,6 +67,19 @@ class AccountPoolTests(unittest.IsolatedAsyncioTestCase):
             await mst.unblock_account("tg-123")
         self.assertEqual(mst._pool.qsize(), 0)
 
+    async def test_reserve_account_leases_exactly_one_pool_slot_and_release_returns_it(self):
+        mst._pool.put_nowait(self.client)
+        mst._available_account_ids.add("tg-123")
+        reserved = await mst.reserve_account(wait_free=0)
+        self.assertIs(reserved, self.client)
+        self.assertEqual(mst._leased_account_ids, {"tg-123"})
+        with self.assertRaises(mst.MstError):
+            await mst.reserve_account(wait_free=0)
+        await mst.release_reserved_account(reserved)
+        self.assertEqual(mst._pool.qsize(), 1)
+        self.assertEqual(mst._available_account_ids, {"tg-123"})
+        self.assertEqual(mst._leased_account_ids, set())
+
 
 class EventOnlyClient:
     def __init__(self):
