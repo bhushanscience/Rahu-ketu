@@ -189,6 +189,8 @@ def admin_kb(o):
         rows += [[b("✅ Approve MST QR", "mstapprove"), b("❌ Reject MST QR", "mstreject")]]
     elif o["status"] in ("awaiting_payment", "active"):
         rows.append([b("❌ Reject", "rej")])
+    elif o["status"] == "review":
+        rows.append([b("🛑 Cancel MST order", "rej")])
     rows += [
         [b("📝 Note", "note"), b("💬 Message user", "msg")],
         [b("🔼 Priority", "pri"), b("📜 History", "his")],
