@@ -130,7 +130,8 @@ class MstSession:
     async def _last_bot_text(self):
         return self.last_text or ""
 
-    async def _wait(self, text_has=None, button=None, photo=False, timeout=STEP_TIMEOUT):
+    async def _wait(self, text_has=None, button=None, photo=False, timeout=None):
+        timeout = STEP_TIMEOUT if timeout is None else timeout
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
