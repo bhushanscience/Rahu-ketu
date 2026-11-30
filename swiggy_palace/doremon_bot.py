@@ -1077,6 +1077,9 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("⚠️ Is QR ka status New QR ke liye eligible nahi hai. Support se contact karein.")
         try:
             info = await mst.regenerate_qr(str(oid))
+            await db.execute(
+                "UPDATE dm_orders SET mst_account_id=$2,mst_qr_message_id=$3 WHERE id=$1",
+                oid, info.get("account_id"), info.get("qr_message_id"))
             attempt_id = await register_qr_attempt(oid, uid, info.get("account_id"))
             try:
                 await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 5 minutes me payment karein.", reply_markup=pay_kb(oid))
