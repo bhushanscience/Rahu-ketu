@@ -45,6 +45,8 @@ STATE = {}           # customer ka chalu step
 ADMIN_PENDING = {}   # admin ka agla text kis kaam ke liye hai
 TASKS = set()
 VERIFYING = set()
+EXPIRY_CHECKING = set()
+QR_PAYMENT_SECONDS = 60
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIMESTAMPTZ DEFAULT now());
@@ -57,6 +59,26 @@ CREATE TABLE IF NOT EXISTS dm_events(id SERIAL PRIMARY KEY, order_id INT, ts TIM
 CREATE TABLE IF NOT EXISTS dm_tickets(id SERIAL PRIMARY KEY, user_id BIGINT, status TEXT DEFAULT 'open', created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_reviews(user_id BIGINT PRIMARY KEY, stars INT, ts TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS dm_payment_attempts(
+ id BIGSERIAL PRIMARY KEY, order_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+ mst_account_id TEXT, status TEXT NOT NULL DEFAULT 'pending'
+   CHECK(status IN ('pending','paid','unpaid','review')),
+ qr_sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ expires_at TIMESTAMPTZ NOT NULL,
+ resolved_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS dm_payment_attempts_due_idx
+ ON dm_payment_attempts(status, expires_at);
+CREATE TABLE IF NOT EXISTS dm_customer_qr_guard(
+ user_id BIGINT PRIMARY KEY, unpaid_count INT NOT NULL DEFAULT 0,
+ ban_count INT NOT NULL DEFAULT 0, banned_until TIMESTAMPTZ,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS dm_mst_account_qr_guard(
+ account_id TEXT PRIMARY KEY, unpaid_count INT NOT NULL DEFAULT 0,
+ is_paused BOOLEAN NOT NULL DEFAULT FALSE, paused_at TIMESTAMPTZ,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 MENU = [
@@ -158,6 +180,101 @@ async def event(oid, text):
 async def setting(key, default=None):
     v = await db.fetchval("SELECT value FROM dm_settings WHERE key=$1", key)
     return v if v is not None else default
+
+
+async def customer_ban_until(uid):
+    return await db.fetchval(
+        "SELECT banned_until FROM dm_customer_qr_guard WHERE user_id=$1 AND banned_until > now()", uid
+    )
+
+
+async def register_qr_attempt(oid, uid, account_id):
+    return await db.fetchval(
+        """INSERT INTO dm_payment_attempts(order_id,user_id,mst_account_id,expires_at)
+           VALUES($1,$2,$3,now()+($4 * interval '1 second')) RETURNING id""",
+        int(oid), int(uid), str(account_id or "unknown"), QR_PAYMENT_SECONDS
+    )
+
+
+async def settle_unpaid_qr(attempt_id):
+    """Atomically count one expired unpaid QR for customer and MST account."""
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            a = await conn.fetchrow(
+                """UPDATE dm_payment_attempts SET status='unpaid',resolved_at=now()
+                   WHERE id=$1 AND status='pending' AND expires_at<=now()
+                   RETURNING user_id,mst_account_id,order_id""", int(attempt_id)
+            )
+            if not a:
+                return None
+            customer = await conn.fetchrow(
+                """INSERT INTO dm_customer_qr_guard(user_id,unpaid_count)
+                   VALUES($1,1) ON CONFLICT(user_id) DO UPDATE
+                   SET unpaid_count=dm_customer_qr_guard.unpaid_count+1,updated_at=now()
+                   RETURNING unpaid_count,ban_count""", a["user_id"]
+            )
+            banned_until = None
+            if customer["unpaid_count"] >= 3:
+                banned_until = await conn.fetchval(
+                    """UPDATE dm_customer_qr_guard
+                       SET unpaid_count=0,ban_count=ban_count+1,
+                           banned_until=now()+make_interval(mins => (15 * power(2,ban_count))::int),
+                           updated_at=now()
+                       WHERE user_id=$1 RETURNING banned_until""", a["user_id"]
+                )
+            account_paused = False
+            account_id = a["mst_account_id"]
+            if account_id and account_id != "unknown":
+                ar = await conn.fetchrow(
+                    """INSERT INTO dm_mst_account_qr_guard(account_id,unpaid_count)
+                       VALUES($1,1) ON CONFLICT(account_id) DO UPDATE
+                       SET unpaid_count=dm_mst_account_qr_guard.unpaid_count+1,updated_at=now()
+                       RETURNING unpaid_count,is_paused""", account_id
+                )
+                if ar["unpaid_count"] >= 3 and not ar["is_paused"]:
+                    await conn.execute(
+                        """UPDATE dm_mst_account_qr_guard SET is_paused=TRUE,paused_at=now(),
+                           updated_at=now() WHERE account_id=$1""", account_id
+                    )
+                    account_paused = True
+            return {"user_id": a["user_id"], "order_id": a["order_id"],
+                    "unpaid_count": customer["unpaid_count"], "banned_until": banned_until,
+                    "account_id": account_id, "account_paused": account_paused}
+
+
+async def qr_expiry_worker(bot):
+    while True:
+        try:
+            rows = await db.fetch(
+                """SELECT id,order_id FROM dm_payment_attempts
+                   WHERE status='pending' AND expires_at<=now()
+                   ORDER BY expires_at LIMIT 50"""
+            )
+            for row in rows:
+                oid = int(row["order_id"])
+                if oid in VERIFYING or oid in EXPIRY_CHECKING:
+                    continue
+                EXPIRY_CHECKING.add(oid)
+                try:
+                    result = await settle_unpaid_qr(row["id"])
+                    if not result:
+                        continue
+                    uid = result["user_id"]
+                    if result["banned_until"]:
+                        await bot.send_message(uid, "⛔ 3 unpaid QR attempts ke karan temporary ban laga hai. 15-minute base duration har repeat violation par double hogi.")
+                    else:
+                        await bot.send_message(uid, f"⚠️ QR payment session expire ho gaya. Unpaid QR warning: {result['unpaid_count']}/3. 3 par temporary ban lagega.")
+                    if result["account_paused"]:
+                        await mst.block_account(result["account_id"])
+                        await notify_admins(bot, f"🚫 MST account {result['account_id']} paused: across orders 3 unpaid QR sessions. Admin review required.")
+                    await notify_admins(bot, f"⚠️ Unpaid QR | User {uid} | Order #{oid} | Customer {result['unpaid_count']}/3 | MST {result['account_id']}")
+                finally:
+                    EXPIRY_CHECKING.discard(oid)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("QR expiry worker error")
+        await asyncio.sleep(5)
 
 
 async def put_setting(key, value):
