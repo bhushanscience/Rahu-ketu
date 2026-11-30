@@ -1199,7 +1199,7 @@ async def panel_cb(q, ctx, p):
         return await q.message.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
     if act == "concurrency":
         ADMIN_PENDING[aid] = ("mst_concurrency",)
-        return await q.message.reply_text("Max parallel MST accounts bhejo (0 = all configured accounts; 1-20 = fixed limit). Change next service restart par apply hoga.")
+        return await q.message.reply_text("Max parallel MST accounts bhejo (0 = all configured accounts; 1-20 = fixed limit). New orders par immediately apply hoga.")
     if act == "timings":
         rows = []
         for key in MST_TIMING_LIMITS:
@@ -1219,7 +1219,10 @@ async def panel_cb(q, ctx, p):
         active = ", ".join(s.get("active_order_keys", [])) or "none"
         return await q.message.reply_text(
             "🩺 MST Status\n"
+            f"Pool initialized: {'yes' if s['initialized'] else 'no'}\n"
             f"Configured accounts: {s['configured_accounts']}\n"
+            f"Max concurrency: {'Auto' if MST_MAX_CONCURRENCY == 0 else MST_MAX_CONCURRENCY}\n"
+            f"Step timeout: {mst.STEP_TIMEOUT}s | Verify: {mst.VERIFY_TIMEOUT}s | Retry interval: {mst.VERIFY_RETRY}s\n"
             f"Available accounts: {s['available_accounts']}\n"
             f"Active orders: {s['active_orders']}\n"
             f"Starting orders: {s['starting_orders']}\n"
