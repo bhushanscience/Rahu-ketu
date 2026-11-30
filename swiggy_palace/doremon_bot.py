@@ -293,6 +293,11 @@ async def verify_expired_qr(bot, attempt_id, oid):
                 uid = outcome["user_id"]
                 if outcome["account_paused"]:
                     await mst.block_account(outcome["account_id"])
+                    # Close the expired unpaid MST order so the account can be safely restored after its ban.
+                    try:
+                        await mst.cancel_order(str(oid))
+                    except Exception:
+                        log.exception("Could not close expired MST order %s during account ban", oid)
                     ban_mins = outcome["account_ban_minutes"]
                     await notify_admins(bot, f"🚫 MST account {outcome['account_id']} temporarily banned for {ban_mins} minutes after 3 confirmed unpaid QR sessions (ban level {outcome['account_ban_count']}). It will be restored automatically.")
                 if outcome["banned_until"]:
