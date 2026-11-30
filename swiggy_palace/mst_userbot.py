@@ -251,11 +251,27 @@ async def init():
     if not SESSION_STRINGS:
         raise RuntimeError("SESSION_STRINGS khali hai (python mst_userbot.py login se banao)")
     q = asyncio.Queue()
-    for s in SESSION_STRINGS:
-        c = TelegramClient(StringSession(s), API_ID, API_HASH)
+    seen_accounts = set()
+    for session_string in SESSION_STRINGS:
+        c = TelegramClient(StringSession(session_string), API_ID, API_HASH)
         await c.connect()
         if not await c.is_user_authorized():
+            await c.disconnect()
             raise RuntimeError("Ek session string valid nahi hai, dubara login karo")
+        me = await c.get_me()
+        if getattr(me, "bot", False):
+            await c.disconnect()
+            raise RuntimeError(
+                "SESSION_STRINGS me bot-auth session mila. MST automation ke liye "
+                "authorized personal Telegram user-account session chahiye; bot token/session nahi."
+            )
+        if me.id in seen_accounts:
+            await c.disconnect()
+            raise RuntimeError(
+                "SESSION_STRINGS me same Telegram account duplicate hai. Har parallel slot ke liye "
+                "alag authorized account session use karo."
+            )
+        seen_accounts.add(me.id)
         q.put_nowait(c)
     _pool = q
 
