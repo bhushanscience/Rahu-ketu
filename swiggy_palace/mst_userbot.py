@@ -216,8 +216,11 @@ class MstSession:
         return info
 
     async def create(self, group_link, address_link):
-        await self.create_bill(group_link, address_link)
-        return await self.generate_qr()
+        bill = await self.create_bill(group_link, address_link)
+        info = await self.generate_qr()
+        if not info.get("order_id"):
+            info["order_id"] = bill.get("order_id")
+        return info
 
     async def regenerate(self):
         target = next((m for m in reversed(self.recent_messages)
