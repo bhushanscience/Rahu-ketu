@@ -50,6 +50,13 @@ FEATURES = {
     "feature_negotiation": False,
     "feature_customer_regenerate_qr": False,
 }
+MST_MAX_CONCURRENCY = 0  # 0 = use all available authorized accounts
+MST_TIMING_LIMITS = {
+    "STEP_TIMEOUT": (10, 120),
+    "VERIFY_TIMEOUT": (60, 900),
+    "VERIFY_RETRY": (15, 120),
+    "HOLD_MAX": (300, 3600),
+}
 
 db: asyncpg.Pool = None
 STATE = {}           # customer ka chalu step
@@ -604,6 +611,29 @@ async def admin_input(update, ctx, pend, t):
     if kind == "setting":
         await put_setting(pend[1], t)
         return await m.reply_text("✅ Save ho gaya.")
+    if kind == "mst_concurrency":
+        global MST_MAX_CONCURRENCY
+        try:
+            value = int(t)
+        except ValueError:
+            return await m.reply_text("0 se 20 ke beech integer bhejo.")
+        if not 0 <= value <= 20:
+            return await m.reply_text("Allowed range 0-20 hai.")
+        MST_MAX_CONCURRENCY = value
+        await put_setting("mst_max_concurrency", str(value))
+        return await m.reply_text(f"✅ MST max concurrency {value or 'Auto'} save ho gaya. Naya worker count next service restart par apply hoga.")
+    if kind == "mst_timeout":
+        key = pend[1]
+        low, high = MST_TIMING_LIMITS[key]
+        try:
+            value = int(t)
+        except ValueError:
+            return await m.reply_text(f"{low}-{high} ke beech integer seconds bhejo.")
+        if not low <= value <= high:
+            return await m.reply_text(f"Allowed range {low}-{high} seconds hai.")
+        setattr(mst, key, value)
+        await put_setting("mst_" + key.lower(), str(value))
+        return await m.reply_text(f"✅ {key} = {value} seconds save ho gaya. Existing active sessions par timer change nahi hoga.")
     if kind == "qr":
         ADMIN_PENDING[m.from_user.id] = pend
         return await m.reply_text("QR ki *photo* bhejo (text nahi).", parse_mode="Markdown")
@@ -912,7 +942,8 @@ async def start_mst_queue_workers(bot):
     status = mst.session_pool_status()
     configured = int(status.get("configured_accounts", 0))
     available = int(status.get("available_accounts", 0))
-    count = min(configured, available)
+    cap = MST_MAX_CONCURRENCY if MST_MAX_CONCURRENCY > 0 else configured
+    count = min(configured, available, cap)
     if count < 1:
         log.warning("MST sessions are not ready; queue remains durable and workers are not started")
         return
@@ -1068,6 +1099,8 @@ async def panel_kb():
         [B(f"Doremon: {'ON' if FEATURES['doremon_enabled'] else 'OFF'}", "p:toggle:doremon_enabled"),
          B(f"MST: {'ON' if FEATURES['mst_enabled'] else 'OFF'}", "p:toggle:mst_enabled")],
         [B(f"MST Mode: {FEATURES['mst_mode'].title()}", "p:mode"), B("🩺 MST Status", "p:mststatus")],
+        [B(f"MST Concurrency: {'Auto' if MST_MAX_CONCURRENCY == 0 else MST_MAX_CONCURRENCY}", "p:concurrency"),
+         B("⏱ MST Timing", "p:timings")],
         [B(f"Palace Charge: {'ON' if FEATURES['feature_palace_charge'] else 'OFF'}", "p:toggle:feature_palace_charge"),
          B(f"Negotiation: {'ON' if FEATURES['feature_negotiation'] else 'OFF'}", "p:toggle:feature_negotiation")],
         [B(f"Customer New QR: {'ON' if FEATURES['feature_customer_regenerate_qr'] else 'OFF'}", "p:toggle:feature_customer_regenerate_qr")],
@@ -1090,6 +1123,21 @@ async def panel_cb(q, ctx, p):
         await put_setting("mst_mode", FEATURES["mst_mode"])
         await q.message.reply_text(f"✅ MST mode: {FEATURES['mst_mode'].title()}")
         return await q.message.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
+    if act == "concurrency":
+        ADMIN_PENDING[aid] = ("mst_concurrency",)
+        return await q.message.reply_text("Max parallel MST accounts bhejo (0 = all configured accounts; 1-20 = fixed limit). Change next service restart par apply hoga.")
+    if act == "timings":
+        rows = []
+        for key in MST_TIMING_LIMITS:
+            rows.append([Btn(f"{key}: {getattr(mst, key)} sec", callback_data=f"p:timeout:{key}")])
+        return await q.message.reply_text("MST timeouts/retry intervals:", reply_markup=Mk(rows))
+    if act == "timeout":
+        key = p[2]
+        if key not in MST_TIMING_LIMITS:
+            return await q.message.reply_text("Unknown MST timing setting.")
+        ADMIN_PENDING[aid] = ("mst_timeout", key)
+        low, high = MST_TIMING_LIMITS[key]
+        return await q.message.reply_text(f"{key} ki value seconds me bhejo ({low}-{high}).")
     if act == "mststatus":
         s = mst.session_pool_status()
         qstate = await queue.queue_snapshot(db)
@@ -1249,7 +1297,7 @@ async def health(_):
 
 
 async def main():
-    global db
+    global db, MST_MAX_CONCURRENCY
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
     await db.execute(SCHEMA)
     saved_settings = {r["key"]: r["value"] for r in await db.fetch("SELECT key,value FROM dm_settings")}
@@ -1260,6 +1308,13 @@ async def main():
             FEATURES[key] = saved_settings[key] if saved_settings[key] in ("automatic", "manual") else default
         else:
             FEATURES[key] = str(saved_settings[key]).lower() in ("1", "true", "on", "yes")
+    MST_MAX_CONCURRENCY = max(0, min(20, int(saved_settings.get("mst_max_concurrency", "0") or 0)))
+    for timing_key in MST_TIMING_LIMITS:
+        stored = saved_settings.get("mst_" + timing_key.lower())
+        if stored and stored.isdigit():
+            low, high = MST_TIMING_LIMITS[timing_key]
+            if low <= int(stored) <= high:
+                setattr(mst, timing_key, int(stored))
     # Expired MST temporary bans are cleared before session-pool initialization.
     await db.execute(
         """UPDATE dm_mst_account_qr_guard
