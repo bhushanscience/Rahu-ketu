@@ -142,7 +142,7 @@ class MstSession:
                 m = await asyncio.wait_for(self.inbox.get(), remaining)
             except asyncio.TimeoutError:
                 raise MstError(f"MST bot ne expected reply nahi diya. Last reply: {await self._last_bot_text()}")
-            if getattr(m, "out", False):
+            if getattr(m, "out", False) or int(getattr(m, "id", 0) or 0) < self.min_message_id:
                 continue
             txt = (m.message or "").lower()
             if text_has and not any(t.lower() in txt for t in text_has):
@@ -230,7 +230,7 @@ class MstSession:
                 m = await asyncio.wait_for(self.inbox.get(), wait_for)
             except asyncio.TimeoutError:
                 continue
-            if getattr(m, "out", False):
+            if getattr(m, "out", False) or int(getattr(m, "id", 0) or 0) < self.min_message_id:
                 continue
             t = m.message or ""
             if "Payment Verified" in t or "Order Confirmed" in t:
