@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS dm_orders(
  screenshot_file_id TEXT, screenshot_is_document BOOLEAN DEFAULT FALSE,
  pending_qr_file_id TEXT, pending_qr_amount FLOAT8,
  pending_account_id TEXT, pending_bill_text TEXT, mst_account_id TEXT, mst_qr_message_id BIGINT,
- mst_bill_message_id BIGINT, mst_stage TEXT,
+ mst_bill_message_id BIGINT, mst_stage TEXT, mst_stage_at TIMESTAMPTZ,
  priority INT DEFAULT 0, status TEXT DEFAULT 'new', price FLOAT8, charge FLOAT8 DEFAULT 0,
  offer FLOAT8, quote_state TEXT DEFAULT 'none', neg_count INT DEFAULT 0, track TEXT, note TEXT,
  assigned TEXT, mst_order_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), activated_at TIMESTAMPTZ, done_at TIMESTAMPTZ);
@@ -114,6 +114,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_account_id TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_qr_message_id BIGINT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_bill_message_id BIGINT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_stage TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_stage_at TIMESTAMPTZ;
 """
 
 MENU = [
@@ -737,7 +738,7 @@ async def admin_cb(q, ctx, p):
             price = float(str(info.get("amount") or o["price"]).replace(",", ""))
             attempt_id = await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
             await db.execute(
-                "UPDATE dm_orders SET mst_qr_message_id=$2,mst_stage='qr',price=$3 WHERE id=$1 AND status='awaiting_mst_approval'",
+                "UPDATE dm_orders SET mst_qr_message_id=$2,mst_stage='qr',mst_stage_at=now(),price=$3 WHERE id=$1 AND status='awaiting_mst_approval'",
                 oid, info.get("qr_message_id"), price)
             await bot.send_photo(
                 o["user_id"], info["qr_bytes"],
@@ -912,7 +913,7 @@ async def process_mst_job(bot, job, worker_id, reserved_client=None):
                 raise RuntimeError("MST bill could not be delivered to any admin")
             await db.execute(
                 """UPDATE dm_orders SET status='awaiting_mst_approval',price=$2,mst_order_id=$3,
-                   mst_account_id=$4,mst_bill_message_id=$5,mst_stage='bill'
+                   mst_account_id=$4,mst_bill_message_id=$5,mst_stage='bill',mst_stage_at=now()
                    WHERE id=$1 AND status='processing'""",
                 oid, price, info.get("order_id"), info.get("account_id"), info.get("bill_message_id"))
             controls = Mk([[Btn("✅ Approve & generate QR", callback_data=f"a:mstapprove:{oid}"),
@@ -924,7 +925,7 @@ async def process_mst_job(bot, job, worker_id, reserved_client=None):
 
         await db.execute(
             """UPDATE dm_orders SET price=$2,mst_order_id=$3,mst_account_id=$4,
-               mst_qr_message_id=$5,mst_stage='qr' WHERE id=$1 AND status='processing'""",
+               mst_qr_message_id=$5,mst_stage='qr',mst_stage_at=now() WHERE id=$1 AND status='processing'""",
             oid, price, info.get("order_id"), info.get("account_id"), info.get("qr_message_id"))
         await event(oid, f"MST QR generated, Swiggy ₹{num(price)}; mode={mode}")
         attempt_id = await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
@@ -1162,7 +1163,7 @@ async def user_cb(q, ctx, p):
             info = await mst.regenerate_qr(str(oid))
             attempt_id = await register_qr_attempt(oid, uid, info.get("account_id"))
             await db.execute(
-                "UPDATE dm_orders SET mst_account_id=$2,mst_qr_message_id=$3 WHERE id=$1",
+                "UPDATE dm_orders SET mst_account_id=$2,mst_qr_message_id=$3,mst_stage='qr',mst_stage_at=now() WHERE id=$1",
                 oid, info.get("account_id"), info.get("qr_message_id"))
             await bot.send_photo(uid, info["qr_bytes"],
                 caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ 5 minutes me payment karein.",
