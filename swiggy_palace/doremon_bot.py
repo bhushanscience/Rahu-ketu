@@ -1448,6 +1448,10 @@ async def main():
              )"""
     )
     await queue.init_queue(db)
+    # A process interrupted while generating/sending a QR must not resume as a fresh approval.
+    await db.execute(
+        "UPDATE dm_orders SET status='review' WHERE status='processing' AND mst_stage IN ('bill','qr')"
+    )
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", cmd_admin))
