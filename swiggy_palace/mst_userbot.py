@@ -265,6 +265,7 @@ _blocked_accounts = set()
 _clients_by_account = {}
 _available_account_ids = set()
 _leased_account_ids = set()
+MAX_CONCURRENT_ORDERS = 0  # 0 = all authorized accounts
 
 
 def _order_lock(order_key):
@@ -377,25 +378,48 @@ async def _release(order_key):
 
 
 async def _take_client(wait_free):
-    """Take one account and atomically mark it leased, respecting concurrent pauses."""
+    """Lease one unique account while enforcing the configured active-order cap."""
     deadline = time.monotonic() + max(0, wait_free)
     while True:
         remaining = max(0, deadline - time.monotonic())
-        try:
-            if remaining <= 0:
-                client = _pool.get_nowait()
-            else:
+        if remaining <= 0:
+            async with _pool_lock:
+                if MAX_CONCURRENT_ORDERS > 0 and len(_leased_account_ids) >= MAX_CONCURRENT_ORDERS:
+                    raise MstError("MST max-concurrency limit reached; order remains queued")
+                try:
+                    client = _pool.get_nowait()
+                except asyncio.QueueEmpty:
+                    raise MstError("Saare userbot accounts busy hain; order persistent queue me wait kare")
+                account_id = str(getattr(client, "_mst_account_id", ""))
+                _available_account_ids.discard(account_id)
+                if account_id in _blocked_accounts:
+                    blocked = True
+                else:
+                    _leased_account_ids.add(account_id)
+                    blocked = False
+        else:
+            try:
                 client = await asyncio.wait_for(_pool.get(), remaining)
-        except (asyncio.TimeoutError, asyncio.QueueEmpty):
-            raise MstError("Saare userbot accounts busy hain; order persistent queue me wait kare")
-        account_id = str(getattr(client, "_mst_account_id", ""))
-        async with _pool_lock:
-            _available_account_ids.discard(account_id)
-            if account_id in _blocked_accounts:
-                blocked = True
-            else:
-                _leased_account_ids.add(account_id)
-                blocked = False
+            except asyncio.TimeoutError:
+                raise MstError("Saare userbot accounts busy hain; order persistent queue me wait kare")
+            account_id = str(getattr(client, "_mst_account_id", ""))
+            async with _pool_lock:
+                if MAX_CONCURRENT_ORDERS > 0 and len(_leased_account_ids) >= MAX_CONCURRENT_ORDERS:
+                    _pool.put_nowait(client)
+                    _available_account_ids.add(account_id)
+                    blocked = False
+                    capacity_full = True
+                else:
+                    _available_account_ids.discard(account_id)
+                    if account_id in _blocked_accounts:
+                        blocked = True
+                    else:
+                        _leased_account_ids.add(account_id)
+                        blocked = False
+                    capacity_full = False
+            if capacity_full:
+                await asyncio.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
+                continue
         if blocked:
             try:
                 await client.disconnect()
@@ -405,7 +429,6 @@ async def _take_client(wait_free):
                 raise MstError("MST account paused hai; available account ka wait timeout ho gaya")
             continue
         return client
-
 
 async def reserve_account(wait_free=0):
     """Atomically reserve one authorized MST account before a queue job is claimed."""
