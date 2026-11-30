@@ -94,7 +94,7 @@ def _urls(msg):
 
 
 class MstSession:
-    """Consume live MST updates; never request chat history (GetHistoryRequest)."""
+    """Consume live MST updates without requesting restricted chat history."""
     def __init__(self, client):
         self.c = client
         self.qr_msg_id = None
@@ -103,6 +103,7 @@ class MstSession:
         self.inbox = asyncio.Queue()
         self.recent_messages = []
         self.last_text = ""
+        self.created_at = datetime.now(timezone.utc)
         self._new_handler = self._capture
         self._edit_handler = self._capture
         client.add_event_handler(self._new_handler, events.NewMessage(from_users=MST_BOT))
@@ -111,6 +112,9 @@ class MstSession:
     async def _capture(self, event):
         msg = event.message
         if not msg:
+            return
+        stamp = getattr(msg, "edit_date", None) or getattr(msg, "date", None)
+        if stamp and stamp < self.created_at - timedelta(seconds=3):
             return
         self.last_message = msg
         if msg.message:
