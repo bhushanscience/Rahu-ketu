@@ -625,6 +625,16 @@ async def regenerate_qr(order_key):
         return info
 
 
+async def release_order(order_key):
+    """Release a restored/live MST session after an admin manually confirms payment."""
+    key = str(order_key)
+    async with _order_lock(key):
+        if key not in _active:
+            return False
+        await _release(key)
+        return True
+
+
 async def cancel_order(order_key):
     key = str(order_key)
     async with _order_lock(key):
