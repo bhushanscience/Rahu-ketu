@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import time
+import logging
 from datetime import datetime, timedelta, timezone
 
 from telethon import TelegramClient
@@ -240,78 +241,176 @@ class MstSession:
 
 
 # ---------------- account pool + public functions ----------------
+# One process owns each Telegram account at a time. PostgreSQL will own the
+# durable order queue; this manager only owns live Telegram connections.
+log = logging.getLogger("mst_userbot")
 _pool = None
+_init_lock = asyncio.Lock()
+_pool_lock = asyncio.Lock()
 _active = {}
+_starting = set()
+_order_locks = {}
+
+
+def _order_lock(order_key):
+    key = str(order_key)
+    lock = _order_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _order_locks[key] = lock
+    return lock
 
 
 async def init():
+    """Initialize all configured sessions once, safely under concurrent calls."""
     global _pool
     if _pool is not None:
         return
-    if not SESSION_STRINGS:
-        raise RuntimeError("SESSION_STRINGS khali hai (python mst_userbot.py login se banao)")
-    q = asyncio.Queue()
-    for s in SESSION_STRINGS:
-        c = TelegramClient(StringSession(s), API_ID, API_HASH)
-        await c.connect()
-        if not await c.is_user_authorized():
-            raise RuntimeError("Ek session string valid nahi hai, dubara login karo")
-        q.put_nowait(c)
-    _pool = q
+    async with _init_lock:
+        if _pool is not None:
+            return
+        if API_ID <= 0 or not API_HASH:
+            raise RuntimeError("API_ID / API_HASH environment variables set nahi hain")
+        if not SESSION_STRINGS:
+            raise RuntimeError("SESSION_STRINGS khali hai (private environment variable me set karo)")
+        q = asyncio.Queue()
+        connected = []
+        try:
+            for index, session_string in enumerate(SESSION_STRINGS, start=1):
+                client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
+                await client.connect()
+                if not await client.is_user_authorized():
+                    raise RuntimeError(f"Telegram session #{index} authorized nahi hai")
+                connected.append(client)
+                q.put_nowait(client)
+        except Exception:
+            for client in connected:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    log.exception("Failed to disconnect partially initialized session")
+            raise
+        _pool = q
+        log.info("MST session pool ready: %d authorized account(s)", q.qsize())
 
 
-def _release(key):
-    s = _active.pop(key, None)
-    if s:
-        if s.timer:
-            s.timer.cancel()
-        _pool.put_nowait(s.c)
+async def _return_client(client):
+    """Return a healthy client to the pool; never requeue a dead/unauthorized one."""
+    if client is None or _pool is None:
+        return
+    try:
+        if not client.is_connected():
+            await client.connect()
+        if await client.is_user_authorized():
+            async with _pool_lock:
+                _pool.put_nowait(client)
+            return
+        log.error("MST account became unauthorized; keeping it out of the pool")
+        await client.disconnect()
+    except Exception:
+        log.exception("MST account could not be recovered; keeping it out of the pool")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def _release(order_key):
+    key = str(order_key)
+    session = _active.pop(key, None)
+    if session:
+        if session.timer:
+            session.timer.cancel()
+            session.timer = None
+        await _return_client(session.c)
+        log.info("Released MST session for order %s", key)
 
 
 async def start_order(order_key, group_link, address_link, wait_free=60):
+    key = str(order_key)
     await init()
-    if order_key in _active:
-        raise MstError("Is order ka MST session pehle se chal raha hai")
+    # Reserve the key before waiting for an account. Concurrent duplicate calls
+    # cannot both create an MST order for the same Doremon order.
+    async with _pool_lock:
+        if key in _active or key in _starting:
+            raise MstError("Is order ka MST session pehle se chal raha hai")
+        _starting.add(key)
+    client = None
     try:
-        client = await asyncio.wait_for(_pool.get(), wait_free)
-    except asyncio.TimeoutError:
-        raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo")
-    s = MstSession(client)
-    try:
-        info = await s.create(group_link, address_link)
+        try:
+            client = await asyncio.wait_for(_pool.get(), max(0, wait_free))
+        except asyncio.TimeoutError:
+            raise MstError("Saare userbot accounts busy hain; order persistent queue me wait kare")
+        if not client.is_connected():
+            await client.connect()
+        if not await client.is_user_authorized():
+            raise MstError("Allocated Telegram account authorized nahi hai")
+        session = MstSession(client)
+        info = await session.create(group_link, address_link)
+        # Publish as active only after MST successfully creates the QR.
+        _active[key] = session
+        session.timer = asyncio.get_running_loop().call_later(
+            HOLD_MAX, lambda: asyncio.create_task(cancel_order(key))
+        )
+        log.info("MST order %s started", key)
+        client = None  # ownership transferred to _active
+        return info
     except Exception:
-        await s.cancel()
-        _pool.put_nowait(client)
+        if client is not None:
+            try:
+                # Best-effort cancel only if the MST flow got far enough.
+                await MstSession(client).cancel()
+            except Exception:
+                log.exception("MST cleanup failed for order %s", key)
+            await _return_client(client)
         raise
-    _active[order_key] = s
-    s.timer = asyncio.get_event_loop().call_later(
-        HOLD_MAX, lambda: asyncio.ensure_future(cancel_order(order_key))
-    )
-    return info
+    finally:
+        async with _pool_lock:
+            _starting.discard(key)
 
 
 async def confirm_payment(order_key):
-    s = _active.get(order_key)
-    if not s:
-        raise MstError("Is order ka active MST session nahi mila")
-    res = await s.verify()
-    if res.get("ok"):
-        _release(order_key)
-    return res
+    key = str(order_key)
+    lock = _order_lock(key)
+    async with lock:
+        session = _active.get(key)
+        if not session:
+            raise MstError("Is order ka active MST session nahi mila; restart recovery required")
+        result = await session.verify()
+        if result.get("ok"):
+            await _release(key)
+        return result
 
 
 async def regenerate_qr(order_key):
-    s = _active.get(order_key)
-    if not s:
-        raise MstError("Is order ka active MST session nahi mila")
-    return await s.regenerate()
+    key = str(order_key)
+    async with _order_lock(key):
+        session = _active.get(key)
+        if not session:
+            raise MstError("Is order ka active MST session nahi mila")
+        return await session.regenerate()
 
 
 async def cancel_order(order_key):
-    s = _active.get(order_key)
-    if s:
-        await s.cancel()
-        _release(order_key)
+    key = str(order_key)
+    async with _order_lock(key):
+        session = _active.get(key)
+        if session:
+            try:
+                await session.cancel()
+            finally:
+                await _release(key)
+
+
+def session_pool_status():
+    """Non-secret operational snapshot for the admin panel."""
+    return {
+        "configured_accounts": len(SESSION_STRINGS),
+        "available_accounts": _pool.qsize() if _pool is not None else 0,
+        "active_orders": len(_active),
+        "starting_orders": len(_starting),
+        "active_order_keys": list(_active.keys()),
+    }
 
 
 # ---------------- login / test ----------------
