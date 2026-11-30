@@ -1039,6 +1039,8 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
     await db.execute(SCHEMA)
+    # A crash during QR delivery leaves the outcome uncertain; quarantine rather than count/replay it.
+    await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE status='sending'")
     await queue.init_queue(db)
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
