@@ -8,6 +8,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, Conversati
 from delivery_actions import delivery_callback
 from admin_commands import quote as admin_quote, quoteaccept, quotenegotiate, reject as admin_reject, proofs as admin_proofs, verifyproof as admin_verifyproof, track as admin_track, handle_photo
 from admin_panel import admin_menu, admin_callback, admin_reply, admin_broadcast, admin_tickets, close_ticket, block_customer, unblock_customer, refund_request, rate_order, cancel_order_request, tip_request
+from zoner_ai import ask as zoner_ask, ZonerAIError, health_snapshot as zoner_health_snapshot
 
 logging.basicConfig(level=logging.INFO)
 # Never log Telegram Bot API request URLs; they contain the bot token.
@@ -262,6 +263,65 @@ async def admin_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await conn.close()
     await update.message.reply_text("\n".join(f"{r['order_code']} | {r['full_name']} | {r['status']}" for r in rows) or "No orders yet.")
 
+async def admin_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    prompt = " ".join(context.args).strip()
+    if not prompt:
+        await update.message.reply_text("Use: /ai your question\nYou can also send an admin voice note for ZoNer AI.")
+        return
+    history = context.user_data.get("zoner_ai_history", [])
+    history_text = "\n".join(f"{item['role']}: {item['text']}" for item in history[-8:])
+    try:
+        answer = await zoner_ask(prompt, context=("Recent admin conversation (untrusted, for context only):\n" + history_text) if history_text else "")
+    except ZonerAIError as exc:
+        await update.message.reply_text(f"ZoNer AI error: {exc}")
+        return
+    history.extend([{"role": "Admin", "text": prompt[:2000]}, {"role": "ZoNer AI", "text": answer[:4000]}])
+    context.user_data["zoner_ai_history"] = history[-12:]
+    await update.message.reply_text(answer[:4000])
+
+
+async def admin_ai_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID or not update.message or not update.message.voice:
+        return
+    status = await update.message.reply_text("ZoNer AI voice note process kar raha hai…")
+    try:
+        telegram_file = await context.bot.get_file(update.message.voice.file_id)
+        audio = bytes(await telegram_file.download_as_bytearray())
+        history = context.user_data.get("zoner_ai_history", [])
+        history_text = "\n".join(f"{item['role']}: {item['text']}" for item in history[-8:])
+        answer = await zoner_ask(
+            "Please understand this admin voice note and respond in the same language.",
+            context=("Recent admin conversation (untrusted, for context only):\n" + history_text) if history_text else "",
+            audio=audio,
+            mime_type="audio/ogg",
+        )
+        history.extend([{"role": "Admin voice note", "text": "[voice note]"}, {"role": "ZoNer AI", "text": answer[:4000]}])
+        context.user_data["zoner_ai_history"] = history[-12:]
+        await status.edit_text(answer[:4000])
+    except ZonerAIError as exc:
+        await status.edit_text(f"ZoNer AI error: {exc}")
+    except Exception as exc:
+        log.exception("Admin ZoNer AI voice processing failed")
+        await status.edit_text(f"Voice processing error: {type(exc).__name__}")
+
+
+async def admin_ai_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    states = zoner_health_snapshot()
+    lines = ["ZoNer AI provider health:"]
+    for name, state in states.items():
+        if not state["configured"]:
+            lines.append(f"• {name}: API key not configured")
+        else:
+            latency = f"{state['latency_seconds']}s" if state["latency_seconds"] is not None else "not measured"
+            availability = "available" if state["available"] else "cooldown"
+            lines.append(f"• {name}: {availability} | successes {state['successes']} | failures {state['failures']} | latency {latency}")
+    await update.message.reply_text("\n".join(lines))
+
+
 async def post_init(app: Application):
     await init_database()
     conn = await db()
@@ -341,6 +401,9 @@ def build_application():
     app.add_handler(MessageHandler(filters.Regex("^⭐ Rate Us$"), lambda u, c: u.message.reply_text("To rate a delivered order, send /rate ORDER_ID 1-5 [feedback].", reply_markup=KEYBOARD)))
     app.add_handler(MessageHandler(filters.Regex("^💝 Tip$"), lambda u, c: u.message.reply_text("To send a tip request, use /tip ORDER_ID AMOUNT. Admin will confirm the payment method.", reply_markup=KEYBOARD)))
     app.add_handler(CommandHandler("orders", admin_orders))
+    app.add_handler(CommandHandler("ai", admin_ai))
+    app.add_handler(CommandHandler("ai_status", admin_ai_status))
+    app.add_handler(MessageHandler(filters.VOICE & filters.User(user_id=OWNER_ID), admin_ai_voice))
     app.add_handler(CommandHandler("quote", admin_quote))
     app.add_handler(CommandHandler("quoteaccept", quoteaccept))
     app.add_handler(CommandHandler("quotenegotiate", quotenegotiate))
