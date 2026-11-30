@@ -186,7 +186,7 @@ def admin_kb(o):
         if FEATURES["feature_palace_charge"]:
             rows.append([b("💰 Set Charge", "chg")])
     elif o["status"] == "awaiting_mst_approval":
-        rows += [[b("✅ Approve MST QR", "mstapprove"), b("❌ Reject MST QR", "mstreject")]]
+        rows += [[b("✅ Approve bill & generate QR", "mstapprove"), b("❌ Reject MST QR", "mstreject")]]
     elif o["status"] in ("awaiting_payment", "active"):
         rows.append([b("❌ Reject", "rej")])
     elif o["status"] == "review":
