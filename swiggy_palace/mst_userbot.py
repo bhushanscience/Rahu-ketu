@@ -99,6 +99,8 @@ class MstSession:
         self.c = client
         self.qr_msg_id = None
         self.qr_message = None
+        self.bill_message = None
+        self.bill_text = ""
         self.timer = None
         self.inbox = asyncio.Queue()
         self.recent_messages = []
@@ -182,7 +184,7 @@ class MstSession:
                 "order_id": order_id.group(1) if order_id else None,
                 "upi_intent": upi.group(0) if upi else None, "qr_message_id": m.id}
 
-    async def create(self, group_link, address_link):
+    async def create_bill(self, group_link, address_link):
         start_message = await self.c.send_message(MST_BOT, "/start")
         self.min_message_id = int(start_message.id) + 1
         m = await self._wait(button=BTN_ORDER_DIRECT)
@@ -192,14 +194,29 @@ class MstSession:
         await self._send_and_wait(group_link, text_has=["Address Link"], timeout=40)
         m = await self._send_and_wait(address_link, button=BTN_SYNC, timeout=40)
         m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=60)
-        bill_text = m.message or ""
-        m = await self._click_and_wait(m, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=60)
-        info = self._qr_info(m, bill_text)
+        self.bill_message = m
+        self.bill_text = m.message or ""
+        amount = re.search(r"Final Payable Amount:\s*[₹Rs.\s]*([\d.,]+)", self.bill_text)
+        if not amount:
+            amount = re.search(r"Amount:\s*[₹Rs.\s]*([\d.,]+)", self.bill_text)
+        return {"bill_text": self.bill_text, "amount": amount.group(1) if amount else None,
+                "bill_message_id": m.id}
+
+    async def generate_qr(self):
+        if not self.bill_message:
+            raise MstError("MST bill message is not available for QR generation")
+        m = await self._click_and_wait(
+            self.bill_message, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=60)
+        info = self._qr_info(m, self.bill_text)
         if not info["amount"]:
-            fp = re.search(r"Final Payable Amount:\s*[₹Rs.\s]*([\d.,]+)", bill_text)
+            fp = re.search(r"Final Payable Amount:\s*[₹Rs.\s]*([\d.,]+)", self.bill_text)
             info["amount"] = fp.group(1) if fp else None
         info["qr_bytes"] = await m.download_media(bytes)
         return info
+
+    async def create(self, group_link, address_link):
+        await self.create_bill(group_link, address_link)
+        return await self.generate_qr()
 
     async def regenerate(self):
         target = next((m for m in reversed(self.recent_messages)
