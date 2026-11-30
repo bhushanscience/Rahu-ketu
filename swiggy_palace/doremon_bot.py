@@ -725,27 +725,37 @@ async def admin_cb(q, ctx, p):
     elif act == "mstapprove":
         if not FEATURES["mst_enabled"]:
             return await q.message.reply_text("MST integration paused hai; QR approval abhi disabled hai.")
-        if o["status"] != "awaiting_mst_approval" or not o["pending_qr_file_id"]:
-            return await q.message.reply_text("Pending MST QR approval nahi mila.")
+        if o["status"] != "awaiting_mst_approval" or o["mst_stage"] != "bill":
+            return await q.message.reply_text("Pending MST bill approval nahi mila.")
         if str(oid) not in mst.session_pool_status().get("active_order_keys", []):
-            return await q.message.reply_text("MST payment session active nahi hai. Restart recovery/manual review complete hone tak QR customer ko mat bhejo.")
-        attempt_id = await register_qr_attempt(oid, o["user_id"], o["pending_account_id"])
+            return await q.message.reply_text("MST bill session active nahi hai. Restart recovery/manual review complete hone tak QR generate mat karo.")
+        attempt_id = None
         try:
+            info = await mst.generate_qr(str(oid))
+            price = float(str(info.get("amount") or o["price"]).replace(",", ""))
+            attempt_id = await register_qr_attempt(oid, o["user_id"], info.get("account_id"))
+            await db.execute(
+                "UPDATE dm_orders SET mst_qr_message_id=$2,mst_stage='qr',price=$3 WHERE id=$1 AND status='awaiting_mst_approval'",
+                oid, info.get("qr_message_id"), price)
             await bot.send_photo(
-                o["user_id"], o["pending_qr_file_id"],
-                caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(o['pending_qr_amount'])}\nQR scan karke 5 minutes ke andar pay karo, phir ✅ Paid dabao.",
+                o["user_id"], info["qr_bytes"],
+                caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke 5 minutes ke andar pay karo, phir ✅ Paid dabao.",
                 reply_markup=pay_kb(oid))
-        except Exception:
-            await review_qr_attempt(attempt_id)
-            return await q.message.reply_text("Customer ko QR deliver nahi hua; attempt manual review me hai.")
-        await db.execute(
-            """UPDATE dm_orders SET status='awaiting_payment',pending_qr_file_id=NULL,
-               pending_qr_amount=NULL,pending_account_id=NULL,pending_bill_text=NULL
-               WHERE id=$1 AND status='awaiting_mst_approval'""", oid)
-        await activate_qr_attempt(attempt_id)
-        await event(oid, f"MST QR manually approved by {aid} and delivered to customer")
-        await q.message.reply_text(f"✅ Order #{oid}: QR customer ko bhej diya.")
-        await refresh(q, oid)
+            await db.execute(
+                """UPDATE dm_orders SET status='awaiting_payment',pending_qr_file_id=NULL,
+                   pending_qr_amount=NULL,pending_account_id=NULL,pending_bill_text=NULL
+                   WHERE id=$1 AND status='awaiting_mst_approval'""", oid)
+            await activate_qr_attempt(attempt_id)
+            await event(oid, f"MST QR generated after manual admin approval by {aid} and delivered")
+            await q.message.reply_text(f"✅ Order #{oid}: fresh QR customer ko bhej diya. Customer ko ab poore 5 minutes milenge.")
+            await refresh(q, oid)
+        except Exception as e:
+            if attempt_id is not None:
+                await review_qr_attempt(attempt_id)
+            await db.execute("UPDATE dm_orders SET status='review' WHERE id=$1 AND status='awaiting_mst_approval'", oid)
+            await event(oid, f"Manual approval/QR delivery uncertain; manual review required: {e}")
+            await notify_admins(bot, f"⚠️ Order #{oid}: manual approval ke baad QR generation/delivery uncertain. Further QR disabled; manual review required.")
+            return await q.message.reply_text(f"⚠️ QR safe tarike se deliver nahi hua; Order #{oid} manual review me hai.")
     elif act == "mstreject":
         if o["status"] != "awaiting_mst_approval":
             return await q.message.reply_text("Order manual approval stage me nahi hai.")
