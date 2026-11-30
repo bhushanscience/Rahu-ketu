@@ -974,14 +974,11 @@ async def mst_queue_worker(bot, worker_id):
 
 async def quarantine_expired_mst_jobs(bot):
     """Move stale processing orders to manual review; never replay an uncertain MST order."""
-    recovered = await queue.recover_expired_jobs(db, lease_seconds=1200)
-    if not recovered:
-        return 0
+    await queue.recover_expired_jobs(db, lease_seconds=1200)
     rows = await db.fetch(
         """UPDATE dm_orders SET status='review'
            WHERE status='processing' AND id IN (
-             SELECT order_id FROM dm_mst_jobs
-             WHERE status='failed' AND last_error ILIKE '%Worker lease expired%'
+             SELECT order_id FROM dm_mst_jobs WHERE status='failed'
            ) RETURNING id,user_id"""
     )
     for row in rows:
