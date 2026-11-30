@@ -256,6 +256,47 @@ async def settle_unpaid_qr(attempt_id):
                     "account_id": account_id, "account_paused": account_paused}
 
 
+async def verify_expired_qr(bot, attempt_id, oid):
+    """Ask MST for the real outcome before counting an expired QR as unpaid."""
+    try:
+        result = await mst.confirm_payment(str(oid))
+        if result.get("ok"):
+            await db.execute("UPDATE dm_payment_attempts SET status='paid',resolved_at=now() WHERE order_id=$1 AND status IN ('sending','pending')", oid)
+            await db.execute("UPDATE dm_orders SET status='active',track=$2,activated_at=now() WHERE id=$1 AND status='awaiting_payment'", oid, result.get("tracking_link"))
+            o = await order(oid)
+            if o:
+                await event(oid, "MST auto-verification succeeded after 60-second QR window")
+                await bot.send_message(o["user_id"], f"✅ Payment verified automatically! Order #{oid}\n🚚 Tracking: {result.get('tracking_link')}", disable_web_page_preview=True)
+                await notify_admins(bot, "🟢 Payment auto-verified\n" + card(o), admin_kb(o))
+            return
+        if result.get("error") == "expired":
+            attempt = await db.fetchval(
+                """UPDATE dm_payment_attempts SET expires_at=LEAST(expires_at,now())
+                   WHERE id=$1 AND status='pending' RETURNING id""", int(attempt_id)
+            )
+            outcome = await settle_unpaid_qr(attempt) if attempt else None
+            if outcome:
+                uid = outcome["user_id"]
+                if outcome["account_paused"]:
+                    await mst.block_account(outcome["account_id"])
+                    await notify_admins(bot, f"🚫 MST account {outcome['account_id']} paused after 3 unpaid QR sessions.")
+                if outcome["banned_until"]:
+                    await bot.send_message(uid, "⛔ 3 unpaid QR attempts ho gaye. Temporary ban active hai; repeat violations par duration double hoti hai.")
+                    await notify_admins(bot, f"⛔ Customer {uid} temporarily banned after 3 unpaid QR sessions.")
+                else:
+                    await bot.send_message(uid, f"⚠️ Unpaid QR warning {outcome['unpaid_count']}/3. MST confirmed that the QR expired without payment.")
+                    await notify_admins(bot, f"⚠️ Unpaid QR | User {uid} | Order #{oid} | Customer {outcome['unpaid_count']}/3 | MST {outcome['account_id']}")
+            return
+        await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE id=$1 AND status='pending'", int(attempt_id))
+        await notify_admins(bot, f"⚠️ Order #{oid}: MST payment outcome ambiguous after QR expiry. Attempt quarantined; no automatic new QR.")
+    except Exception as e:
+        await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE id=$1 AND status='pending'", int(attempt_id))
+        await notify_admins(bot, f"⚠️ Order #{oid}: QR expiry verification failed; manual review required, no automatic retry: {e}")
+    finally:
+        VERIFYING.discard(oid)
+        EXPIRY_CHECKING.discard(oid)
+
+
 async def qr_expiry_worker(bot):
     while True:
         try:
@@ -269,21 +310,8 @@ async def qr_expiry_worker(bot):
                 if oid in VERIFYING or oid in EXPIRY_CHECKING:
                     continue
                 EXPIRY_CHECKING.add(oid)
-                try:
-                    result = await settle_unpaid_qr(row["id"])
-                    if not result:
-                        continue
-                    uid = result["user_id"]
-                    if result["banned_until"]:
-                        await bot.send_message(uid, "⛔ 3 unpaid QR attempts ke karan temporary ban laga hai. 15-minute base duration har repeat violation par double hogi.")
-                    else:
-                        await bot.send_message(uid, f"⚠️ QR payment session expire ho gaya. Unpaid QR warning: {result['unpaid_count']}/3. 3 par temporary ban lagega.")
-                    if result["account_paused"]:
-                        await mst.block_account(result["account_id"])
-                        await notify_admins(bot, f"🚫 MST account {result['account_id']} paused: across orders 3 unpaid QR sessions. Admin review required.")
-                    await notify_admins(bot, f"⚠️ Unpaid QR | User {uid} | Order #{oid} | Customer {result['unpaid_count']}/3 | MST {result['account_id']}")
-                finally:
-                    EXPIRY_CHECKING.discard(oid)
+                VERIFYING.add(oid)
+                spawn(verify_expired_qr(bot, int(row["id"]), oid))
         except asyncio.CancelledError:
             raise
         except Exception:
