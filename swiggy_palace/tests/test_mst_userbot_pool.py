@@ -34,6 +34,7 @@ class AccountPoolTests(unittest.IsolatedAsyncioTestCase):
         mst._clients_by_account.clear()
         mst._active.clear()
         mst._starting.clear()
+        mst.MAX_CONCURRENT_ORDERS = 0
         self.client = FakeClient("tg-123")
         mst._clients_by_account["tg-123"] = self.client
 
