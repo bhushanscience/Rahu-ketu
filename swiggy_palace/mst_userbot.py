@@ -36,7 +36,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from telethon import TelegramClient
+from telethon import TelegramClient, functions, types
 from telethon.sessions import StringSession
 
 API_ID = int(os.environ.get("API_ID", "0"))
@@ -354,3 +354,66 @@ if __name__ == "__main__":
         asyncio.run(_test(sys.argv[2], sys.argv[3]))
     else:
         print(__doc__)
+
+# ---------------- Central System: authorized account overview ----------------
+async def central_snapshot(limit=100):
+    """Discover only dialogs visible to the signed-in Telegram user account."""
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        groups, channels, bots = [], [], []
+        async for d in client.iter_dialogs(limit=limit):
+            entity = d.entity
+            item = {
+                "id": int(entity.id),
+                "name": (getattr(entity, "title", None) or
+                         getattr(entity, "first_name", None) or
+                         getattr(entity, "username", None) or "Unknown")[:80],
+                "username": getattr(entity, "username", None),
+                "muted": False,
+                "last_activity": None,
+            }
+            ns = getattr(d, "notify_settings", None)
+            mute_until = getattr(ns, "mute_until", None) if ns else None
+            if mute_until:
+                if getattr(mute_until, "tzinfo", None) is None:
+                    mute_until = mute_until.replace(tzinfo=timezone.utc)
+                item["muted"] = mute_until > datetime.now(timezone.utc)
+            try:
+                recent = await client.get_messages(entity, limit=20)
+                incoming = next((x for x in recent if not x.out), None)
+                outgoing = next((x for x in recent if x.out), None)
+                last = recent[0] if recent else None
+                item["last_activity"] = last.date.isoformat() if last and last.date else None
+                item["reply_status"] = (
+                    "Replied" if outgoing and (not incoming or outgoing.id > incoming.id)
+                    else "Not replied" if incoming else "No recent incoming"
+                )
+            except Exception:
+                item["reply_status"] = "Unavailable"
+            if getattr(entity, "bot", False):
+                bots.append(item)
+            elif getattr(d, "is_group", False):
+                groups.append(item)
+            elif getattr(d, "is_channel", False):
+                channels.append(item)
+        return {"groups": groups, "channels": channels, "bots": bots}
+    finally:
+        _pool.put_nowait(client)
+
+
+async def central_set_muted(peer_id, muted):
+    """Mute/unmute a dialog for this authorized user account only."""
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await client.get_entity(int(peer_id))
+        peer = await client.get_input_entity(entity)
+        until = int(time.time()) + 10 * 365 * 24 * 60 * 60 if muted else 0
+        await client(functions.account.UpdateNotifySettingsRequest(
+            peer=types.InputNotifyPeer(peer=peer),
+            settings=types.InputPeerNotifySettings(mute_until=until)
+        ))
+        return True
+    finally:
+        _pool.put_nowait(client)
