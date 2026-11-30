@@ -251,6 +251,7 @@ _active = {}
 _starting = set()
 _order_locks = {}
 _blocked_accounts = set()
+_clients_by_account = {}
 
 
 def _order_lock(order_key):
@@ -286,6 +287,7 @@ async def init(blocked_accounts=None):
                     raise RuntimeError(f"Telegram session #{index} authorized nahi hai")
                 connected.append(client)
                 client._mst_account_id = f"mst-{index}"
+                _clients_by_account[client._mst_account_id] = client
                 if client._mst_account_id not in _blocked_accounts:
                     q.put_nowait(client)
                 else:
@@ -438,6 +440,24 @@ async def block_account(account_id):
                 keep.append(client)
         for client in keep:
             _pool.put_nowait(client)
+
+
+async def unblock_account(account_id):
+    """Reconnect and return an administratively unpaused account to the pool."""
+    account_id = str(account_id)
+    if any(str(getattr(s.c, "_mst_account_id", "")) == account_id for s in _active.values()):
+        raise MstError("Account par active MST order hai; order settle/cancel hone ke baad unpause karein")
+    client = _clients_by_account.get(account_id)
+    if client is None:
+        raise MstError("Account runtime me nahi mila; service restart ke baad retry karein")
+    _blocked_accounts.discard(account_id)
+    if not client.is_connected():
+        await client.connect()
+    if not await client.is_user_authorized():
+        _blocked_accounts.add(account_id)
+        raise MstError("Telegram account authorized nahi hai")
+    async with _pool_lock:
+        _pool.put_nowait(client)
 
 
 def session_pool_status():
