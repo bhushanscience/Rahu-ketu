@@ -405,6 +405,11 @@ async def user_input(update, ctx, uid, t):
         STATE[uid] = {"s": "qty", "cart": st["cart"], "addr": u}
         return await m.reply_text("🔢 Quantity kitni hai? (number bhejo, normal order ke liye 1)")
     if s == "qty":
+        banned = await customer_ban_until(uid)
+        if banned:
+            STATE.pop(uid, None)
+            mins = max(1, int((banned - datetime.now(banned.tzinfo)).total_seconds() // 60))
+            return await m.reply_text(f"⛔ Temporary ban active hai. {mins} minute baad naya order try karein.")
         if not t.isdigit() or not (1 <= int(t) <= 999):
             return await m.reply_text("Number bhejo, jaise 1")
         STATE.pop(uid)
