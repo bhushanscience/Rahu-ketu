@@ -1067,7 +1067,7 @@ async def panel_kb():
         [B("ℹ️ Help text", "p:setting:help"), B("📤 Export CSV", "p:csv")],
         [B(f"Doremon: {'ON' if FEATURES['doremon_enabled'] else 'OFF'}", "p:toggle:doremon_enabled"),
          B(f"MST: {'ON' if FEATURES['mst_enabled'] else 'OFF'}", "p:toggle:mst_enabled")],
-        [B(f"MST Mode: {FEATURES['mst_mode'].title()}", "p:mode")],
+        [B(f"MST Mode: {FEATURES['mst_mode'].title()}", "p:mode"), B("🩺 MST Status", "p:mststatus")],
         [B(f"Palace Charge: {'ON' if FEATURES['feature_palace_charge'] else 'OFF'}", "p:toggle:feature_palace_charge"),
          B(f"Negotiation: {'ON' if FEATURES['feature_negotiation'] else 'OFF'}", "p:toggle:feature_negotiation")],
         [B(f"Customer New QR: {'ON' if FEATURES['feature_customer_regenerate_qr'] else 'OFF'}", "p:toggle:feature_customer_regenerate_qr")],
@@ -1090,6 +1090,22 @@ async def panel_cb(q, ctx, p):
         await put_setting("mst_mode", FEATURES["mst_mode"])
         await q.message.reply_text(f"✅ MST mode: {FEATURES['mst_mode'].title()}")
         return await q.message.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
+    if act == "mststatus":
+        s = mst.session_pool_status()
+        qstate = await queue.queue_snapshot(db)
+        paused = ", ".join(s.get("paused_accounts", [])) or "none"
+        active = ", ".join(s.get("active_order_keys", [])) or "none"
+        return await q.message.reply_text(
+            "🩺 MST Status\n"
+            f"Configured accounts: {s['configured_accounts']}\n"
+            f"Available accounts: {s['available_accounts']}\n"
+            f"Active orders: {s['active_orders']}\n"
+            f"Starting orders: {s['starting_orders']}\n"
+            f"Paused accounts: {paused}\n"
+            f"Active order IDs: {active}\n\n"
+            f"Queue: queued {qstate['queued']} | running {qstate['running']} | done {qstate['done']} | failed {qstate['failed']}\n"
+            "Account controls: /mstpause tg-ACCOUNT_ID and /mstunpause tg-ACCOUNT_ID"
+        )
     if act == "list":
         sts = ["awaiting_payment", "awaiting_mst_approval", "processing"] if p[2] == "awaiting_payment" else [p[2]]
         rows = await db.fetch("SELECT id,user_id,priority FROM dm_orders WHERE status=ANY($1) ORDER BY priority DESC, id DESC LIMIT 20", sts)
@@ -1159,6 +1175,23 @@ async def cmd_bans(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("No active customer bans.")
     lines = [f"{r['user_id']} | repeat level {r['ban_count']} | until {when(r['banned_until'])}" for r in rows]
     await update.message.reply_text("⛔ Active customer bans:\n" + "\n".join(lines))
+
+
+async def cmd_mst_pause(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS or not ctx.args:
+        return
+    account_id = ctx.args[0]
+    try:
+        await mst.block_account(account_id)
+        await db.execute(
+            """INSERT INTO dm_mst_account_qr_guard(account_id,is_paused,paused_at,banned_until)
+               VALUES($1,TRUE,now(),NULL)
+               ON CONFLICT(account_id) DO UPDATE
+               SET is_paused=TRUE,paused_at=now(),banned_until=NULL,updated_at=now()""",
+            account_id)
+        await update.message.reply_text(f"⏸️ MST account {account_id} paused. It will stay out of the pool until /mstunpause.")
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Pause nahi hua: {e}")
 
 
 async def cmd_mst_unpause(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1242,6 +1275,7 @@ async def main():
     app.add_handler(CommandHandler("o", cmd_order))
     app.add_handler(CommandHandler("unban", cmd_unban))
     app.add_handler(CommandHandler("bans", cmd_bans))
+    app.add_handler(CommandHandler("mstpause", cmd_mst_pause))
     app.add_handler(CommandHandler("mstunpause", cmd_mst_unpause))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
