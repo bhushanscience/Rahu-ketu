@@ -76,9 +76,12 @@ CREATE TABLE IF NOT EXISTS dm_customer_qr_guard(
 );
 CREATE TABLE IF NOT EXISTS dm_mst_account_qr_guard(
  account_id TEXT PRIMARY KEY, unpaid_count INT NOT NULL DEFAULT 0,
+ ban_count INT NOT NULL DEFAULT 0, banned_until TIMESTAMPTZ,
  is_paused BOOLEAN NOT NULL DEFAULT FALSE, paused_at TIMESTAMPTZ,
  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE dm_mst_account_qr_guard ADD COLUMN IF NOT EXISTS ban_count INT NOT NULL DEFAULT 0;
+ALTER TABLE dm_mst_account_qr_guard ADD COLUMN IF NOT EXISTS banned_until TIMESTAMPTZ;
 """
 
 MENU = [
@@ -243,12 +246,15 @@ async def settle_unpaid_qr(attempt_id):
                     """INSERT INTO dm_mst_account_qr_guard(account_id,unpaid_count)
                        VALUES($1,1) ON CONFLICT(account_id) DO UPDATE
                        SET unpaid_count=dm_mst_account_qr_guard.unpaid_count+1,updated_at=now()
-                       RETURNING unpaid_count,is_paused""", account_id
+                       RETURNING unpaid_count,is_paused,ban_count""", account_id
                 )
                 if ar["unpaid_count"] >= 3 and not ar["is_paused"]:
                     await conn.execute(
-                        """UPDATE dm_mst_account_qr_guard SET is_paused=TRUE,paused_at=now(),
-                           updated_at=now() WHERE account_id=$1""", account_id
+                        """UPDATE dm_mst_account_qr_guard
+                           SET is_paused=TRUE,paused_at=now(),
+                               banned_until=now()+make_interval(mins => (15 * power(2,ban_count))::int),
+                               ban_count=ban_count+1,unpaid_count=0,updated_at=now()
+                           WHERE account_id=$1""", account_id
                     )
                     account_paused = True
             return {"user_id": a["user_id"], "order_id": a["order_id"],
@@ -317,6 +323,35 @@ async def qr_expiry_worker(bot):
         except Exception:
             log.exception("QR expiry worker error")
         await asyncio.sleep(5)
+
+
+async def mst_account_ban_worker(bot):
+    """Automatically restore MST accounts when their escalating temporary ban expires."""
+    while True:
+        try:
+            rows = await db.fetch(
+                """SELECT account_id,banned_until,ban_count FROM dm_mst_account_qr_guard
+                   WHERE is_paused=TRUE AND banned_until IS NOT NULL AND banned_until<=now()
+                   ORDER BY banned_until LIMIT 20"""
+            )
+            for row in rows:
+                account_id = row["account_id"]
+                try:
+                    await mst.unblock_account(account_id)
+                    await db.execute(
+                        """UPDATE dm_mst_account_qr_guard
+                           SET is_paused=FALSE,unpaid_count=0,banned_until=NULL,paused_at=NULL,updated_at=now()
+                           WHERE account_id=$1 AND is_paused=TRUE AND banned_until<=now()""",
+                        account_id
+                    )
+                    await notify_admins(bot, f"✅ MST account {account_id} ka temporary ban expire ho gaya; account pool me restore kar diya.")
+                except Exception as e:
+                    log.warning("MST account %s auto-unpause pending: %s", account_id, e)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("MST temporary-ban worker error")
+        await asyncio.sleep(15)
 
 
 async def put_setting(key, value):
@@ -995,7 +1030,7 @@ async def cmd_mst_unpause(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         await mst.unblock_account(account_id)
         await db.execute(
-            "UPDATE dm_mst_account_qr_guard SET is_paused=FALSE,unpaid_count=0,paused_at=NULL,updated_at=now() WHERE account_id=$1",
+            "UPDATE dm_mst_account_qr_guard SET is_paused=FALSE,unpaid_count=0,banned_until=NULL,paused_at=NULL,updated_at=now() WHERE account_id=$1",
             account_id
         )
         await update.message.reply_text(f"✅ MST account {account_id} unpaused.")
@@ -1040,6 +1075,12 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
     await db.execute(SCHEMA)
+    # Expired MST temporary bans are cleared before session-pool initialization.
+    await db.execute(
+        """UPDATE dm_mst_account_qr_guard
+           SET is_paused=FALSE,unpaid_count=0,banned_until=NULL,paused_at=NULL,updated_at=now()
+           WHERE is_paused=TRUE AND banned_until IS NOT NULL AND banned_until<=now()"""
+    )
     # A crash during QR delivery leaves the outcome uncertain; quarantine rather than count/replay it.
     await db.execute("UPDATE dm_payment_attempts SET status='review',resolved_at=now() WHERE status='sending'")
     await queue.init_queue(db)
@@ -1060,7 +1101,7 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
     try:
-        paused_accounts = await db.fetch("SELECT account_id FROM dm_mst_account_qr_guard WHERE is_paused=TRUE")
+        paused_accounts = await db.fetch("SELECT account_id FROM dm_mst_account_qr_guard WHERE is_paused=TRUE AND (banned_until IS NULL OR banned_until>now())")
         await mst.init(blocked_accounts=[r["account_id"] for r in paused_accounts])
     except Exception as e:
         log.warning("MST userbot init nahi hua: %s", e)
@@ -1070,6 +1111,7 @@ async def main():
         await app.updater.start_polling(drop_pending_updates=True)
         spawn(autodeliver(app.bot))
         spawn(qr_expiry_worker(app.bot))
+        spawn(mst_account_ban_worker(app.bot))
         if mst.session_pool_status().get("configured_accounts", 0) > 0:
             await start_mst_queue_workers(app.bot)
         else:
