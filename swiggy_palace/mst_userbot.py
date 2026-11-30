@@ -286,7 +286,8 @@ async def init(blocked_accounts=None):
                 if not await client.is_user_authorized():
                     raise RuntimeError(f"Telegram session #{index} authorized nahi hai")
                 connected.append(client)
-                client._mst_account_id = f"mst-{index}"
+                me = await client.get_me()
+                client._mst_account_id = f"tg-{me.id}"
                 _clients_by_account[client._mst_account_id] = client
                 if client._mst_account_id not in _blocked_accounts:
                     q.put_nowait(client)
