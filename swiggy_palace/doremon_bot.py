@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIM
 CREATE TABLE IF NOT EXISTS dm_orders(
  id SERIAL PRIMARY KEY, user_id BIGINT, cart_link TEXT, addr_link TEXT, qty INT DEFAULT 1,
  screenshot_file_id TEXT, pending_qr_file_id TEXT, pending_qr_amount FLOAT8,
- pending_account_id TEXT, pending_bill_text TEXT,
+ pending_account_id TEXT, pending_bill_text TEXT, mst_account_id TEXT, mst_qr_message_id BIGINT,
  priority INT DEFAULT 0, status TEXT DEFAULT 'new', price FLOAT8, charge FLOAT8 DEFAULT 0,
  offer FLOAT8, quote_state TEXT DEFAULT 'none', neg_count INT DEFAULT 0, track TEXT, note TEXT,
  assigned TEXT, mst_order_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), activated_at TIMESTAMPTZ, done_at TIMESTAMPTZ);
@@ -107,6 +107,8 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_qr_file_id TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_qr_amount FLOAT8;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_account_id TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS pending_bill_text TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_account_id TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS mst_qr_message_id BIGINT;
 """
 
 MENU = [
@@ -119,7 +121,7 @@ ACTION = {
     "💬 Support": "support", "ℹ️ Help": "help",
 }
 STATUS = {
-    "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_mst_approval": "🛂 MST Approval", "awaiting_payment": "💳 Payment",
+    "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_mst_approval": "🛂 MST Approval", "awaiting_payment": "💳 Payment", "review": "⚠️ Manual Review",
     "active": "🟢 Active", "completed": "✅ Completed", "rejected": "❌ Rejected",
 }
 
@@ -859,8 +861,9 @@ async def process_mst_job(bot, job, worker_id):
         mode = FEATURES["mst_mode"]
         target_status = "processing" if mode == "manual" else "awaiting_payment"
         await db.execute(
-            "UPDATE dm_orders SET status=$4, price=$2, mst_order_id=$3 WHERE id=$1 AND status='processing'",
-            oid, price, info.get("order_id"), target_status)
+            """UPDATE dm_orders SET status=$4,price=$2,mst_order_id=$3,mst_account_id=$5,
+               mst_qr_message_id=$6 WHERE id=$1 AND status='processing'""",
+            oid, price, info.get("order_id"), target_status, info.get("account_id"), info.get("qr_message_id"))
         await event(oid, f"MST QR ready, Swiggy ₹{num(price)}; mode={mode}")
         if mode == "manual":
             if not ADMIN_IDS:
@@ -881,9 +884,10 @@ async def process_mst_job(bot, job, worker_id):
                 raise RuntimeError("MST QR could not be delivered to any admin")
             await db.execute(
                 """UPDATE dm_orders SET status='awaiting_mst_approval',pending_qr_file_id=$2,
-                   pending_qr_amount=$3,pending_account_id=$4,pending_bill_text=$5
+                   pending_qr_amount=$3,pending_account_id=$4,pending_bill_text=$5,
+                   mst_account_id=$4,mst_qr_message_id=$6
                    WHERE id=$1 AND status='processing'""",
-                oid, file_id, price, info.get("account_id"), info.get("bill_text"))
+                oid, file_id, price, info.get("account_id"), info.get("bill_text"), info.get("qr_message_id"))
             controls = Mk([[Btn("✅ Approve & send QR", callback_data=f"a:mstapprove:{oid}"),
                             Btn("❌ Reject MST order", callback_data=f"a:mstreject:{oid}")]])
             await notify_admins(bot, f"🛂 Order #{oid}: MST QR admin approval ke liye hold par hai.", controls)
