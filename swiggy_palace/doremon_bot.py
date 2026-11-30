@@ -1106,6 +1106,8 @@ async def user_cb(q, ctx, p):
         STATE[uid] = {"s": "offer", "oid": oid}
         await q.message.reply_text(f"🤝 Aap Palace charge kitna dena chahte ho? (₹{num(o['charge'])} se kam, number bhejo)")
     elif act == "cancel":
+        if o["status"] == "review":
+            return await q.message.reply_text("⚠️ Order manual review me hai. Duplicate order se bachne ke liye admin confirmation ke bina cancel nahi hoga.")
         if o["status"] == "processing":
             return await q.message.reply_text("Order abhi process ho raha hai, thodi der baad try karo.")
         await finish_reject(bot, oid, "Customer ne cancel kiya")
