@@ -1400,6 +1400,77 @@ async def cmd_mst_unpause(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Unpause nahi hua: {e}")
 
 
+async def cmd_resolve(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if len(ctx.args) < 2:
+        return await update.message.reply_text(
+            "Usage: /resolve ORDER_ID paid TRACKING_URL  OR  /resolve ORDER_ID unpaid")
+    try:
+        oid = int(ctx.args[0])
+    except ValueError:
+        return await update.message.reply_text("Order ID number me bhejo.")
+    outcome = ctx.args[1].lower()
+    o = await order(oid)
+    if not o or o["status"] != "review":
+        return await update.message.reply_text("Sirf manual-review orders resolve kiye ja sakte hain.")
+    active = str(oid) in mst.session_pool_status().get("active_order_keys", [])
+    if outcome == "paid":
+        if len(ctx.args) < 3 or not re.match(r"^https?://", ctx.args[2], re.I):
+            return await update.message.reply_text("Paid resolve ke liye valid tracking URL zaroori hai.")
+        if active:
+            try:
+                await mst.release_order(str(oid))
+            except Exception as e:
+                return await update.message.reply_text(f"MST session release nahi hua: {e}")
+        updated = await db.fetchrow(
+            """UPDATE dm_orders SET status='active',track=$2,activated_at=now(),done_at=NULL
+               WHERE id=$1 AND status='review' RETURNING *""", oid, ctx.args[2])
+        if not updated:
+            return await update.message.reply_text("Order status change nahi hua; dobara status check karo.")
+        await db.execute(
+            """UPDATE dm_payment_attempts SET status='paid',resolved_at=now()
+               WHERE id=(SELECT id FROM dm_payment_attempts WHERE order_id=$1 ORDER BY id DESC LIMIT 1)
+                 AND status IN ('sending','pending','review','unpaid')""", oid)
+        await event(oid, f"Admin {update.effective_user.id} manually resolved payment as paid")
+        await update.message.reply_text(f"✅ Order #{oid} manually marked paid.")
+        await update.message.reply_text(f"Customer tracking: {ctx.args[2]}")
+        await update.message.reply_text(f"Customer ko update bhej diya.")
+        await bot_send_resolve_notice(ctx, o["user_id"], oid, "paid", ctx.args[2])
+    elif outcome == "unpaid":
+        if active:
+            try:
+                cancelled = await mst.cancel_order(str(oid))
+                if not cancelled:
+                    return await update.message.reply_text("MST cancel session missing; manual verification required.")
+            except Exception as e:
+                return await update.message.reply_text(f"MST cancellation uncertain: {e}")
+        updated = await db.fetchrow(
+            """UPDATE dm_orders SET status='rejected',done_at=now(),pending_qr_file_id=NULL
+               WHERE id=$1 AND status='review' RETURNING id""", oid)
+        if not updated:
+            return await update.message.reply_text("Order status change nahi hua; dobara status check karo.")
+        await db.execute(
+            """UPDATE dm_payment_attempts SET status='unpaid',resolved_at=now()
+               WHERE id=(SELECT id FROM dm_payment_attempts WHERE order_id=$1 ORDER BY id DESC LIMIT 1)
+                 AND status IN ('sending','pending','review')""", oid)
+        await event(oid, f"Admin {update.effective_user.id} manually resolved payment as unpaid")
+        await update.message.reply_text(f"✅ Order #{oid} manually marked unpaid/rejected.")
+        await bot_send_resolve_notice(ctx, o["user_id"], oid, "unpaid", None)
+    else:
+        return await update.message.reply_text("Outcome paid ya unpaid hona chahiye.")
+
+
+async def bot_send_resolve_notice(ctx, user_id, oid, outcome, tracking):
+    try:
+        if outcome == "paid":
+            await ctx.bot.send_message(user_id, f"✅ Order #{oid}: admin ne payment manually verify kar di.\nTracking: {tracking}")
+        else:
+            await ctx.bot.send_message(user_id, f"Order #{oid}: admin review ke baad payment unpaid confirm hui aur order close kar diya gaya. Agar payment debit hui hai, Support par message bhejo.")
+    except Exception:
+        log.exception("Could not notify customer for manually resolved order %s", oid)
+
+
 async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return await update.message.reply_text("Sirf admin ke liye.")
@@ -1488,6 +1559,7 @@ async def main():
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", cmd_admin))
+    app.add_handler(CommandHandler("resolve", cmd_resolve))
     app.add_handler(CommandHandler("o", cmd_order))
     app.add_handler(CommandHandler("unban", cmd_unban))
     app.add_handler(CommandHandler("bans", cmd_bans))
