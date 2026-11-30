@@ -27,6 +27,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import mst_userbot as mst
+import mst_queue as queue
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("doremon")
@@ -518,32 +519,78 @@ async def finish_reject(bot, oid, reason):
 
 
 async def run_accept(bot, oid):
+    """Persist the accepted order in PostgreSQL; worker handles MST interaction."""
+    try:
+        job = await queue.enqueue_job(db, oid)
+        await event(oid, f"MST queue status: {job['status']}")
+        await notify_admins(bot, f"📥 Order #{oid} queue me add ho gaya. Position/status: {job['status']}")
+    except Exception as e:
+        log.exception("Could not enqueue accepted order %s", oid)
+        await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1 AND status='processing'", oid)
+        await event(oid, f"Queue error: {e}")
+        await notify_admins(bot, f"⚠️ Order #{oid} queue me add nahi hua: {e}")
+
+
+async def process_mst_job(bot, job, worker_id):
+    oid = int(job["order_id"])
     o = await order(oid)
+    if not o or o["status"] != "processing":
+        await queue.fail_job(db, job["id"], worker_id, "Order missing or no longer processing")
+        return
     try:
         info = await mst.start_order(str(oid), o["cart_link"], o["addr_link"])
+        price = None
+        if info.get("amount"):
+            try:
+                price = float(str(info["amount"]).replace(",", ""))
+            except ValueError:
+                pass
+        # Mark payment stage only after MST has returned a QR.
+        await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1 AND status='processing'", oid, price, info.get("order_id"))
+        await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
+        await bot.send_photo(o["user_id"], info["qr_bytes"],
+            caption=f"🛒 Order #{oid}\\n💰 Swiggy amount: ₹{num(price)}\\nQR scan karke pay karo, phir ✅ Paid dabao.\\n⏳ QR ~5 min me expire hota hai.",
+            reply_markup=pay_kb(oid))
+        charge = o["charge"] or 0
+        fid = await setting("palace_qr")
+        if charge > 0:
+            if fid:
+                await bot.send_photo(o["user_id"], fid, caption=f"💝 Palace charge: ₹{num(charge)}\\nIsko is QR par pay karo.")
+            else:
+                await bot.send_message(o["user_id"], f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
+        await queue.complete_job(db, job["id"], worker_id)
+        await notify_admins(bot, f"✅ Order #{oid}: QR customer ko bhej diya. Swiggy ₹{num(price)} | Palace charge ₹{num(charge)}")
     except Exception as e:
-        await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1", oid)
-        await event(oid, f"MST error: {e}")
-        return await notify_admins(bot, f"⚠️ Order #{oid} MST error:\n{e}\n\nOrder wapas 'new' me hai, dubara Accept karo.")
-    price = None
-    if info.get("amount"):
+        log.exception("MST queue job failed for order %s", oid)
+        # Do not blindly retry after MST may have created an order/QR: that could duplicate it.
+        await queue.fail_job(db, job["id"], worker_id, str(e))
+        await event(oid, f"MST worker error (manual review required): {e}")
+        await notify_admins(bot, f"⚠️ Order #{oid} worker error; duplicate MST order se bachne ke liye auto-retry nahi kiya. Manual review zaroori hai: {e}")
+
+
+async def mst_queue_worker(bot, worker_id):
+    """One polling worker per configured MST account; DB claims are cross-process safe."""
+    while True:
         try:
-            price = float(info["amount"].replace(",", ""))
-        except ValueError:
-            pass
-    await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1", oid, price, info.get("order_id"))
-    await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
-    charge = o["charge"] or 0
-    await bot.send_photo(o["user_id"], info["qr_bytes"],
-                         caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ QR ~5 min me expire hota hai.",
-                         reply_markup=pay_kb(oid))
-    fid = await setting("palace_qr")
-    if charge > 0:
-        if fid:
-            await bot.send_photo(o["user_id"], fid, caption=f"💝 Palace charge: ₹{num(charge)}\nIsko is QR par pay karo.")
-        else:
-            await bot.send_message(o["user_id"], f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
-    await notify_admins(bot, f"✅ Order #{oid}: QR customer ko bhej diya. Swiggy ₹{num(price)} | Palace charge ₹{num(charge)}")
+            job = await queue.claim_job(db, worker_id, lease_seconds=1200)
+            if job:
+                await process_mst_job(bot, job, worker_id)
+            else:
+                await asyncio.sleep(2)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("MST queue worker %s failed", worker_id)
+            await asyncio.sleep(5)
+
+
+async def start_mst_queue_workers(bot):
+    status = mst.session_pool_status()
+    count = max(1, int(status.get("configured_accounts", 0)))
+    await queue.recover_expired_jobs(db, lease_seconds=1200)
+    for index in range(count):
+        spawn(mst_queue_worker(bot, f"doremon-{index + 1}"))
+    log.info("Started %s PostgreSQL MST queue workers", count)
 
 
 async def run_verify(bot, oid):
@@ -729,6 +776,7 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
     await db.execute(SCHEMA)
+    await queue.init_queue(db)
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("o", cmd_order))
@@ -751,6 +799,10 @@ async def main():
         await app.start()
         await app.updater.start_polling(drop_pending_updates=True)
         spawn(autodeliver(app.bot))
+        if mst.session_pool_status().get("configured_accounts", 0) > 0:
+            await start_mst_queue_workers(app.bot)
+        else:
+            log.warning("No MST accounts configured; PostgreSQL queue workers not started")
         log.info("Doremon bot chal raha hai")
         await asyncio.Event().wait()
 
