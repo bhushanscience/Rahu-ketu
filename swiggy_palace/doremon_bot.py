@@ -1775,21 +1775,18 @@ async def run_accept(bot, oid):
 
 
 async def qr_expiry_watch(bot, oid):
-    # The database deadline is refreshed whenever a replacement QR is delivered.
-    await asyncio.sleep(300)
-    deadline = await db.fetchval("SELECT payment_deadline_at FROM dm_orders WHERE id=$1", oid)
-    if deadline and deadline > datetime.now(IST):
-        await asyncio.sleep((deadline - datetime.now(IST)).total_seconds())
+    # Count only from the latest successfully delivered QR; a quote alone has no payment deadline.
+    while True:
+        deadline = await db.fetchval("SELECT payment_deadline_at FROM dm_orders WHERE id=$1", oid)
+        if deadline is None:
+            return
+        now = datetime.now(deadline.tzinfo) if getattr(deadline, "tzinfo", None) else datetime.now(IST)
+        remaining = (deadline - now).total_seconds()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(remaining, 30))
     o = await order(oid)
     if not o or o["status"] != "awaiting_payment":
-        return
-    # If no QR was requested, the 5-minute Pay Now offer simply expires.
-    o = await order(oid)
-    if not o or o["status"] != "awaiting_payment":
-        return
-    if not o.get("payment_qr_requested_at"):
-        await finish_reject(bot, oid, "Payment QR was not requested within 5 minutes")
-        await notify_admins(bot, f"⏰ Order #{oid}: Pay Now deadline expired; order auto-rejected.")
         return
     # Let an in-flight customer verification finish before the expiry check.
     for _ in range(60):
