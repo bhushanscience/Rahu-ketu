@@ -251,7 +251,7 @@ Shape:
 {"action":"auto_reply_status","args":{}}
 {"action":"accept_order","args":{"order_id":123}}
 {"action":"reject_order","args":{"order_id":123,"reason":"optional short reason"}}
-Use answer for unsupported, ambiguous, or unclear requests. Auto-reply is only allowed for explicitly selected private user chats, never every group/channel by default. Bulk targets must be explicitly named/listed and capped at 20. For destructive/sensitive requests still return the requested action; the application will ask for confirmation. Never output markdown fences or extra text.
+Use answer for unsupported, ambiguous, or unclear requests. Auto-reply is only allowed for explicitly selected private user or bot chats, never groups/channels by default. Bot-chat auto-reply is one-shot to prevent bot-to-bot reply loops. Bulk targets must be explicitly named/listed and capped at 20. For destructive/sensitive requests still return the requested action; the application will ask for confirmation. Never output markdown fences or extra text.
 """
 
 
