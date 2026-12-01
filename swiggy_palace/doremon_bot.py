@@ -301,10 +301,15 @@ async def mirror_queue_join(uid, name):
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
             row = await conn.fetchrow("SELECT status FROM dm_mirror_queue WHERE user_id=$1", uid)
             if not row or row["status"] in ("cancelled", "completed", "failed"):
-                await conn.execute(
-                    "INSERT INTO dm_mirror_queue(user_id,customer_name,status,joined_at,last_activity_at) VALUES($1,$2,'waiting',now(),now()) ON CONFLICT(user_id) DO UPDATE SET customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),ended_at=NULL",
+                session_oid = await conn.fetchval(
+                    "INSERT INTO dm_orders(user_id,customer_name,status,interaction_type) VALUES($1,$2,'session','service_session') RETURNING id",
                     uid, (name or "Customer")[:80],
                 )
+                await conn.execute(
+                    "INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status,joined_at,last_activity_at) VALUES($1,$2,$3,'waiting',now(),now()) ON CONFLICT(user_id) DO UPDATE SET order_id=EXCLUDED.order_id,customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),ended_at=NULL",
+                    uid, session_oid, (name or "Customer")[:80],
+                )
+                await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'MST Agent Menu session started')", session_oid)
             active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             if active is None:
                 nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
