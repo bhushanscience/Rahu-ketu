@@ -1479,7 +1479,22 @@ async def zoner_auto_reply_worker():
                     if not fresh: continue
                     latest = fresh[-1]
                     if latest["sender"] != "Other":
-                        if int(latest["id"]) > int(row["last_bot_message_id"] or 0):
+                        # Take over only when the owner sends a new message after
+                        # the latest customer message. Merely being online or
+                        # sending an unrelated message must not pause auto-reply.
+                        latest_incoming = next(
+                            (
+                                message for message in reversed(messages)
+                                if message["sender"] == "Other"
+                                and int(message["id"]) < int(latest["id"])
+                            ),
+                            None,
+                        )
+                        is_owner_reply = (
+                            int(latest["id"]) > int(row["last_bot_message_id"] or 0)
+                            and latest_incoming is not None
+                        )
+                        if is_owner_reply:
                             mins=max(0,min(1440,int(cfg["takeover_min"])))
                             await db.execute("UPDATE dm_zoner_auto_replies SET last_message_id=$2,takeover_until=now()+($3*interval '1 minute'),updated_at=now() WHERE peer_id=$1",int(row["peer_id"]),int(latest["id"]),mins)
                         else:
