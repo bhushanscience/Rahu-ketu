@@ -235,7 +235,7 @@ async def ask_customer(prompt, *, context=""):
 ACTION_SCHEMA_PROMPT = """
 You are the intent parser for a Telegram management agent. Return ONLY one valid JSON object.
 Never invent IDs or targets. Use only these action values:
-answer, list_orders, order_status, telegram_dialogs, read_messages, search_messages, send_message, bulk_send_message, forward_messages, mark_read, delete_my_messages, leave_chat, mute_dialog, unmute_dialog, auto_reply_enable, auto_reply_disable, auto_reply_status, accept_order, reject_order.
+answer, list_orders, order_status, telegram_dialogs, read_messages, search_messages, send_message, bulk_send_message, forward_messages, mark_read, delete_my_messages, leave_chat, schedule_message, schedule_status, mute_dialog, unmute_dialog, auto_reply_enable, auto_reply_disable, auto_reply_status, accept_order, reject_order.
 Shape:
 {"action":"answer","text":"short Hinglish reply"}
 {"action":"list_orders","args":{"status":"all|new|processing|awaiting_payment|active|completed|rejected"}}
@@ -246,6 +246,8 @@ Shape:
 {"action":"mark_read","args":{"target":"exact title, username or numeric ID","category":"users|groups|channels"}}
 {"action":"delete_my_messages","args":{"target":"exact title, username or numeric ID","category":"users|groups|channels","count":3}}
 {"action":"leave_chat","args":{"target":"exact group/channel","category":"groups|channels"}}
+{"action":"schedule_message","args":{"target":"exact chat","category":"users|groups|channels","text":"message","delay_minutes":30}}
+{"action":"schedule_status","args":{}}
 {"action":"forward_messages","args":{"from_target":"source chat","from_category":"users|groups|channels","to_target":"destination chat","to_category":"users|groups|channels","limit":1}}
 {"action":"send_message","args":{"target":"exact title, username or numeric ID","category":"users|groups|channels","text":"exact message to send"}}
 {"action":"bulk_send_message","args":{"targets":[{"target":"exact title or username","category":"users|groups|channels"}],"text":"exact message to send"}}
@@ -295,6 +297,7 @@ async def plan(prompt, *, context=""):
         "bulk_send_message", "mute_dialog", "unmute_dialog", "auto_reply_enable",
         "auto_reply_disable", "auto_reply_status", "accept_order", "reject_order",
         "search_messages", "forward_messages", "mark_read", "delete_my_messages", "leave_chat",
+        "schedule_message", "schedule_status",
     }
     if action not in allowed:
         return {"action": "answer", "text": "Is request ke liye supported action nahi mila."}
@@ -309,7 +312,7 @@ async def plan(prompt, *, context=""):
         except (TypeError, ValueError):
             return {"action": "answer", "text": "Order ID clear nahi hai. Order number batao."}
     if action in ("mute_dialog", "unmute_dialog", "read_messages", "search_messages", "send_message",
-                  "auto_reply_enable", "auto_reply_disable", "mark_read", "delete_my_messages", "leave_chat"):
+                  "auto_reply_enable", "auto_reply_disable", "mark_read", "delete_my_messages", "leave_chat", "schedule_message"):
         target = str(args.get("target") or "").strip()
         category = str(args.get("category") or "").lower()
         if action in ("auto_reply_enable", "auto_reply_disable"):
@@ -321,6 +324,15 @@ async def plan(prompt, *, context=""):
         if not target or category not in allowed_categories:
             return {"action": "answer", "text": "Chat/group/channel ka exact naam ya username batao."}
         args["target"] = target[:120]
+        if action == "schedule_message":
+            message = str(args.get("text") or "").strip()
+            if not message or len(message) > 3500:
+                return {"action": "answer", "text": "Scheduled message 1 se 3500 characters ka hona chahiye."}
+            args["text"] = message
+            try:
+                args["delay_minutes"] = max(1, min(int(args.get("delay_minutes", 1)), 10080))
+            except (TypeError, ValueError):
+                args["delay_minutes"] = 1
         if action == "search_messages":
             query = str(args.get("query") or "").strip()
             if not query or len(query) > 200:
