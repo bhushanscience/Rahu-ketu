@@ -380,7 +380,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         prot=await get(db,"protected"); bl=await get(db,"blacklist")
         rows=await db.fetch("SELECT key,label,enabled,row_no,position FROM dm_menu_items ORDER BY row_no,position")
         kb=[[btn(("🟢 " if r["enabled"] else "⚫ ")+r["label"][:16],"menu_toggle:"+r["key"]),btn("✏️","menu_rename:"+r["key"]),btn("↑","menu_up:"+r["key"]),btn("↓","menu_down:"+r["key"])] for r in rows]
-        kb += [[btn("➕ Protected","list_protected"),btn("➕ Blacklist","list_blacklist")],[btn("➖ Remove list entry","list_remove")],[btn("↩️ Roll back last setting","rollback")],[btn("✏️ Edit Help","text_edit:help")],[btn("⬅️ Back","home")]]
+        kb += [[btn("➕ Protected","list_protected"),btn("➕ Blacklist","list_blacklist")],[btn("➖ Remove list entry","list_remove")],[btn("↩️ Roll back last setting","rollback")],[btn("✏️ Help","text_edit:help"),btn("✏️ Welcome","text_edit:welcome")],[btn("✏️ Broadcast footer","text_edit:broadcast_footer")],[btn("⬅️ Back","home")]]
         return await q.message.reply_text("🎛 CONTROL CENTER\nProtected: "+(", ".join(map(str,prot)) or "-")+"\nBlacklist: "+(", ".join(map(str,bl)) or "-"),reply_markup=K(kb))
     if act in ("menu_toggle","menu_rename","menu_up","menu_down"):
         key=p[1]
