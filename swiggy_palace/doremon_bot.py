@@ -1169,7 +1169,7 @@ async def admin_input(update, ctx, pend, t):
             return await m.reply_text("Order nahi mila.")
         rider = None if parts[0] == "-" else parts[0][:80]
         track = None if parts[1] == "-" else parts[1][:1000]
-        await db.execute("UPDATE dm_orders SET rider_number=$2,track=COALESCE($3,track),rider_verified=FALSE WHERE id=$1", oid, rider, track)
+        await db.execute("UPDATE dm_orders SET rider_number=$2,track=COALESCE($3,track),tracking_shared_at=CASE WHEN $3 IS NOT NULL THEN now() ELSE tracking_shared_at END,rider_verified=FALSE WHERE id=$1", oid, rider, track)
         await db.execute("INSERT INTO dm_order_rider_history(order_id,rider_number,tracking_url,verified,updated_by) VALUES($1,$2,$3,FALSE,$4)", oid, rider, track, m.from_user.id)
         await event(oid, "Rider details updated; awaiting verification")
         await bot.send_message(o["user_id"], f"🛵 Order #{oid}: rider details received, verification pending.")
@@ -1753,7 +1753,7 @@ async def panel_cb(q, ctx, p):
         o = await order(oid)
         if not o:
             return await q.message.reply_text("Order nahi mila.")
-        await db.execute("UPDATE dm_orders SET rider_verified=TRUE WHERE id=$1", oid)
+        await db.execute("UPDATE dm_orders SET rider_verified=TRUE,tracking_shared_at=COALESCE(tracking_shared_at,now()) WHERE id=$1", oid)
         await db.execute("UPDATE dm_order_rider_history SET verified=TRUE WHERE order_id=$1 AND id=(SELECT id FROM dm_order_rider_history WHERE order_id=$1 ORDER BY id DESC LIMIT 1)", oid)
         await event(oid, "Rider details verified by admin")
         await ctx.bot.send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['track'] or 'Awaiting'}", disable_web_page_preview=True)
