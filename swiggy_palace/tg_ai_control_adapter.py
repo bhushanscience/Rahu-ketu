@@ -51,8 +51,9 @@ async def init(db):
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ);
       CREATE TABLE IF NOT EXISTS dm_tgai_broadcast_items(
         id BIGSERIAL PRIMARY KEY, broadcast_id BIGINT NOT NULL REFERENCES dm_tgai_broadcasts(id) ON DELETE CASCADE,
-        peer_id BIGINT NOT NULL, target_name TEXT NOT NULL, message_id BIGINT,
+        peer_id BIGINT NOT NULL, target_name TEXT NOT NULL, target_username TEXT NOT NULL DEFAULT '', message_id BIGINT,
         status TEXT NOT NULL DEFAULT 'pending', error TEXT, sent_at TIMESTAMPTZ, UNIQUE(broadcast_id,peer_id));
+      ALTER TABLE dm_tgai_broadcast_items ADD COLUMN IF NOT EXISTS target_username TEXT NOT NULL DEFAULT '';
       CREATE TABLE IF NOT EXISTS dm_tgai_texts(
         key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by BIGINT, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
       CREATE TABLE IF NOT EXISTS dm_tgai_backups(
@@ -67,6 +68,10 @@ async def init(db):
       CREATE TABLE IF NOT EXISTS dm_zoner_reply_log(peer_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
       CREATE INDEX IF NOT EXISTS dm_zoner_reply_log_peer_time_idx ON dm_zoner_reply_log(peer_id,created_at);
     """)
+    # Interrupted jobs are recovered as paused. A send interrupted between Telegram
+    # acceptance and DB acknowledgement is marked uncertain, never blindly retried.
+    await db.execute("UPDATE dm_tgai_broadcast_items SET status='uncertain',error='Restart during send; review before retry' WHERE status='sending'")
+    await db.execute("UPDATE dm_tgai_broadcasts SET status='paused',finished_at=NULL WHERE status='running'")
     for key, value in DEFAULTS.items():
         await db.execute("INSERT INTO dm_tgai_config(key,value) VALUES($1,$2::jsonb) ON CONFLICT(key) DO NOTHING",
                          key, json.dumps(value))
@@ -128,7 +133,7 @@ async def home(q, db):
       reply_markup=home_kb(paused))
 
 async def dialogs(mst):
-    d=await mst.central_snapshot(limit=100)
+    d=await mst.central_snapshot(limit=500)
     return d if isinstance(d,dict) else {}
 
 async def run_broadcast(q,db,mst,aid,bid):
@@ -141,7 +146,9 @@ async def run_broadcast(q,db,mst,aid,bid):
         state=await db.fetchval("SELECT status FROM dm_tgai_broadcasts WHERE id=$1",bid)
         if state!='running' or await is_paused(db): break
         try:
-            if await blocked(db,item["peer_id"],item["target_name"]): raise PermissionError("protected/blacklisted")
+            if await blocked(db,item["peer_id"],item["target_name"],item.get("target_username","")):
+                raise PermissionError("protected/blacklisted")
+            await db.execute("UPDATE dm_tgai_broadcast_items SET status='sending',error=NULL WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"])
             mid=await mst.send_dialog_message(item["peer_id"],row["message"].replace("{name}",item["target_name"]))
             await db.execute("UPDATE dm_tgai_broadcast_items SET status='sent',message_id=$3,sent_at=now() WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],int(mid))
         except Exception as exc:
@@ -161,6 +168,7 @@ async def run_broadcast(q,db,mst,aid,bid):
 async def broadcast_picker(q,mst,aid,category="users",page=0):
     data=await dialogs(mst); items=data.get(category,[])
     page=max(0,min(int(page),max(0,(len(items)-1)//8)))
+    PENDING.touch(aid)
     selected=PENDING.setdefault(aid,{"step":"bc_pick","selected":[]})["selected"]
     selected_ids={int(x["id"]) for x in selected}
     start=page*8; shown=items[start:start+8]
@@ -376,7 +384,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
     if act=="control":
         prot=await get(db,"protected"); bl=await get(db,"blacklist")
         rows=await db.fetch("SELECT key,label,enabled,row_no,position FROM dm_menu_items ORDER BY row_no,position")
-        kb=[[btn(("🟢 " if r["enabled"] else "⚫ ")+r["label"][:16],"menu_toggle:"+r["key"]),btn("✏️","menu_rename:"+r["key"]),btn("↑","menu_up:"+r["key"]),btn("↓","menu_down:"+r["key"])] for r in rows]
+        kb=[[btn(("🟢 " if r["enabled"] else "⚫ ")+r["label"][:16],"menu_toggle:"+r["key"]),btn("✏️ Emoji/label","menu_rename:"+r["key"]),btn("↑","menu_up:"+r["key"]),btn("↓","menu_down:"+r["key"])] for r in rows]
         kb += [[btn("➕ Protected","list_protected"),btn("➕ Blacklist","list_blacklist")],[btn("➖ Remove list entry","list_remove")],[btn("↩️ Roll back last setting","rollback")],[btn("✏️ Help","text_edit:help"),btn("✏️ Welcome","text_edit:welcome")],[btn("✏️ Broadcast footer","text_edit:broadcast_footer")],[btn("⬅️ Back","home")]]
         return await q.message.reply_text("🎛 CONTROL CENTER\nProtected: "+(", ".join(map(str,prot)) or "-")+"\nBlacklist: "+(", ".join(map(str,bl)) or "-"),reply_markup=K(kb))
     if act in ("menu_toggle","menu_rename","menu_up","menu_down"):
@@ -425,11 +433,16 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         if int(today_sent or 0)+len(targets)>int(await get(db,"daily_limit")): return await q.message.reply_text("Daily broadcast limit reached.")
         bid=await db.fetchval("INSERT INTO dm_tgai_broadcasts(admin_id,message,targets,status) VALUES($1,$2,$3::jsonb,'running') RETURNING id",aid,msg,json.dumps(targets))
         for x in targets:
-            await db.execute("INSERT INTO dm_tgai_broadcast_items(broadcast_id,peer_id,target_name) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",bid,x["id"],x["name"])
+            await db.execute("INSERT INTO dm_tgai_broadcast_items(broadcast_id,peer_id,target_name,target_username) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",bid,x["id"],x["name"],x.get("username",""))
         PENDING.pop(aid,None); admin_pending.pop(aid,None)
         return await run_broadcast(q,db,mst,aid,bid)
-    if act in ("bc_pause","bc_resume","bc_stop","bc_undo"):
+    if act in ("bc_pause","bc_resume","bc_stop","bc_undo","bc_undo_confirm"):
         bid=int(p[1])
+        if act=="bc_undo":
+            count=await db.fetchval("SELECT COUNT(*) FROM dm_tgai_broadcast_items WHERE broadcast_id=$1 AND status='sent' AND message_id IS NOT NULL",bid)
+            return await q.message.reply_text(
+                f"Broadcast #{bid}: {int(count or 0)} sent messages can be deleted. Continue?",
+                reply_markup=K([[btn("⚠️ Confirm deletion",f"bc_undo_confirm:{bid}")],[btn("Cancel","status")]]))
         if act=="bc_pause":
             await db.execute("UPDATE dm_tgai_broadcasts SET status='paused' WHERE id=$1 AND status='running'",bid)
             return await q.message.reply_text("Broadcast paused.")
@@ -491,7 +504,7 @@ async def input_text(update, text, db, mst, admin_pending):
         PENDING[aid]={"step":"bc_confirm","targets":st["targets"],"message":message}
         names="\n".join("• "+x["name"] for x in st["targets"])
         admin_pending.pop(aid,None)
-        return await update.message.reply_text(f"⚠️ PREVIEW ({len(st['targets'])} targets)\n{names}\n\n{t[:1000]}",
+        return await update.message.reply_text(f"⚠️ PREVIEW ({len(st['targets'])} targets)\n{names}\n\n{message[:1000]}",
           reply_markup=K([[btn("✅ Confirm Send","bc_send"),btn("❌ Cancel","home")]]))
     if step=="ar_instruction_edit":
         await db.execute("UPDATE dm_zoner_auto_replies SET instruction=$2,updated_at=now() WHERE peer_id=$1",st["peer_id"],t[:500])
@@ -553,12 +566,39 @@ async def input_text(update, text, db, mst, admin_pending):
     if step=="restore_json":
         try:
             payload=json.loads(t)
-            if payload.get("version")!=1 or not isinstance(payload.get("config"),dict): raise ValueError("Invalid backup")
+            if not isinstance(payload,dict) or payload.get("version")!=1 or not isinstance(payload.get("config"),dict):
+                raise ValueError("Invalid backup structure")
+            if not isinstance(payload.get("texts",{}),dict): raise ValueError("Invalid backup texts")
+            limits={"gap_min":(3,30),"gap_max":(3,60),"daily_limit":(1,5000),"reply_delay":(0,30),"reply_hour_limit":(1,60),"takeover_min":(0,1440),"loop_limit":(1,20),"retention_days":(1,365),"state_ttl_min":(1,1440)}
+            validated={}
             for key,value in payload["config"].items():
-                if key in DEFAULTS: await put(db,key,value,aid)
-            for key,value in (payload.get("texts") or {}).items():
-                if key in ("help","welcome","broadcast_footer") and isinstance(value,str):
-                    await db.execute("INSERT INTO dm_tgai_texts(key,value,updated_by) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET value=$2,updated_by=$3,updated_at=now()",key,value[:3000],aid)
+                if key not in DEFAULTS: continue
+                if key in ("paused","feat_broadcast","feat_autoreply","feat_schedule","feat_ai","typing"):
+                    if not isinstance(value,bool): raise ValueError(f"{key} must be boolean")
+                elif key in limits:
+                    lo,hi=limits[key]
+                    if isinstance(value,bool) or not isinstance(value,int) or not lo<=value<=hi: raise ValueError(f"{key} out of range")
+                elif key in ("quiet_start","quiet_end"):
+                    import re
+                    if not isinstance(value,str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",value): raise ValueError(f"{key} must be HH:MM")
+                elif key=="brain":
+                    if value not in ("both_equal","gemini_first","groq_first"): raise ValueError("Invalid AI strategy")
+                elif key in ("gemini_model","groq_model"):
+                    if not isinstance(value,str) or len(value)>100: raise ValueError(f"Invalid {key}")
+                elif key in ("protected","blacklist"):
+                    if not isinstance(value,list) or len(value)>500 or any(not isinstance(x,(str,int)) or len(str(x))>100 for x in value): raise ValueError(f"Invalid {key} list")
+                validated[key]=value
+            if validated.get("gap_min",await get(db,"gap_min"))>validated.get("gap_max",await get(db,"gap_max")):
+                raise ValueError("gap_min cannot exceed gap_max")
+            valid_texts={}
+            for key,value in payload.get("texts",{}).items():
+                if key in ("help","welcome","broadcast_footer"):
+                    if not isinstance(value,str) or len(value)>3000: raise ValueError(f"Invalid text: {key}")
+                    valid_texts[key]=value
+            async with db.transaction():
+                for key,value in validated.items(): await put(db,key,value,aid)
+                for key,value in valid_texts.items():
+                    await db.execute("INSERT INTO dm_tgai_texts(key,value,updated_by) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET value=$2,updated_by=$3,updated_at=now()",key,value,aid)
             PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"restore","settings/texts")
             return await update.message.reply_text("Backup restored. Orders, payment records and sessions untouched.")
         except Exception as exc: return await update.message.reply_text("Invalid backup: "+str(exc)[:150])
