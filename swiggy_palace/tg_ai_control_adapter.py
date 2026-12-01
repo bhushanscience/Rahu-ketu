@@ -88,7 +88,9 @@ async def dialogs(mst):
 async def callback(q, ctx, p, db, mst, admin_pending):
     aid=q.from_user.id
     act=p[0] if p else "home"
-    if act in ("home","back"): return await home(q,db)
+    if act in ("home","back"):
+        PENDING.pop(aid,None); admin_pending.pop(aid,None)
+        return await home(q,db)
     if act=="pause":
         await put(db,"paused",not await is_paused(db),aid)
         return await home(q,db)
@@ -156,8 +158,14 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         keys=("feat_broadcast","feat_autoreply","feat_schedule","feat_ai","gap_min","gap_max","daily_limit")
         vals={k:await get(db,k) for k in keys}
         kb=[[btn(f"{'🟢' if vals[k] else '🔴'} {k}",f"toggle:{k}")] for k in keys[:4]]
+        kb += [[btn(f"✏️ {k}: {vals[k]}",f"setval:{k}")] for k in ("gap_min","gap_max","daily_limit")]
         kb.append([btn("⬅️ Back","home")])
         return await q.message.reply_text("\n".join(f"{k}: {v}" for k,v in vals.items()),reply_markup=K(kb))
+    if act=="setval":
+        key=p[1]
+        if key not in ("gap_min","gap_max","daily_limit"): return
+        PENDING[aid]={"step":"setting_value","key":key}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text(f"{key} ka naya integer value bhejo.")
     if act=="toggle":
         key=p[1]
         if key not in ("feat_broadcast","feat_autoreply","feat_schedule","feat_ai"): return
@@ -251,6 +259,18 @@ async def input_text(update, text, db, mst, admin_pending):
                          x["id"],x["name"],st["message"],int(t),aid)
         PENDING.pop(aid,None); await log(db,aid,"schedule_add",x["name"])
         return await update.message.reply_text("✅ Schedule saved.",reply_markup=K([[btn("⬅️ Schedules","schedules")]]))
+    if step=="setting_value":
+        key=st["key"]
+        limits={"gap_min":(3,30),"gap_max":(3,60),"daily_limit":(1,5000)}
+        if not t.isdigit() or not limits[key][0] <= int(t) <= limits[key][1]:
+            return await update.message.reply_text(f"{limits[key][0]}–{limits[key][1]} ke beech number bhejo.")
+        value=int(t)
+        if key=="gap_min" and value>int(await get(db,"gap_max")):
+            return await update.message.reply_text("Min gap max gap se bada nahi ho sakta.")
+        if key=="gap_max" and value<int(await get(db,"gap_min")):
+            return await update.message.reply_text("Max gap min gap se chhota nahi ho sakta.")
+        await put(db,key,value,aid); PENDING.pop(aid,None)
+        return await update.message.reply_text("✅ Setting saved.",reply_markup=K([[btn("⬅️ Settings","settings")]]))
     if step=="list_add":
         key=st["key"]; vals=await get(db,key); val=t.lstrip("@")
         if val and val not in vals: vals.append(val); await put(db,key,vals,aid)
