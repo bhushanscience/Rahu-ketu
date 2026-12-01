@@ -426,18 +426,21 @@ async def mirror_queue_start(bot, uid):
             status_verified = False
             log.exception("MST provider status unavailable after activation failure")
         safety_lock = (not status_verified) or quarantine_count > 0
-        if safety_lock:
-            log.error(
-                "Tatkal activation failed for %s; quarantined=%s; healthy pool remains available",
-                uid, quarantine_count,
-            )
-        else:
-            log.exception("Tatkal service activation failed for %s; no provider client quarantined, queue may continue", uid)
+        log.exception(
+            "MST mirror activation failed for customer %s via configured provider; "
+            "provider=%s; quarantined=%s; status_verified=%s; safety_lock=%s",
+            uid, getattr(mst, "MST_BOT", "unknown"), quarantine_count, status_verified, safety_lock,
+        )
         try:
             await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch. Aap baad mein dobara try kar sakte hain.", reply_markup=await menu_keyboard())
         except Exception:
             pass
-        await notify_admins(bot, f"⚠️ Customer {uid} ka MST activation fail hua ({type(exc).__name__}); quarantined clients: {quarantine_count}. Healthy MST sessions available hon to queue continue karegi.")
+        await notify_admins(
+            bot,
+            f"⚠️ Customer {uid} ka MST activation fail hua. Provider: @{getattr(mst, 'MST_BOT', 'unknown')}. "
+            f"Error: {type(exc).__name__}: {str(exc)[:450]}. Quarantined clients: {quarantine_count}. "
+            "Provider response verify hone tak payment QR issue nahi hoga."
+        )
         spawn(mirror_queue_promote(bot))
 
 
