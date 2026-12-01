@@ -434,6 +434,15 @@ async def zoner_execute_confirmed(bot, admin_id, action, args):
                 return "Auto-reply sirf private user/bot chats ke liye available hai."
             await db.execute("UPDATE dm_zoner_auto_replies SET enabled=FALSE,updated_at=now() WHERE peer_id=$1", int(item["id"]))
             return f"⏸️ AI auto-reply OFF: {item['name']}."
+        if action == "mark_read":
+            await mst.mark_dialog_read(item["id"])
+            return f"✅ {item['name']} marked as read."
+        if action == "delete_my_messages":
+            deleted = await mst.delete_my_dialog_messages(item["id"], args.get("count", 1))
+            return f"🗑 {deleted} aapke messages {item['name']} se delete hue."
+        if action == "leave_chat":
+            await mst.leave_dialog(item["id"])
+            return f"✅ {item['name']} group/channel se leave kar diya."
         muted = action == "mute_dialog"
         await mst.central_set_muted(item["id"], muted)
         return f"✅ {item['name']} {'mute' if muted else 'unmute'} ho gaya."
