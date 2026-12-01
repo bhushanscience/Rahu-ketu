@@ -1163,7 +1163,10 @@ async def user_input(update, ctx, uid, t):
         except Exception:
             st["busy"] = False
             log.exception("Customer services menu action failed")
-            return await m.reply_text("⚠️ Request abhi complete nahi hui. Latest keyboard se dobara try karein.")
+            await mirror_queue_finish(ctx.bot, uid, "rejected")
+            await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+            await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
+            return await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
     if s == "cart":
         u = link(t, "swig.gy", "/gc/")
         if not u:
@@ -1399,7 +1402,10 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         st["busy"] = False
         log.exception("Customer service media relay failed")
-        return await m.reply_text("⚠️ File forward nahi ho payi. File chhoti karke dobara try karein.")
+        await mirror_queue_finish(ctx.bot, uid, "rejected")
+        await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+        await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
+        return await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
 
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
@@ -1425,7 +1431,10 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             st["busy"] = False
             log.exception("Customer services menu photo relay failed")
-            await m.reply_text("⚠️ Photo forward nahi ho payi. Dobara try karein.")
+            await mirror_queue_finish(ctx.bot, uid, "rejected")
+            await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+            await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
+            await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
     elif not await is_admin(uid):
         expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND payment_qr_requested_at IS NOT NULL AND payment_deadline_at < now() ORDER BY id DESC LIMIT 1", uid)
         if expired:
