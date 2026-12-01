@@ -1411,7 +1411,7 @@ async def telegram_schedule_worker():
                 """WITH due AS (
                      SELECT id FROM dm_telegram_schedules
                      WHERE status='pending' AND send_at<=now()
-                     ORDER BY send_at FOR UPDATE SKIP LOCKED LIMIT 10
+                     ORDER BY send_at LIMIT 10 FOR UPDATE SKIP LOCKED
                    )
                    UPDATE dm_telegram_schedules s SET status='sending'
                    FROM due WHERE s.id=due.id
