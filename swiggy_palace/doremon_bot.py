@@ -1423,10 +1423,12 @@ async def telegram_schedule_worker():
                    )
                    UPDATE dm_telegram_schedules s SET status='sending'
                    FROM due WHERE s.id=due.id
-                   RETURNING s.id,s.peer_id,s.target_name,s.message"""
+                   RETURNING s.id,s.peer_id,s.target_name,s.message,s.target_username"""
             )
             for row in rows:
                 try:
+                    if await tg_ai_control.blocked(db, int(row["peer_id"]), row["target_name"], row["target_username"]):
+                        raise PermissionError("protected/blacklisted target")
                     await mst.send_dialog_message(int(row["peer_id"]), row["message"])
                     await db.execute(
                         "UPDATE dm_telegram_schedules SET status='sent',sent_at=now(),last_error=NULL WHERE id=$1",
@@ -1451,11 +1453,11 @@ async def zoner_auto_reply_worker():
             if await tg_ai_control.is_paused(db) or not await tg_ai_control.get(db, "feat_autoreply"):
                 continue
             rows = await db.fetch(
-                "SELECT peer_id,target_name,peer_type,style,instruction,last_message_id FROM dm_zoner_auto_replies WHERE enabled=TRUE ORDER BY updated_at ASC LIMIT 50"
+                "SELECT peer_id,target_name,target_username,peer_type,style,instruction,last_message_id FROM dm_zoner_auto_replies WHERE enabled=TRUE ORDER BY updated_at ASC LIMIT 50"
             )
             for row in rows:
                 try:
-                    if await tg_ai_control.blocked(db, int(row["peer_id"]), row["target_name"]):
+                    if await tg_ai_control.blocked(db, int(row["peer_id"]), row["target_name"], row["target_username"]):
                         continue
                     messages = await mst.read_dialog_messages(int(row["peer_id"]), 20)
                     fresh = [m for m in messages if int(m["id"]) > int(row["last_message_id"])]
