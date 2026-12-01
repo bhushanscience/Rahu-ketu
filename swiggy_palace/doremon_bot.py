@@ -1762,7 +1762,7 @@ async def panel_cb(q, ctx, p):
         await db.execute("UPDATE dm_orders SET rider_verified=TRUE,tracking_shared_at=COALESCE(tracking_shared_at,now()) WHERE id=$1", oid)
         await db.execute("UPDATE dm_order_rider_history SET verified=TRUE WHERE order_id=$1 AND id=(SELECT id FROM dm_order_rider_history WHERE order_id=$1 ORDER BY id DESC LIMIT 1)", oid)
         await event(oid, "Rider details verified by admin")
-        await ctx.bot.send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['rider_tracking_url'] or o['track'] or 'Awaiting'}", disable_web_page_preview=True)
+        await ctx.bot.send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['rider_tracking_url'] or o['rider_tracking_url'] or o['track'] or 'Awaiting'}", disable_web_page_preview=True)
         return await q.message.reply_text(f"Order #{oid} rider details verified.", reply_markup=await panel_kb())
     if act == "admins":
         if not await is_owner(aid):
