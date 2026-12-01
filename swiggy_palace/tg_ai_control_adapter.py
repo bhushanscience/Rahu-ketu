@@ -112,6 +112,21 @@ async def callback(q, ctx, p, db, mst, admin_pending):
     if act=="pause":
         await put(db,"paused",not await is_paused(db),aid)
         return await home(q,db)
+    if act=="help":
+        body=await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","help")
+        body=body or "TG AI Control: Broadcast, Auto-Reply, Chats & Lists, Scheduled, Orders, MST Workflow, AI Command, Status & Logs, Settings, Control Center, Backup/Restore and Pause All. Sending actions require preview and confirmation."
+        return await q.message.reply_text("❓ TG AI CONTROL HELP\\n━━━━━━━━━━━━━━━━\\n"+body,reply_markup=K([[btn("✏️ Edit Help","text_edit:help")],[btn("⬅️ Back","home")]]))
+    if act=="backup":
+        if len(p)>1 and p[1]=="restore":
+            PENDING[aid]={"step":"restore_json"}; admin_pending[aid]=("tgai",)
+            return await q.message.reply_text("Backup JSON text bhejo. Sirf TG AI Control settings/texts restore honge; orders, payments, sessions aur customer records touch nahi honge.")
+        cfg=await db.fetch("SELECT key,value FROM dm_tgai_config ORDER BY key")
+        texts=await db.fetch("SELECT key,value FROM dm_tgai_texts ORDER BY key")
+        payload={"version":1,"config":{x["key"]:x["value"] for x in cfg},"texts":{x["key"]:x["value"] for x in texts}}
+        raw=json.dumps(payload,ensure_ascii=False,indent=2)
+        await db.execute("INSERT INTO dm_tgai_backups(admin_id,payload) VALUES($1,$2::jsonb)",aid,raw)
+        file=io.BytesIO(raw.encode("utf-8")); file.name="tg-ai-control-backup.json"
+        return await q.message.reply_document(file,caption="TG AI Control settings backup.",reply_markup=K([[btn("♻️ Restore Backup","backup:restore")],[btn("⬅️ Back","home")]]))
     if act=="broadcast":
         if not await get(db,"feat_broadcast"): return await q.message.reply_text("Broadcast OFF hai.")
         PENDING[aid]={"step":"bc_targets"}; admin_pending[aid]=("tgai",)
