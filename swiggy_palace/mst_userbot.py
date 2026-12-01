@@ -244,6 +244,7 @@ class MstSession:
 
 # ---------------- account pool + public functions ----------------
 _pool = None
+_init_lock = asyncio.Lock()
 _active = {}
 
 
@@ -251,32 +252,40 @@ async def init():
     global _pool
     if _pool is not None:
         return
-    if not SESSION_STRINGS:
-        raise RuntimeError("SESSION_STRINGS khali hai (python mst_userbot.py login se banao)")
-    q = asyncio.Queue()
-    seen_accounts = set()
-    for session_string in SESSION_STRINGS:
-        c = TelegramClient(StringSession(session_string), API_ID, API_HASH)
-        await c.connect()
-        if not await c.is_user_authorized():
-            await c.disconnect()
-            raise RuntimeError("Ek session string valid nahi hai, dubara login karo")
-        me = await c.get_me()
-        if getattr(me, "bot", False):
-            await c.disconnect()
-            raise RuntimeError(
-                "SESSION_STRINGS me bot-auth session mila. MST automation ke liye "
-                "authorized personal Telegram user-account session chahiye; bot token/session nahi."
-            )
-        if me.id in seen_accounts:
-            await c.disconnect()
-            raise RuntimeError(
-                "SESSION_STRINGS me same Telegram account duplicate hai. Har parallel slot ke liye "
-                "alag authorized account session use karo."
-            )
-        seen_accounts.add(me.id)
-        q.put_nowait(c)
-    _pool = q
+    async with _init_lock:
+        if _pool is not None:
+            return
+        if not API_ID or not API_HASH:
+            raise RuntimeError("API_ID aur API_HASH Render environment mein configure nahi hain.")
+        if not SESSION_STRINGS:
+            raise RuntimeError("SESSION_STRINGS khali hai (python mst_userbot.py login se banao)")
+        q = asyncio.Queue()
+        seen_accounts = set()
+        connected = []
+        try:
+            for session_string in SESSION_STRINGS:
+                client = TelegramClient(StringSession(session_string), API_ID, API_HASH)
+                await client.connect()
+                connected.append(client)
+                if not await client.is_user_authorized():
+                    raise RuntimeError("Ek session string valid nahi hai, dubara login karo")
+                me = await client.get_me()
+                if getattr(me, "bot", False):
+                    raise RuntimeError(
+                        "SESSION_STRINGS me bot-auth session mila. MST automation ke liye "
+                        "authorized personal Telegram user-account session chahiye; bot token/session nahi."
+                    )
+                if me.id in seen_accounts:
+                    raise RuntimeError(
+                        "SESSION_STRINGS me same Telegram account duplicate hai. Har parallel slot ke liye "
+                        "alag authorized account session use karo."
+                    )
+                seen_accounts.add(me.id)
+                q.put_nowait(client)
+        except Exception:
+            await asyncio.gather(*(client.disconnect() for client in connected), return_exceptions=True)
+            raise
+        _pool = q
 
 
 def _release(key):
