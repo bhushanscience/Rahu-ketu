@@ -191,7 +191,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
     if act=="help":
         body=await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","help")
         body=body or "TG AI Control: Broadcast, Auto-Reply, Chats & Lists, Scheduled, Orders, MST Workflow, AI Command, Status & Logs, Settings, Control Center, Backup/Restore and Pause All. Sending actions require preview and confirmation."
-        return await q.message.reply_text("❓ TG AI CONTROL HELP\\n━━━━━━━━━━━━━━━━\\n"+body,reply_markup=K([[btn("✏️ Edit Help","text_edit:help")],[btn("⬅️ Back","home")]]))
+        return await q.message.reply_text("❓ TG AI CONTROL HELP\n━━━━━━━━━━━━━━━━\n"+body,reply_markup=K([[btn("✏️ Edit Help","text_edit:help")],[btn("⬅️ Back","home")]]))
     if act=="backup":
         if len(p)>1 and p[1]=="restore":
             PENDING[aid]={"step":"restore_json"}; admin_pending[aid]=("tgai",)
@@ -489,7 +489,7 @@ async def input_text(update, text, db, mst, admin_pending):
         return await update.message.reply_text("Scheduled message text bhejo.")
     if step=="bc_message":
         footer=await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","broadcast_footer")
-        message=(t+"\\n\\n"+footer) if footer else t
+        message=(t+"\n\n"+footer) if footer else t
         if not message or len(message)>3500: return await update.message.reply_text("Message plus footer 1–3500 characters.")
         PENDING[aid]={"step":"bc_confirm","targets":st["targets"],"message":message}
         names="\n".join("• "+x["name"] for x in st["targets"])
