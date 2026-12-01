@@ -413,6 +413,7 @@ async def mirror_queue_finish(bot, uid, status="completed"):
         log.exception("MST session cleanup failed for customer %s; provider client quarantined", uid)
         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
         await notify_admins(bot, f"🚨 MST session cleanup failed for customer {uid}. Session client quarantined; Tatkal queue SAFETY LOCKED. Admin must verify provider session cleanup before unlocking.")
+    await mirror_log(uid, "system", "session", "MST session " + (status if cleanup_ok else "failed; cleanup unconfirmed"))
     STATE.pop(uid, None)
     await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
     await mirror_queue_promote(bot)
