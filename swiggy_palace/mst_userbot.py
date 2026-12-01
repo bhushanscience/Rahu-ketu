@@ -63,6 +63,8 @@ STEP_TIMEOUT = 25        # har step ka intezaar (sec)
 VERIFY_TIMEOUT = 330     # payment verify ka max intezaar (MST bot 5 min me auto-verify karta hai)
 VERIFY_RETRY = 45        # itne sec baad Verify dubara dabao
 HOLD_MAX = 20 * 60       # account itni der se zyada order par atka na rahe
+MST_QUEUE_WAIT_SECONDS = max(60, int(os.environ.get("MST_QUEUE_WAIT_SECONDS", "900")))
+MAX_PARALLEL_ORDER_TARGET = 15
 
 
 class MstError(Exception):
@@ -285,7 +287,7 @@ def _release(key):
         _pool.put_nowait(s.c)
 
 
-async def start_order(order_key, group_link, address_link, wait_free=60):
+async def start_order(order_key, group_link, address_link, wait_free=MST_QUEUE_WAIT_SECONDS):
     await init()
     if order_key in _active:
         raise MstError("Is order ka MST session pehle se chal raha hai")
@@ -492,7 +494,8 @@ async def userbot_status():
         "idle_sessions": _pool.qsize() if _pool is not None else 0,
         "active_orders": len(_active),
         "active_order_keys": [str(key) for key in list(_active.keys())[:15]],
-        "parallel_order_capacity": min(15, len(SESSION_STRINGS)),
+        "parallel_order_capacity": min(MAX_PARALLEL_ORDER_TARGET, len(SESSION_STRINGS)),
+        "queue_wait_seconds": MST_QUEUE_WAIT_SECONDS,
     }
 
 
