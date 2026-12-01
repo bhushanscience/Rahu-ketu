@@ -396,8 +396,10 @@ class MstMirrorSession:
             lambda: asyncio.create_task(mirror_close(key))
         )
 
-    async def _collect(self, timeout=10):
-        end = time.monotonic() + max(2, timeout)
+    async def _collect(self, timeout=4):
+        # Short polling window keeps the customer UI responsive; the loop still
+        # waits briefly for multi-message MST menu responses to finish.
+        end = time.monotonic() + max(1.5, timeout)
         quiet_until = None
         updates = []
         while time.monotonic() < end:
@@ -441,10 +443,10 @@ class MstMirrorSession:
                     "media": media,
                     "media_kind": media_kind,
                 })
-                quiet_until = time.monotonic() + 1.2
+                quiet_until = time.monotonic() + 0.55
             if updates and quiet_until and time.monotonic() >= quiet_until:
                 break
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.35)
         return updates
 
     async def start(self):
@@ -467,7 +469,7 @@ class MstMirrorSession:
             )
             self.seen[int(msg.id)] = fingerprint
         await self.c.send_message(MST_BOT, "/start")
-        return await self._collect(timeout=15)
+        return await self._collect(timeout=6)
 
     async def send_text(self, text):
         value = str(text or "").strip()
@@ -475,7 +477,7 @@ class MstMirrorSession:
             raise MstError("Message 1–3500 characters ka hona chahiye")
         async with self.lock:
             await self.c.send_message(MST_BOT, value)
-            return await self._collect(timeout=10)
+            return await self._collect(timeout=4)
 
     async def send_media(self, data, caption="", filename="upload.jpg"):
         if not data:
@@ -484,7 +486,7 @@ class MstMirrorSession:
             stream = io.BytesIO(data)
             stream.name = filename[:100]
             await self.c.send_file(MST_BOT, stream, caption=str(caption or "")[:900])
-            return await self._collect(timeout=12)
+            return await self._collect(timeout=5)
 
     async def click(self, message_id, row, col):
         async with self.lock:
