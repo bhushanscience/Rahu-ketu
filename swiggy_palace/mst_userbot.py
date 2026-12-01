@@ -377,7 +377,9 @@ async def _build_central_snapshot(limit=100):
         ) from exc
 
     try:
-        groups, channels, bots = [], [], []
+        users, groups, channels, bots = [], [], [], []
+        me = await client.get_me()
+        own_user_id = int(me.id)
         async for d in client.iter_dialogs(limit=limit):
             entity = d.entity
             item = {
@@ -407,12 +409,14 @@ async def _build_central_snapshot(limit=100):
 
             if getattr(entity, "bot", False):
                 bots.append(item)
+            elif getattr(d, "is_user", False) and int(entity.id) != own_user_id:
+                users.append(item)
             elif getattr(d, "is_group", False):
                 groups.append(item)
             elif getattr(d, "is_channel", False):
                 channels.append(item)
 
-        return {"groups": groups, "channels": channels, "bots": bots}
+        return {"users": users, "groups": groups, "channels": channels, "bots": bots}
     except Exception as exc:
         if type(exc).__name__ == "AuthKeyDuplicatedError":
             raise MstError(
@@ -493,10 +497,52 @@ async def central_set_muted(peer_id, muted):
             settings=types.InputPeerNotifySettings(mute_until=until)
         ))
         if _CENTRAL_CACHE is not None:
-            for category in ("groups", "channels", "bots"):
+            for category in ("users", "groups", "channels", "bots"):
                 for item in _CENTRAL_CACHE.get(category, []):
                     if item["id"] == int(peer_id):
                         item["muted"] = bool(muted)
         return True
+    finally:
+        _pool.put_nowait(client)
+
+
+# ---------------- ZoNer single-dialog message tools ----------------
+async def read_dialog_messages(peer_id, limit=10):
+    """Read recent messages using the same pooled MST account session."""
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await client.get_entity(int(peer_id))
+        messages = await client.get_messages(entity, limit=max(1, min(int(limit), 20)))
+        result = []
+        for msg in reversed(messages):
+            text = (msg.message or "").strip()
+            if not text:
+                continue
+            sender = "You" if msg.out else "Other"
+            result.append({
+                "id": int(msg.id),
+                "sender": sender,
+                "date": msg.date.isoformat() if msg.date else None,
+                "text": text[:1200],
+            })
+        return result
+    finally:
+        _pool.put_nowait(client)
+
+
+async def send_dialog_message(peer_id, text):
+    """Send one admin-approved message to one resolved group/channel."""
+    message = str(text or "").strip()
+    if not message or len(message) > 3500:
+        raise ValueError("Message 1 se 3500 characters ke beech hona chahiye.")
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await client.get_entity(int(peer_id))
+        if not isinstance(entity, (types.User, types.Channel, types.Chat)):
+            raise MstError("Target group/channel nahi hai.")
+        sent = await client.send_message(entity, message, link_preview=False)
+        return int(sent.id)
     finally:
         _pool.put_nowait(client)
