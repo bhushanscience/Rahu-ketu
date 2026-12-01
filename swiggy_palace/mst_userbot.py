@@ -370,7 +370,8 @@ if __name__ == "__main__":
 # Each customer temporarily leases one authorized client from the shared pool.
 # No second Telegram poller/client is created, and the account is returned on exit/idle.
 _MIRROR_ACTIVE = {}
-_MIRROR_IDLE_SECONDS = 15 * 60
+_MIRROR_QUARANTINED = []
+_MIRROR_IDLE_SECONDS = 40
 
 
 class MstMirrorSession:
@@ -561,9 +562,12 @@ async def mirror_close(user_key):
         if session.timer:
             session.timer.cancel()
         try:
+            # Only return a shared client to the pool after the provider confirms
+            # the cancellation command was accepted by Telegram.
             await session.c.send_message(MST_BOT, "/cancel")
-        except Exception:
-            pass
+        except Exception as exc:
+            _MIRROR_QUARANTINED.append(session.c)
+            raise MstError("Provider session cleanup failed; client quarantined and will not be reused") from exc
         if _pool is not None:
             _pool.put_nowait(session.c)
     return True
