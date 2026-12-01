@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS dm_admins(user_id BIGINT PRIMARY KEY, added_by BIGINT
 CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled BOOLEAN NOT NULL DEFAULT TRUE,row_no INT NOT NULL,position INT NOT NULL);
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
+UPDATE dm_orders o SET customer_name=u.name FROM dm_users u WHERE o.user_id=u.id AND o.customer_name IS NULL;
 CREATE INDEX IF NOT EXISTS dm_mst_queue_idx ON dm_mst_tasks(status,updated_at);
 """
 
@@ -1080,20 +1081,32 @@ async def finish_reject(bot, oid, reason):
 
 
 async def order_queue_worker(bot):
-    """Dispatch one MST order at a time; waiting payment holds the global slot."""
+    """Dispatch one MST order at a time across workers; payment holds the global slot."""
     while True:
         try:
             async with QUEUE_LOCK:
-                active=await db.fetchval("SELECT EXISTS(SELECT 1 FROM dm_mst_tasks WHERE status IN ('dispatching','running','waiting_payment'))")
-                if not active:
-                    row=await db.fetchrow("""WITH candidate AS (
-                        SELECT t.order_id FROM dm_mst_tasks t JOIN dm_orders o ON o.id=t.order_id
-                        WHERE t.status='queued' AND o.status='processing'
-                        ORDER BY t.updated_at,t.order_id FOR UPDATE OF t SKIP LOCKED LIMIT 1)
-                        UPDATE dm_mst_tasks t SET status='dispatching',updated_at=now()
-                        FROM candidate c WHERE t.order_id=c.order_id RETURNING t.order_id""")
-                    if row: spawn(run_accept(bot,int(row["order_id"])))
-        except Exception: log.exception("MST order queue worker failed")
+                async with db.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute("SELECT pg_advisory_xact_lock(781204120)")
+                        active = await conn.fetchval(
+                            "SELECT EXISTS(SELECT 1 FROM dm_mst_tasks WHERE status IN ('dispatching','running','waiting_payment'))"
+                        )
+                        row = None
+                        if not active:
+                            row = await conn.fetchrow(
+                                """WITH candidate AS (
+                                     SELECT t.order_id FROM dm_mst_tasks t JOIN dm_orders o ON o.id=t.order_id
+                                     WHERE t.status='queued' AND o.status='processing'
+                                     ORDER BY t.updated_at,t.order_id
+                                     FOR UPDATE OF t SKIP LOCKED LIMIT 1
+                                   )
+                                   UPDATE dm_mst_tasks t SET status='dispatching',updated_at=now()
+                                   FROM candidate c WHERE t.order_id=c.order_id RETURNING t.order_id"""
+                            )
+                if row:
+                    spawn(run_accept(bot, int(row["order_id"])))
+        except Exception:
+            log.exception("MST order queue worker failed")
         await asyncio.sleep(3)
 
 
