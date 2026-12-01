@@ -75,7 +75,7 @@ def home_kb(paused):
       [btn("🧠 AI Command","ai"),btn("📊 Status & Logs","status")],
       [btn("⚙️ Settings","settings"),btn("🎛 Control Center","control")],
       [btn("▶️ Resume all" if paused else "⏸ Pause all","pause")],
-      [B("⬅️ Main Admin Panel","p:back")]
+      [B("⬅️ Main Admin Panel",callback_data="p:back")]
     ])
 
 async def home(q, db):
