@@ -372,7 +372,8 @@ if __name__ == "__main__":
 _MIRROR_ACTIVE = {}
 _MIRROR_QUARANTINED = []
 _MIRROR_CLOSING = set()
-_MIRROR_IDLE_SECONDS = 40
+# Bot-side DB watchdog enforces the 45-second policy; this is a later safety fallback.
+_MIRROR_IDLE_SECONDS = 60
 
 
 class MstMirrorSession:
