@@ -144,19 +144,69 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         sid=int(p[1]); await db.execute("UPDATE dm_telegram_schedules SET status='cancelled' WHERE id=$1 AND status='pending'",sid)
         await log(db,aid,"schedule_cancel",str(sid))
         return await q.message.reply_text("Schedule cancelled.",reply_markup=K([[btn("⬅️ Schedules","schedules")]]))
-    if act in ("orders","workflow"):
-        label="Orders" if act=="orders" else "MST Workflow"
-        msg=("📦 Orders abhi original source mein placeholder hai; existing Doremon order panel use karo."
-             if act=="orders" else "🔧 MST Workflow abhi original source mein placeholder hai; existing MST Userbot panel unchanged hai.")
-        return await q.message.reply_text(msg,reply_markup=K([[btn("⬅️ Back","home")]]))
+    if act=="orders":
+        rows=await db.fetch("""SELECT id,user_id,status,price,charge,created_at
+          FROM dm_orders ORDER BY id DESC LIMIT 15""")
+        lines=["📦 RECENT DOREMON ORDERS","━━━━━━━━━━━━━━━━"]
+        if not rows:
+            lines.append("Abhi koi order nahi hai.")
+        else:
+            for r in rows:
+                lines.append(
+                    f"#{r['id']} · {r['status']} · User {r['user_id']} · "
+                    f"Swiggy ₹{r['price'] if r['price'] is not None else '-'} · "
+                    f"Charge ₹{r['charge'] or 0:g} · {r['created_at'].astimezone(TZ):%d-%b %H:%M}"
+                )
+        return await q.message.reply_text(
+            "\n".join(lines)[:3900],
+            reply_markup=K([[btn("🔄 Refresh","orders"),btn("⬅️ Back","home")]])
+        )
+    if act=="workflow":
+        rows=await db.fetch("""SELECT t.order_id,t.status,t.attempts,t.last_error,t.updated_at,
+          o.user_id,o.status AS order_status
+          FROM dm_mst_tasks t LEFT JOIN dm_orders o ON o.id=t.order_id
+          ORDER BY t.updated_at DESC LIMIT 15""")
+        counts=await db.fetch("SELECT status,COUNT(*) AS n FROM dm_mst_tasks GROUP BY status")
+        summary={r["status"]:int(r["n"]) for r in counts}
+        lines=[
+            "🔧 MST WORKFLOW",
+            "━━━━━━━━━━━━━━━━",
+            f"Queued: {summary.get('queued',0)} · Running: {summary.get('running',0)}",
+            f"Waiting payment: {summary.get('waiting_payment',0)} · Completed: {summary.get('completed',0)}",
+            f"Failed: {summary.get('failed',0)}",
+            ""
+        ]
+        if not rows:
+            lines.append("Abhi koi MST task record nahi hai.")
+        else:
+            for r in rows:
+                lines.append(
+                    f"#{r['order_id']} · {r['status']} · attempts {r['attempts']} · "
+                    f"order {r['order_status'] or 'missing'}"
+                )
+                if r["last_error"]:
+                    lines.append("  Error: "+str(r["last_error"])[:180])
+        return await q.message.reply_text(
+            "\n".join(lines)[:3900],
+            reply_markup=K([[btn("🔄 Refresh","workflow"),btn("📦 Orders","orders")],
+                            [btn("⬅️ Back","home")]])
+        )
     if act=="ai":
         if not await get(db,"feat_ai"): return await q.message.reply_text("AI Command OFF hai.")
         admin_pending[aid]=("mst_ai",)
         return await q.message.reply_text("🧠 ZoNer AI Command ready. Natural language mein command bhejo; existing confirmation rules apply hongi.")
     if act=="status":
-        st=await mst.userbot_status()
+        try:
+            st=await mst.userbot_status()
+        except Exception as exc:
+            st={"configured_sessions":0,"idle_sessions":0,"active_orders":0,"error":str(exc)[:180]}
         logs=await db.fetch("SELECT action,details,created_at FROM dm_tgai_logs ORDER BY id DESC LIMIT 8")
-        lines=["📊 STATUS",f"Paused: {await is_paused(db)}",f"MST sessions: {st.get('configured_sessions',0)}","Recent logs:"]
+        lines=["📊 STATUS",f"Paused: {await is_paused(db)}",
+               f"MST sessions: {st.get('configured_sessions',0)}",
+               f"Idle sessions: {st.get('idle_sessions',0)} · Active orders: {st.get('active_orders',0)}"]
+        if st.get("error"):
+            lines.append("MST status error: "+st["error"])
+        lines.append("Recent logs:")
         lines += [f"• {r['created_at'].astimezone(TZ):%H:%M} {r['action']} {r['details'][:80]}" for r in logs]
         return await q.message.reply_text("\n".join(lines),reply_markup=K([[btn("🔄 Refresh","status"),btn("⬅️ Back","home")]]))
     if act=="settings":
