@@ -192,7 +192,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         if st.get("step")!="bc_confirm": return await q.message.reply_text("Preview expire. Dobara start karo.")
         if await is_paused(db): return await q.message.reply_text("Global pause enabled.")
         targets=st["targets"]; msg=st["message"]
-        today_sent = await db.fetchval("SELECT COALESCE(SUM(sent_count),0) FROM dm_tgai_broadcasts WHERE created_at::date=(now() AT TIME ZONE 'Asia/Kolkata')::date")
+        today_sent = await db.fetchval("SELECT COALESCE(SUM(sent_count),0) FROM dm_tgai_broadcasts WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date")
         if int(today_sent or 0) + len(targets) > int(await get(db,"daily_limit")):
             return await q.message.reply_text(f"Daily broadcast limit {await get(db,'daily_limit')} hai; aaj already {today_sent} sent.")
         if len(targets)>20: return await q.message.reply_text("Recipient cap 20 hai.")
@@ -218,7 +218,8 @@ async def input_text(update, text, db, mst, admin_pending):
     if step:
         admin_pending[aid]=("tgai",)
     if t.lower() in ("cancel","/cancel"):
-        PENDING.pop(aid,None); return await update.message.reply_text("Cancelled.")
+        PENDING.pop(aid,None); admin_pending.pop(aid,None)
+        return await update.message.reply_text("Cancelled.")
     if step in ("bc_targets","ar_target","sc_target"):
         names=[x.strip() for x in t.split(",") if x.strip()] if step=="bc_targets" else [t]
         d=await dialogs(mst); pool=[]
