@@ -246,7 +246,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT DO NOTHING", u.id, u.full_name)
     avg, n = await rating()
     welcome = await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","welcome")
-    welcome = welcome or "👋 *SWIGGY PALACE*\\n━━━━━━━━━━━━━━━━\\n⭐ {rating:.1f}/5 · {reviews} reviews\\n\\nNiche se option chuno 👇"
+    welcome = welcome or "👋 *SWIGGY PALACE*\n━━━━━━━━━━━━━━━━\n⭐ {rating:.1f}/5 · {reviews} reviews\n\nNiche se option chuno 👇"
     try: welcome = welcome.format(rating=avg,reviews=n)
     except Exception: pass
     await update.message.reply_text(welcome, reply_markup=await menu_keyboard(), parse_mode="Markdown")
