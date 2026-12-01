@@ -275,9 +275,13 @@ async def refresh(q, oid):
 # ---------------- customer: start + menu ----------------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
-    if STATE.get(u.id, {}).get("s") == "mst_mirror":
-        await mst.mirror_close(str(u.id))
+    previous = STATE.get(u.id, {}).get("s")
+    if previous == "mst_mirror":
+        await mirror_queue_finish(ctx.bot, u.id, "cancelled")
+    elif previous == "mst_waiting":
+        await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", u.id)
         STATE.pop(u.id, None)
+        await mirror_queue_promote(ctx.bot)
     await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name", u.id, u.full_name)
     avg, n = await rating()
     welcome = await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","welcome")
@@ -403,13 +407,22 @@ async def menu_action(update, ctx, act):
     if act == "cancel":
         old = STATE.get(uid, {})
         if old.get("s") == "mst_mirror":
-            await mst.mirror_close(str(uid))
+            await mirror_queue_finish(ctx.bot, uid, "cancelled")
+        elif old.get("s") == "mst_waiting":
+            await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
+            STATE.pop(uid, None)
+            await mirror_queue_promote(ctx.bot)
         STATE.pop(uid, None)
         ADMIN_PENDING.pop(uid, None)
         return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=await menu_keyboard())
     old = STATE.get(uid, {})
+    if old.get("s") == "mst_mirror" and act == "mst_mirror":
+        return await m.reply_text("🍽️ Aapka MST Agent Menu session already active hai.")
     if old.get("s") == "mst_mirror" and act != "mst_mirror":
-        await mst.mirror_close(str(uid))
+        await mirror_queue_finish(ctx.bot, uid, "completed")
+    elif old.get("s") == "mst_waiting" and act != "mst_mirror":
+        await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
+        await mirror_queue_promote(ctx.bot)
     STATE.pop(uid, None)
     ADMIN_PENDING.pop(uid, None)
     if act == "new":
@@ -915,10 +928,20 @@ async def user_input(update, ctx, uid, t):
     m = update.message
     st = STATE[uid]
     s = st["s"]
+    if s == "mst_waiting":
+        if t == "🔄 Refresh Queue":
+            status, position = await mirror_queue_position(uid)
+            if status == "active":
+                await mirror_queue_start(ctx.bot, uid)
+                return
+            if status != "waiting":
+                STATE.pop(uid, None)
+                return await m.reply_text("Queue request active nahi hai. Menu se dobara join karein.", reply_markup=await menu_keyboard())
+            return await m.reply_text(f"🕒 Tatkal Waiting List position: {position}\nAbhi ek customer ka service session active hai. Aapki baari aate hi notify karenge.")
+        return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
         if t == "⬅️ Main Menu":
-            await mst.mirror_close(str(uid))
-            STATE.pop(uid, None)
+            await mirror_queue_finish(ctx.bot, uid, "completed")
             return await m.reply_text("Main menu open hai.", reply_markup=await menu_keyboard())
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
