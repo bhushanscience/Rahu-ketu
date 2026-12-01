@@ -1067,9 +1067,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if menu_key:
         return await menu_action(update, ctx, menu_key)
 
-    # An active Order Services session owns its own input. Do not let an old
-    # support ticket capture provider-menu commands or customer service replies.
-    if STATE.get(uid, {}).get("s") in ("mst_waiting", "mst_mirror"):
+    # Any active customer workflow owns its own input. An old support ticket
+    # must never swallow cart/address/quantity or Order Services interactions.
+    if uid in STATE and not await is_admin(uid):
         return await user_input(update, ctx, uid, t)
 
     open_ticket = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open' ORDER BY id DESC LIMIT 1", uid)
