@@ -312,7 +312,7 @@ async def mirror_queue_join(uid, name):
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
             row = await conn.fetchrow("SELECT status,last_activity_at FROM dm_mirror_queue WHERE user_id=$1", uid)
             locked = await conn.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
-            if locked == "1" and (not row or row["status"] not in ("active", "waiting")):
+            if locked == "1":
                 return "blocked", 0
             # A stale waiter must not retain a slot merely because the watchdog
             # has not reached its next polling tick yet.
