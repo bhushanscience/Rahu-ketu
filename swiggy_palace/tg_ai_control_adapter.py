@@ -165,8 +165,11 @@ async def run_broadcast(q,db,mst,aid,bid):
         await asyncio.sleep(random.uniform(lo,hi))
     state=await db.fetchval("SELECT status FROM dm_tgai_broadcasts WHERE id=$1",bid)
     pending=await db.fetchval("SELECT COUNT(*) FROM dm_tgai_broadcast_items WHERE broadcast_id=$1 AND status='pending'",bid)
+    uncertain=await db.fetchval("SELECT COUNT(*) FROM dm_tgai_broadcast_items WHERE broadcast_id=$1 AND status='uncertain'",bid)
     if state=='running':
-        state='done' if not pending else 'paused'
+        # Uncertain sends require review and keep the job paused; never report a
+        # partially acknowledged broadcast as fully completed.
+        state='paused' if pending or uncertain else 'done'
         await db.execute("UPDATE dm_tgai_broadcasts SET status=$2,finished_at=CASE WHEN $2='done' THEN now() ELSE NULL END WHERE id=$1",bid,state)
     counts=await db.fetchrow("SELECT sent_count,failed_count FROM dm_tgai_broadcasts WHERE id=$1",bid)
     kb=K([[btn("▶️ Resume",f"bc_resume:{bid}") if state=='paused' else btn("📊 Status","status"),btn("⏸ Pause",f"bc_pause:{bid}")],
