@@ -1293,7 +1293,7 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("Verify chal raha hai ya order payment stage me nahi hai.")
         VERIFYING.add(oid)
         await q.message.reply_text("⏳ Payment verify ho raha hai (5 min tak lag sakta hai)...")
-        spawn(run_verify(bot, oid))
+        spawn(run_verify(bot, oid, verify_timeout=20))
     elif act == "newqr":
         if o["status"] != "awaiting_payment":
             return await q.message.reply_text("Order payment stage me nahi hai.")
@@ -1304,6 +1304,7 @@ async def user_cb(q, ctx, p):
             await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
             return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
         await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}", reply_markup=pay_kb(oid))
+        spawn(qr_expiry_watch(bot, oid))
 
 
 # ---------------- admin panel ----------------
