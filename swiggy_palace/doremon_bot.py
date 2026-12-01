@@ -1629,6 +1629,8 @@ async def panel_kb():
     B = lambda s, d: Btn(s, callback_data=d)
     receive_mode = (await setting("order_receive_mode", "manual") or "manual").lower()
     mode_label = "AUTO" if receive_mode == "auto" else "MANUAL"
+    queue_lock = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+    queue_text = "🚨 Tatkal Queue LOCKED" if queue_lock == "1" else "🕒 Tatkal Queue: Ready"
     return Mk([
         [B(f"📥 Receive Mode: {mode_label}", "p:ordermode")],
         [B(f"🆕 New ({c.get('new', 0)})", "p:list:new"), B(f"⏳ Pending ({pend})", "p:list:awaiting_payment")],
@@ -1636,6 +1638,7 @@ async def panel_kb():
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
         [B("🛵 Rider Manager", "p:riders")],
+        [B(queue_text, "p:queueunlock")],
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("🧠 Central System", "p:central:all")],
         [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
@@ -1651,6 +1654,21 @@ async def panel_cb(q, ctx, p):
     aid = q.from_user.id
     if act == "tgai":
         return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
+    if act == "queueunlock":
+        locked = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+        if locked != "1":
+            return await q.message.reply_text("✅ Tatkal queue safety lock active nahi hai.", reply_markup=await panel_kb())
+        return await q.message.reply_text(
+            "⚠️ Sirf tab unlock karein jab provider-side session manually verify/close ho chuka ho. Unlock karne par waiting customer activate hoga.",
+            reply_markup=Mk([[Btn("I verified provider session — Unlock", callback_data="p:queueunlockconfirm")],
+                             [Btn("Cancel", callback_data="p:back")]]),
+        )
+    if act == "queueunlockconfirm":
+        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','0') ON CONFLICT(key) DO UPDATE SET value='0'")
+        await event(0, "Admin manually verified MST provider session and unlocked Tatkal queue") if False else None
+        await q.message.reply_text("🔓 Queue safety lock removed by admin confirmation.")
+        await mirror_queue_promote(ctx.bot)
+        return await q.message.reply_text("Admin Panel", reply_markup=await panel_kb())
     if act == "riders":
         rows = await db.fetch("SELECT id,user_id,customer_name,rider_number,track,rider_verified,status FROM dm_orders WHERE status IN ('active','completed') ORDER BY id DESC LIMIT 30")
         if not rows:
