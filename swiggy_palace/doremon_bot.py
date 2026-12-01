@@ -28,6 +28,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 
 import mst_userbot as mst
 import zoner_ai
+import tg_ai_control_adapter as tg_ai_control
 
 logging.basicConfig(level=logging.INFO)
 # Telegram HTTP request URLs contain the bot API token; never emit them at INFO level.
@@ -784,6 +785,8 @@ async def admin_input(update, ctx, pend, t):
     m = update.message
     bot = ctx.bot
     kind = pend[0]
+    if kind == "tgai":
+        return await tg_ai_control.input_text(update, t, db, mst, ADMIN_PENDING)
     if kind == "mst_ai":
         return await zoner_handle(update, t)
     if kind in ("charge", "note", "msg", "asg", "edit"):
@@ -1173,6 +1176,7 @@ async def panel_kb():
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("🧠 Central System", "p:central:all")],
         [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
+        [B("🎛 TG AI Control", "p:tgai:home")],
         [B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
         [B("ℹ️ Help text", "p:setting:help"), B("📤 Export CSV", "p:csv")],
@@ -1182,6 +1186,8 @@ async def panel_kb():
 async def panel_cb(q, ctx, p):
     act = p[1]
     aid = q.from_user.id
+    if act == "tgai":
+        return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
     if act == "admins":
         if not await is_owner(aid):
             return await q.message.reply_text("Admin list sirf owner manage kar sakta hai.")
@@ -1407,6 +1413,8 @@ async def telegram_schedule_worker():
     while True:
         await asyncio.sleep(10)
         try:
+            if await tg_ai_control.is_paused(db):
+                continue
             rows = await db.fetch(
                 """WITH due AS (
                      SELECT id FROM dm_telegram_schedules
@@ -1440,11 +1448,15 @@ async def zoner_auto_reply_worker():
     while True:
         await asyncio.sleep(20)
         try:
+            if await tg_ai_control.is_paused(db) or not await tg_ai_control.get(db, "feat_autoreply"):
+                continue
             rows = await db.fetch(
                 "SELECT peer_id,target_name,peer_type,style,instruction,last_message_id FROM dm_zoner_auto_replies WHERE enabled=TRUE ORDER BY updated_at ASC LIMIT 50"
             )
             for row in rows:
                 try:
+                    if await tg_ai_control.blocked(db, int(row["peer_id"]), row["target_name"]):
+                        continue
                     messages = await mst.read_dialog_messages(int(row["peer_id"]), 20)
                     fresh = [m for m in messages if int(m["id"]) > int(row["last_message_id"])]
                     if not fresh:
@@ -1489,6 +1501,7 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
     await db.execute(SCHEMA)
+    await tg_ai_control.init(db)
     for owner_id in OWNER_IDS:
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
     for row_no, row in enumerate(MENU):
