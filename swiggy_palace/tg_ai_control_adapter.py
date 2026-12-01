@@ -299,10 +299,9 @@ async def callback(q, ctx, p, db, mst, admin_pending):
                     f"Swiggy ₹{r['price'] if r['price'] is not None else '-'} · "
                     f"Charge ₹{r['charge'] or 0:g} · {r['created_at'].astimezone(TZ):%d-%b %H:%M}"
                 )
-        return await q.message.reply_text(
-            "\n".join(lines)[:3900],
-            reply_markup=K([[btn("🔄 Refresh","orders"),btn("⬅️ Back","home")]])
-        )
+        kb=[[B("Open order #"+str(r["id"]),callback_data="p:open:"+str(r["id"]))] for r in rows]
+        kb.append([btn("🔄 Refresh","orders"),btn("⬅️ Back","home")])
+        return await q.message.reply_text("\n".join(lines)[:3900],reply_markup=K(kb))
     if act=="workflow":
         rows=await db.fetch("""SELECT t.order_id,t.status,t.attempts,t.last_error,t.updated_at,
           o.user_id,o.status AS order_status
@@ -328,11 +327,9 @@ async def callback(q, ctx, p, db, mst, admin_pending):
                 )
                 if r["last_error"]:
                     lines.append("  Error: "+str(r["last_error"])[:180])
-        return await q.message.reply_text(
-            "\n".join(lines)[:3900],
-            reply_markup=K([[btn("🔄 Refresh","workflow"),btn("📦 Orders","orders")],
-                            [btn("⬅️ Back","home")]])
-        )
+        kb=[[B("Open MST task #"+str(r["order_id"]),callback_data="p:mstopen:"+str(r["order_id"]))] for r in rows]
+        kb += [[btn("🔄 Refresh","workflow"),btn("📦 Orders","orders")],[B("MST Manager",callback_data="p:mst")],[btn("⬅️ Back","home")]]
+        return await q.message.reply_text("\n".join(lines)[:3900],reply_markup=K(kb))
     if act=="ai":
         if not await get(db,"feat_ai"): return await q.message.reply_text("AI Command OFF hai.")
         admin_pending[aid]=("mst_ai",)
