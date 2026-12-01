@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS dm_admins(user_id BIGINT PRIMARY KEY, added_by BIGINT
 CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled BOOLEAN NOT NULL DEFAULT TRUE,row_no INT NOT NULL,position INT NOT NULL);
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
 UPDATE dm_orders o SET customer_name=u.name FROM dm_users u WHERE o.user_id=u.id AND o.customer_name IS NULL;
 CREATE INDEX IF NOT EXISTS dm_mst_queue_idx ON dm_mst_tasks(status,updated_at);
 """
@@ -1173,6 +1174,7 @@ async def run_accept(bot, oid):
                          reply_markup=pay_kb(oid))
     # Verify once after the QR's advertised five-minute validity window. This
     # releases expired sessions without requiring the customer to press Paid.
+    await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
     spawn(qr_expiry_watch(bot, oid))
     fid = await setting("palace_qr")
     if charge > 0:
@@ -1184,8 +1186,11 @@ async def run_accept(bot, oid):
 
 
 async def qr_expiry_watch(bot, oid):
-    # Start the deadline only after the QR has been delivered successfully.
+    # The database deadline is refreshed whenever a replacement QR is delivered.
     await asyncio.sleep(120)
+    deadline = await db.fetchval("SELECT payment_deadline_at FROM dm_orders WHERE id=$1", oid)
+    if deadline and deadline > datetime.now(IST):
+        await asyncio.sleep((deadline - datetime.now(IST)).total_seconds())
     o = await order(oid)
     if not o or o["status"] != "awaiting_payment":
         return
