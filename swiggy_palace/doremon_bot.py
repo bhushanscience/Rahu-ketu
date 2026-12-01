@@ -385,7 +385,7 @@ async def mirror_queue_broadcast(bot):
     for index, row in enumerate(rows, 1):
         try:
             template = await setting("copy_waiting_update", "🕒 Aap Waiting List mein hain.\nAapki position: {position}\nCurrent status: {stage}\nAapki baari aate hi yahin update milega.")
-        await bot.send_message(int(row["user_id"]), template.format(position=index, stage=stage))
+            await bot.send_message(int(row["user_id"]), template.format(position=index, stage=stage))
         except Exception:
             log.debug("Could not refresh queue position for %s", row["user_id"])
 
@@ -976,11 +976,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if await zoner_confirm_pending(update, ctx.bot, t):
             return
         return await zoner_handle(update, t)
-    tk = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open'", uid)
-    if tk:
-        await notify_admins(ctx.bot, f"🎫 #{tk['id']} | {uid}:\n{t}",
-                            Mk([[Btn("↩️ Reply", callback_data=f"a:tre:{uid}"), Btn("🔒 Close", callback_data=f"a:tcl:{tk['id']}")]]))
-        return await m.reply_text("✅ Admin ko bhej diya.")
     return await zoner_customer_reply(update, ctx, t)
 
 
@@ -998,7 +993,8 @@ async def user_input(update, ctx, uid, t):
                 STATE.pop(uid, None)
                 return await m.reply_text("Queue request active nahi hai. Menu se dobara join karein.", reply_markup=await menu_keyboard())
             stage = await db.fetchval("SELECT public_stage FROM dm_mirror_queue WHERE status='active' ORDER BY activated_at LIMIT 1")
-            return await m.reply_text(f"🕒 Tatkal Waiting List position: {position} | Current public status: {stage or 'Service session active'} | Turn available hote hi notify karenge.")
+            template = await setting("copy_waiting_update", "🕒 Aap Waiting List mein hain.\nAapki position: {position}\nCurrent status: {stage}\nAapki baari aate hi yahin update milega.")
+            return await m.reply_text(template.format(position=position, stage=stage or "Aapki baari ka intezar hai."))
         return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
         if t == "⬅️ Main Menu":
