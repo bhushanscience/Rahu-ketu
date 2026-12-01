@@ -301,6 +301,9 @@ async def callback(q, ctx, p, db, mst, admin_pending):
             return await callback(q,ctx,["control"],db,mst,admin_pending)
         PENDING[aid]={"step":"menu_rename","key":key}; admin_pending[aid]=("tgai",)
         return await q.message.reply_text("New menu label (1–40 chars) bhejo.")
+    if act=="list_remove":
+        PENDING[aid]={"step":"list_remove"}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("Protected/Blacklist se exact username ya ID remove karne ke liye bhejo.")
     if act in ("list_protected","list_blacklist"):
         PENDING[aid]={"step":"list_add","key":"protected" if act.endswith("protected") else "blacklist"}
         admin_pending[aid]=("tgai",)
@@ -326,6 +329,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
             await db.execute("UPDATE dm_tgai_broadcasts SET status='stopped',finished_at=now() WHERE id=$1 AND status IN ('running','paused')",bid)
             return await q.message.reply_text("Broadcast stopped.")
         if act=="bc_resume":
+            await db.execute("UPDATE dm_tgai_broadcast_items SET status='pending',error=NULL WHERE broadcast_id=$1 AND status='failed'",bid)
             await db.execute("UPDATE dm_tgai_broadcasts SET status='running',finished_at=NULL WHERE id=$1 AND status='paused'",bid)
             return await run_broadcast(q,db,mst,aid,bid)
         rows=await db.fetch("SELECT peer_id,message_id FROM dm_tgai_broadcast_items WHERE broadcast_id=$1 AND status='sent' AND message_id IS NOT NULL",bid)
