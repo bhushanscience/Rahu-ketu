@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS dm_admins(user_id BIGINT PRIMARY KEY, added_by BIGINT
 CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled BOOLEAN NOT NULL DEFAULT TRUE,row_no INT NOT NULL,position INT NOT NULL);
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
 UPDATE dm_orders o SET customer_name=u.name FROM dm_users u WHERE o.user_id=u.id AND o.customer_name IS NULL;
 CREATE INDEX IF NOT EXISTS dm_mst_queue_idx ON dm_mst_tasks(status,updated_at);
 """
@@ -1169,10 +1170,11 @@ async def run_accept(bot, oid):
     await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
     charge = o["charge"] or 0
     await bot.send_photo(o["user_id"], info["qr_bytes"],
-                         caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ QR ~5 min me expire hota hai.",
+                         caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ Payment 2 minutes ke andar complete karo.",
                          reply_markup=pay_kb(oid))
     # Verify once after the QR's advertised five-minute validity window. This
     # releases expired sessions without requiring the customer to press Paid.
+    await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
     spawn(qr_expiry_watch(bot, oid))
     fid = await setting("palace_qr")
     if charge > 0:
@@ -1184,18 +1186,35 @@ async def run_accept(bot, oid):
 
 
 async def qr_expiry_watch(bot, oid):
-    await asyncio.sleep(330)
+    # The database deadline is refreshed whenever a replacement QR is delivered.
+    await asyncio.sleep(120)
+    deadline = await db.fetchval("SELECT payment_deadline_at FROM dm_orders WHERE id=$1", oid)
+    if deadline and deadline > datetime.now(IST):
+        await asyncio.sleep((deadline - datetime.now(IST)).total_seconds())
+    o = await order(oid)
+    if not o or o["status"] != "awaiting_payment":
+        return
+    # If the customer already pressed Paid, let that verification finish first.
+    for _ in range(60):
+        if oid not in VERIFYING:
+            break
+        await asyncio.sleep(1)
     o = await order(oid)
     if not o or o["status"] != "awaiting_payment" or oid in VERIFYING:
         return
     VERIFYING.add(oid)
-    await run_verify(bot, oid)
-
-
-async def run_verify(bot, oid):
-    o = await order(oid)
     try:
-        res = await mst.confirm_payment(str(oid))
+        await run_verify(bot, oid, verify_timeout=20)
+    finally:
+        VERIFYING.discard(oid)
+
+
+async def run_verify(bot, oid, verify_timeout=None):
+    o = await order(oid)
+    if not o or o["status"] != "awaiting_payment":
+        return
+    try:
+        res = await mst.confirm_payment(str(oid), timeout=verify_timeout)
     except Exception as e:
         VERIFYING.discard(oid)
         await bot.send_message(o["user_id"], "⚠️ Verify me dikkat aayi. Support se contact karo.")
@@ -1210,18 +1229,10 @@ async def run_verify(bot, oid):
         n = await order(oid)
         return await notify_admins(bot, "🟢 Payment verified\n" + card(n) + (f"\n\n💰 Palace charge collect karna hai: ₹{num(o['charge'])}" if (o["charge"] or 0) > 0 else ""),
                                    admin_kb(n))
-    if res.get("error") == "expired":
-        # Release this order's global MST slot and put the same order back in FIFO.
-        await db.execute(
-            "UPDATE dm_mst_tasks SET status='queued',last_error='Previous QR expired; retrying',updated_at=now() WHERE order_id=$1",
-            oid,
-        )
-        await db.execute("UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='awaiting_payment'", oid)
-        await event(oid, "QR expired; order re-queued for a fresh MST QR")
-        await bot.send_message(
-            o["user_id"],
-            f"⏰ Order #{oid} ka QR expire ho gaya. Aapka order queue mein wapas aa gaya hai; fresh QR automatically bheja jayega.",
-        )
+    if res.get("error") in ("expired", "timeout"):
+        # No payment was confirmed within the 2-minute window: reject this order.
+        await finish_reject(bot, oid, "Payment not received/verified within 2 minutes; auto-rejected")
+        await notify_admins(bot, f"⏰ Order #{oid} 2-minute payment deadline ke andar verify nahi hua; order auto-rejected.")
         return
     await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Thodi der baad Paid dabao ya Support se baat karo.", reply_markup=pay_kb(oid))
     await notify_admins(bot, f"⚠️ Order #{oid} verify nahi hua: {res.get('text', '')[:200]}")
@@ -1287,7 +1298,7 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("Verify chal raha hai ya order payment stage me nahi hai.")
         VERIFYING.add(oid)
         await q.message.reply_text("⏳ Payment verify ho raha hai (5 min tak lag sakta hai)...")
-        spawn(run_verify(bot, oid))
+        spawn(run_verify(bot, oid, verify_timeout=20))
     elif act == "newqr":
         if o["status"] != "awaiting_payment":
             return await q.message.reply_text("Order payment stage me nahi hai.")
@@ -1298,6 +1309,7 @@ async def user_cb(q, ctx, p):
             await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
             return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
         await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}", reply_markup=pay_kb(oid))
+        spawn(qr_expiry_watch(bot, oid))
 
 
 # ---------------- admin panel ----------------
