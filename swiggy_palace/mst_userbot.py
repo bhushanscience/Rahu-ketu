@@ -666,3 +666,16 @@ async def delete_dialog_message_ids(peer_id, message_ids):
         return len(owned)
     finally:
         _pool.put_nowait(client)
+
+
+async def send_typing_action(peer_id, seconds=2):
+    """Show a short typing indicator in one explicitly selected dialog."""
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await _resolve_dialog_entity(client, peer_id)
+        async with client.action(entity, "typing"):
+            await asyncio.sleep(max(1, min(int(seconds), 5)))
+        return True
+    finally:
+        _pool.put_nowait(client)
