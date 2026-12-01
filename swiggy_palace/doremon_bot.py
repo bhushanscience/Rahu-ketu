@@ -544,10 +544,13 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if not await is_admin(uid):
         return
-    if uid in ADMIN_PENDING or uid in STATE:
+    pending = ADMIN_PENDING.get(uid)
+    if (pending and pending[0] != "mst_ai") or uid in STATE:
         return await update.message.reply_text(
             "Pehle current admin/customer input complete ya /cancel karo; phir AI voice note bhejo."
         )
+    if pending and pending[0] == "mst_ai":
+        ADMIN_PENDING.pop(uid, None)
     voice = update.message.voice
     if not voice:
         return
@@ -711,6 +714,8 @@ async def admin_input(update, ctx, pend, t):
     m = update.message
     bot = ctx.bot
     kind = pend[0]
+    if kind == "mst_ai":
+        return await zoner_handle(update, t)
     if kind in ("charge", "note", "msg", "asg", "edit"):
         oid = pend[1]
         o = await order(oid)
@@ -1173,6 +1178,39 @@ async def panel_cb(q, ctx, p):
         except Exception as e:
             log.exception("Central mute toggle failed")
             return await q.message.reply_text(f"Setting change nahi hui: {str(e)[:250]}")
+    if act == "mstai":
+        try:
+            status = await mst.userbot_status()
+        except Exception as exc:
+            status = {"configured_sessions": 0, "idle_sessions": 0, "active_orders": 0, "error": str(exc)[:180]}
+        providers = zoner_ai.provider_status()
+        counts = await db.fetch("SELECT status,COUNT(*) n FROM dm_mst_tasks GROUP BY status")
+        summary = {r["status"]: int(r["n"]) for r in counts}
+        text = (
+            "🧠 MST AI MANAGER\n━━━━━━━━━━━━━━━━\n"
+            f"AI providers: Gemini {'ON' if providers['gemini'] else 'OFF'} · Groq {'ON' if providers['groq'] else 'OFF'}\n"
+            f"Telegram sessions configured: {status.get('configured_sessions', 0)}\n"
+            f"Idle sessions: {status.get('idle_sessions', 0)} · Active orders: {status.get('active_orders', 0)}\n"
+            f"Parallel account capacity: {status.get('parallel_order_capacity', 0)}/15 · Queue wait: {int(status.get('queue_wait_seconds', 900)) // 60} min\n"
+            f"Tasks: queued {summary.get('queued',0)} · running {summary.get('running',0)} · failed {summary.get('failed',0)}\n\n"
+            "Commands: chats scan karo, messages read karo, selected chat ko message bhejo, mute/unmute, private chat auto-reply, order status/queue.\n"
+            "Har write action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\n"
+            "Parallel capacity configured MST sessions par depend karti hai (maximum target 15)."
+        )
+        if status.get("error"):
+            text += "\nSession status: " + status["error"]
+        return await q.message.reply_text(text, reply_markup=Mk([
+            [Btn("💬 Ask AI Manager", callback_data="p:mstaiask"), Btn("🔄 Refresh", callback_data="p:mstai")],
+            [Btn("📋 MST Tasks", callback_data="p:mst")],
+            [Btn("⬅️ Main Panel", callback_data="p:back")],
+        ]))
+    if act == "mstaiask":
+        ADMIN_PENDING[aid] = ("mst_ai",)
+        return await q.message.reply_text(
+            "🧠 MST AI Manager ready. Apna command text mein bhejo ya voice note bhejo.\n"
+            "Example: 'MST chats scan karo', 'recent messages read karo from @username', 'Order 25 ka status batao'.\n"
+            "Message send/mute/auto-reply jaise changes preview + confirmation ke baad hi honge."
+        )
     if act == "mst":
         rows = await db.fetch("""SELECT t.order_id,t.status,t.attempts,t.last_error,t.updated_at,
             o.user_id FROM dm_mst_tasks t LEFT JOIN dm_orders o ON o.id=t.order_id
@@ -1184,10 +1222,15 @@ async def panel_cb(q, ctx, p):
                f"💳 Waiting payment: {summary.get('waiting_payment',0)}\n"
                f"✅ Completed: {summary.get('completed',0)} | ❌ Failed: {summary.get('failed',0)}\n\n")
         if not rows:
-            return await q.message.reply_text(msg + "Abhi koi MST task record nahi hai.")
-        buttons = []
+            return await q.message.reply_text(msg + "Abhi koi MST task record nahi hai.", reply_markup=Mk([
+                [Btn("🧠 AI Manager", callback_data="p:mstai")],
+                [Btn("⬅️ Main Panel", callback_data="p:back")],
+            ]))
+        buttons = [[Btn("🧠 AI Manager", callback_data="p:mstai")]]
         for r in rows:
             buttons.append([Btn(f"#{r['order_id']} · {r['status']} · try {r['attempts']}", callback_data=f"p:mstopen:{r['order_id']}")])
+        buttons.append([Btn("🧠 AI Manager", callback_data="p:mstai")])
+        buttons.append([Btn("⬅️ Main Panel", callback_data="p:back")])
         return await q.message.reply_text(msg + "Recent tasks:", reply_markup=Mk(buttons))
     if act == "mstopen":
         oid = int(p[2])
