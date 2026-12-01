@@ -371,6 +371,7 @@ if __name__ == "__main__":
 # No second Telegram poller/client is created, and the account is returned on exit/idle.
 _MIRROR_ACTIVE = {}
 _MIRROR_QUARANTINED = []
+_MIRROR_CLOSING = set()
 _MIRROR_IDLE_SECONDS = 40
 
 
@@ -581,29 +582,34 @@ async def mirror_close(user_key):
     session = _MIRROR_ACTIVE.get(key)
     if not session:
         return False
-    async with session.lock:
-        if _MIRROR_ACTIVE.get(key) is not session:
-            return False
-        _MIRROR_ACTIVE.pop(key, None)
-        if session.timer:
-            session.timer.cancel()
-        try:
-            await session.c.send_message(MST_BOT, "/cancel")
-            cleanup_updates = await session._collect(timeout=6)
-            cleanup_text = " ".join((x.get("text") or "") for x in cleanup_updates).casefold()
-            confirmed = any(token in cleanup_text for token in (
-                "session closed", "session cancelled", "session canceled",
-                "request cancelled", "request canceled", "main menu",
-                "start again", "cancelled successfully", "canceled successfully",
-            ))
-            if not confirmed:
-                raise MstError("Provider did not confirm session cleanup")
-        except Exception as exc:
-            _MIRROR_QUARANTINED.append(session.c)
-            raise MstError("Provider session cleanup unconfirmed; client quarantined and will not be reused") from exc
-        if _pool is not None:
-            _pool.put_nowait(session.c)
-    return True
+    _MIRROR_CLOSING.add(key)
+    try:
+        async with session.lock:
+            if _MIRROR_ACTIVE.get(key) is not session:
+                return False
+            if session.timer:
+                session.timer.cancel()
+            try:
+                await session.c.send_message(MST_BOT, "/cancel")
+                cleanup_updates = await session._collect(timeout=6)
+                cleanup_text = " ".join((x.get("text") or "") for x in cleanup_updates).casefold()
+                confirmed = any(token in cleanup_text for token in (
+                    "session closed", "session cancelled", "session canceled",
+                    "request cancelled", "request canceled", "main menu",
+                    "start again", "cancelled successfully", "canceled successfully",
+                ))
+                if not confirmed:
+                    raise MstError("Provider did not confirm session cleanup")
+            except Exception as exc:
+                _MIRROR_ACTIVE.pop(key, None)
+                _MIRROR_QUARANTINED.append(session.c)
+                raise MstError("Provider session cleanup unconfirmed; client quarantined and will not be reused") from exc
+            _MIRROR_ACTIVE.pop(key, None)
+            if _pool is not None:
+                _pool.put_nowait(session.c)
+        return True
+    finally:
+        _MIRROR_CLOSING.discard(key)
 
 # ---------------- Central System: cached authorized account overview ----------------
 # The same Telegram user session is shared with order automation. Central scans must
