@@ -1124,7 +1124,11 @@ async def run_accept(bot, oid):
         await db.execute("UPDATE dm_mst_tasks SET status='failed', last_error=$2, updated_at=now() WHERE order_id=$1", oid, str(e)[:1000])
         await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1", oid)
         await event(oid, f"MST error: {type(e).__name__}")
-        await notify_admins(bot, f"⚠️ Order #{oid} MST processing fail hua ({type(e).__name__}). Technical details server log me hain. Order dobara Accept kiya ja sakta hai.")
+        try:
+            await bot.send_message(o["user_id"], f"⚠️ Order #{oid} abhi process nahi ho paya. Aapka request safe hai; please Support se contact karein. Admin ko issue notify kar diya gaya hai.")
+        except Exception:
+            log.warning("Could not notify customer about MST failure for order %s", oid)
+        await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) MST processing fail hua ({type(e).__name__}). Technical details server log me hain. Order dobara Accept kiya ja sakta hai.")
         log.exception("MST order %s failed", oid)
         return
     price = None
