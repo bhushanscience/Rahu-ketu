@@ -1181,6 +1181,32 @@ async def admin_input(update, ctx, pend, t):
         return await m.reply_text("QR ki *photo* bhejo (text nahi).", parse_mode="Markdown")
 
 
+async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = update.message
+    uid = m.from_user.id
+    st = STATE.get(uid, {})
+    if st.get("s") != "mst_mirror":
+        return
+    if st.get("busy"):
+        return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
+    obj = m.document or m.video or m.audio
+    if not obj:
+        return
+    st["busy"] = True
+    try:
+        file = await obj.get_file()
+        data = bytes(await file.download_as_bytearray())
+        filename = getattr(obj, "file_name", None) or ("customer-video.mp4" if m.video else "customer-audio.bin" if m.audio else "customer-file.bin")
+        kind = "video" if m.video else "audio" if m.audio else "document"
+        await mirror_log(uid, "customer", kind, m.caption or f"[{kind} upload]", obj.file_id)
+        updates = await mst.mirror_send_media(str(uid), data, m.caption or "", filename)
+        st["busy"] = False
+        return await deliver_mst_mirror(ctx.bot, uid, updates)
+    except Exception:
+        st["busy"] = False
+        log.exception("Customer MST mirror media relay failed")
+        return await m.reply_text("⚠️ File forward nahi ho payi. File chhoti karke dobara try karein.")
+
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
@@ -2117,6 +2143,7 @@ async def main():
     app.add_handler(CommandHandler("ai", cmd_ai))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_mirror_media))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
