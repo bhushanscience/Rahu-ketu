@@ -351,15 +351,38 @@ async def zoner_execute_read(action, args):
 
 
 async def zoner_resolve_dialog(target, category):
+    """Resolve a dialog deterministically; exact identifiers always win over fuzzy names."""
+    allowed = ("users", "bots", "groups", "channels")
+    if category not in allowed:
+        raise ValueError("Category users, bots, groups ya channels honi chahiye.")
     data = await mst.central_snapshot(limit=100)
-    needle = str(target).strip().lstrip("@").lower()
-    matches = [
-        x for x in data.get(category, [])
-        if needle in (str(x["id"]).lower(), (x.get("username") or "").lower().lstrip("@"), x["name"].lower())
-    ]
-    if len(matches) != 1:
-        raise ValueError("Exact ek match nahi mila. Naam/username/ID ko aur specific karo.")
-    return matches[0]
+    items = data.get(category, [])
+    needle = str(target or "").strip().lstrip("@").casefold()
+    if not needle:
+        raise ValueError("Chat ka naam, @username ya numeric ID bhejo.")
+
+    exact_id = [x for x in items if needle.isdigit() and str(x.get("id")) == needle]
+    if len(exact_id) == 1:
+        return exact_id[0]
+    exact_username = [x for x in items if (x.get("username") or "").lstrip("@").casefold() == needle]
+    if len(exact_username) == 1:
+        return exact_username[0]
+    exact_name = [x for x in items if str(x.get("name") or "").strip().casefold() == needle]
+    if len(exact_name) == 1:
+        return exact_name[0]
+
+    partial = [x for x in items if needle in str(x.get("name") or "").casefold()
+               or needle in (x.get("username") or "").lstrip("@").casefold()]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        choices = ", ".join(
+            f"{x.get('name', 'Unknown')}" + (f" (@{x['username']})" if x.get("username") else "")
+            + f" [ID {x['id']}]"
+            for x in partial[:8]
+        )
+        raise ValueError(f"'{target}' ke multiple matches mile: {choices}. Exact @username ya ID bhejo.")
+    raise ValueError(f"'{target}' {category} list mein nahi mila. Central list refresh karke exact username/ID try karo.")
 
 
 async def zoner_execute_confirmed(bot, admin_id, action, args):
@@ -380,12 +403,10 @@ async def zoner_execute_confirmed(bot, admin_id, action, args):
             msg_id = await mst.send_dialog_message(item["id"], args["text"])
             return f"✅ Message {item['name']} mein send ho gaya (message ID {msg_id})."
         if action == "auto_reply_enable":
-            if args["category"] != "users":
-                return "Auto-reply sirf private user chats ke liye available hai."
+            if args["category"] not in ("users", "bots"):
+                return "AI auto-reply sirf explicitly selected private user ya bot chat par allowed hai; groups/channels par nahi."
             history = await mst.read_dialog_messages(item["id"], 20)
             cursor = max((int(x["id"]) for x in history), default=0)
-            if args["category"] not in ("users", "bots"):
-                return "Auto-reply sirf private user/bot chats ke liye available hai."
             await db.execute(
                 """INSERT INTO dm_zoner_auto_replies(peer_id,target_name,peer_type,style,enabled,last_message_id,enabled_by,updated_at)
                    VALUES($1,$2,$3,$4,TRUE,$5,$6,now())

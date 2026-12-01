@@ -484,12 +484,24 @@ async def central_snapshot(limit=100):
     return await _CENTRAL_REFRESH_TASK
 
 
+async def _resolve_dialog_entity(client, peer_id):
+    """Resolve from the account's live dialog list, which includes the required access hash."""
+    wanted = int(peer_id)
+    async for dialog in client.iter_dialogs(limit=500):
+        entity = dialog.entity
+        if int(getattr(entity, "id", 0)) == wanted:
+            return entity
+    raise MstError(
+        f"Telegram dialog ID {wanted} cache/list mein nahi mila. Central list refresh karke dobara try karo."
+    )
+
+
 async def central_set_muted(peer_id, muted):
     """Mute/unmute a dialog for this authorized user account only."""
     await init()
     client = await asyncio.wait_for(_pool.get(), 20)
     try:
-        entity = await client.get_entity(int(peer_id))
+        entity = await _resolve_dialog_entity(client, peer_id)
         peer = await client.get_input_entity(entity)
         until = (datetime.now(timezone.utc) + timedelta(days=3650)) if muted else datetime.fromtimestamp(0, timezone.utc)
         await client(functions.account.UpdateNotifySettingsRequest(
@@ -512,7 +524,7 @@ async def read_dialog_messages(peer_id, limit=10):
     await init()
     client = await asyncio.wait_for(_pool.get(), 20)
     try:
-        entity = await client.get_entity(int(peer_id))
+        entity = await _resolve_dialog_entity(client, peer_id)
         messages = await client.get_messages(entity, limit=max(1, min(int(limit), 20)))
         result = []
         for msg in reversed(messages):
@@ -539,7 +551,7 @@ async def send_dialog_message(peer_id, text):
     await init()
     client = await asyncio.wait_for(_pool.get(), 20)
     try:
-        entity = await client.get_entity(int(peer_id))
+        entity = await _resolve_dialog_entity(client, peer_id)
         if not isinstance(entity, (types.User, types.Channel, types.Chat)):
             raise MstError("Target group/channel nahi hai.")
         sent = await client.send_message(entity, message, link_preview=False)
