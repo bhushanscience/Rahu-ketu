@@ -310,7 +310,25 @@ async def mirror_queue_join(uid, name):
     async with db.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
-            row = await conn.fetchrow("SELECT status FROM dm_mirror_queue WHERE user_id=$1", uid)
+            row = await conn.fetchrow("SELECT status,last_activity_at FROM dm_mirror_queue WHERE user_id=$1", uid)
+            # A stale waiter must not retain a slot merely because the watchdog
+            # has not reached its next polling tick yet.
+            if row and row["status"] == "waiting":
+                stale = await conn.fetchval(
+                    "SELECT last_activity_at <= now()-interval '45 seconds' FROM dm_mirror_queue WHERE user_id=$1",
+                    uid,
+                )
+                if stale:
+                    await conn.execute(
+                        "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'",
+                        uid,
+                    )
+                    row = {"status": "cancelled"}
+            if row and row["status"] == "waiting":
+                await conn.execute(
+                    "UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='waiting'",
+                    uid,
+                )
             if not row or row["status"] in ("cancelled", "completed", "failed"):
                 session_oid = await conn.fetchval(
                     "INSERT INTO dm_orders(user_id,customer_name,status,interaction_type) VALUES($1,$2,'session','service_session') RETURNING id",
@@ -348,9 +366,20 @@ async def mirror_log(uid, direction, kind, body=None, file_id=None):
         await db.execute("INSERT INTO dm_events(order_id,text) VALUES($1,$2)", oid, f"{direction}: {str(body)[:500]}")
 
 async def mirror_queue_position(uid):
-    row = await db.fetchrow("SELECT status,joined_at FROM dm_mirror_queue WHERE user_id=$1", uid)
+    row = await db.fetchrow("SELECT status,joined_at,last_activity_at FROM dm_mirror_queue WHERE user_id=$1", uid)
     if not row:
         return None, None
+    if row["status"] == "waiting" and row["last_activity_at"] is not None:
+        expired = await db.fetchval(
+            "SELECT $1::timestamptz <= now()-interval '45 seconds'",
+            row["last_activity_at"],
+        )
+        if expired:
+            await db.execute(
+                "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'",
+                uid,
+            )
+            return "cancelled", None
     if row["status"] == "active":
         return "active", 0
     if row["status"] != "waiting":
@@ -453,6 +482,9 @@ async def mirror_queue_watchdog(bot):
                     await bot.send_message(uid, "⌛ 45 seconds tak activity nahi mili, isliye aapki Waiting List request release kar di gayi. Dobara request bhej sakte hain.", reply_markup=await menu_keyboard())
                 except Exception:
                     log.debug("Could not notify expired waiting customer %s", uid)
+            if expired_waiters:
+                await mirror_queue_promote(bot)
+                await mirror_queue_broadcast(bot)
 
             row = await db.fetchrow("SELECT user_id,last_activity_at FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             if row:
@@ -1024,8 +1056,22 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if normalized_menu in {"adminpanel", "ownerpanel", "zonerownerpanel"}:
         return await menu_action(update, ctx, "admin")
     menu_key = await db.fetchval("SELECT key FROM dm_menu_items WHERE label=$1 AND enabled=TRUE", t)
+    # Fall back to stable built-in labels if the DB menu has stale emoji/spacing.
+    if not menu_key:
+        menu_key = ACTION.get(t)
+    if not menu_key:
+        if normalized_menu in {"orderservices", "orderservice"}:
+            menu_key = "mst_mirror"
+        elif normalized_menu in {"support", "supportticket", "customersupport"}:
+            menu_key = "support"
     if menu_key:
         return await menu_action(update, ctx, menu_key)
+
+    # Any active customer workflow owns its own input. An old support ticket
+    # must never swallow cart/address/quantity or Order Services interactions.
+    if uid in STATE and not await is_admin(uid):
+        return await user_input(update, ctx, uid, t)
+
     open_ticket = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open' ORDER BY id DESC LIMIT 1", uid)
     if open_ticket and not await is_admin(uid):
         await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'customer',$3)", open_ticket["id"], uid, t[:3500])
@@ -1041,28 +1087,37 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if await zoner_confirm_pending(update, ctx.bot, t):
             return
         return await zoner_handle(update, t)
-    return await zoner_customer_reply(update, ctx, t)
+    # Customer-facing AI is intentionally ticket-scoped. Unmatched messages
+    # must not start an AI-managed conversation outside Support.
+    return await m.reply_text(
+        "ℹ️ AI Support sirf Support Ticket ke andar reply karta hai. Madad ke liye Support option chunein.",
+        reply_markup=await menu_keyboard(),
+    )
 
 
 async def user_input(update, ctx, uid, t):
     m = update.message
     st = STATE[uid]
     s = st["s"]
-    if s in ("mst_waiting", "mst_mirror") and not st.get("busy"):
-        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status=ANY($2)", uid, ["waiting", "active"])
+    if s == "mst_mirror" and not st.get("busy"):
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
     if s == "mst_waiting":
+        # Check expiry before treating this incoming message as fresh activity.
+        status, position = await mirror_queue_position(uid)
+        if status == "active":
+            await mirror_queue_start(ctx.bot, uid)
+            return
+        if status != "waiting":
+            STATE.pop(uid, None)
+            return await m.reply_text(
+                "⌛ Aapki 45-second inactivity window khatam ho chuki hai; purani Waiting List request release ho gayi. Nayi request ke liye Order Services chunein.",
+                reply_markup=await menu_keyboard(),
+            )
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='waiting'", uid)
         if t == "🔄 Refresh Queue":
-            status, position = await mirror_queue_position(uid)
-            if status == "active":
-                await mirror_queue_start(ctx.bot, uid)
-                return
-            if status != "waiting":
-                STATE.pop(uid, None)
-                return await m.reply_text("Queue request active nahi hai. Menu se dobara join karein.", reply_markup=await menu_keyboard())
             active_now = await db.fetchval("SELECT 1 FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             public_stage = "Ek request process ho rahi hai." if active_now else "Aapki baari ka intezar hai."
             template = await setting("copy_waiting_update", "🕒 Aap Waiting List mein hain.\nAapki position: {position}\nCurrent status: {stage}\nAapki baari aate hi yahin update milega.")
-            await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='waiting'", uid)
             return await m.reply_text(template.format(position=position, stage=public_stage))
         return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
@@ -1319,6 +1374,8 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await mirror_log(uid, "customer", kind, m.caption or f"[{kind} upload]", obj.file_id)
         updates = await mst.mirror_send_media(str(uid), data, m.caption or "", filename)
         st["busy"] = False
+        st["last_activity"] = asyncio.get_running_loop().time()
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
         return await deliver_mst_mirror(ctx.bot, uid, updates)
     except Exception:
         st["busy"] = False
@@ -1343,6 +1400,8 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await mirror_log(uid, "customer", "photo", m.caption or "[customer photo]", m.photo[-1].file_id)
             updates = await mst.mirror_send_media(str(uid), data, m.caption or "", "customer-upload.jpg")
             st["busy"] = False
+            st["last_activity"] = asyncio.get_running_loop().time()
+            await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
             await deliver_mst_mirror(ctx.bot, uid, updates)
         except Exception:
             st["busy"] = False
