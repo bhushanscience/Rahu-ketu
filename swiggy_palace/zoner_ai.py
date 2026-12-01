@@ -282,7 +282,7 @@ async def plan(prompt, *, context=""):
         if action in ("auto_reply_enable", "auto_reply_disable") and category != "users":
             return {"action": "answer", "text": "Auto-reply sirf selected private user chat ke liye enable hoga."}
         if not target or category not in allowed_categories:
-            return {"action": "answer", "text": "Group/channel ka exact naam ya username batao."}
+            return {"action": "answer", "text": "Chat/group/channel ka exact naam ya username batao."}
         args["target"] = target[:120]
         if action == "send_message":
             message = str(args.get("text") or "").strip()
