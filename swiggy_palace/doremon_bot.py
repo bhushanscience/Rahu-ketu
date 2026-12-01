@@ -1187,17 +1187,17 @@ async def panel_cb(q, ctx, p):
         counts = await db.fetch("SELECT status,COUNT(*) n FROM dm_mst_tasks GROUP BY status")
         summary = {r["status"]: int(r["n"]) for r in counts}
         text = (
-            "🧠 MST AI MANAGER\\n━━━━━━━━━━━━━━━━\\n"
-            f"AI providers: Gemini {'ON' if providers['gemini'] else 'OFF'} · Groq {'ON' if providers['groq'] else 'OFF'}\\n"
-            f"Telegram sessions configured: {status.get('configured_sessions', 0)}\\n"
-            f"Idle sessions: {status.get('idle_sessions', 0)} · Active orders: {status.get('active_orders', 0)}\\n"
-            f"Tasks: queued {summary.get('queued',0)} · running {summary.get('running',0)} · failed {summary.get('failed',0)}\\n\\n"
-            "Commands: chats scan karo, messages read karo, selected chat ko message bhejo, mute/unmute, private chat auto-reply, order status/queue.\\n"
-            "Har write action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\\n"
+            "🧠 MST AI MANAGER\n━━━━━━━━━━━━━━━━\n"
+            f"AI providers: Gemini {'ON' if providers['gemini'] else 'OFF'} · Groq {'ON' if providers['groq'] else 'OFF'}\n"
+            f"Telegram sessions configured: {status.get('configured_sessions', 0)}\n"
+            f"Idle sessions: {status.get('idle_sessions', 0)} · Active orders: {status.get('active_orders', 0)}\n"
+            f"Tasks: queued {summary.get('queued',0)} · running {summary.get('running',0)} · failed {summary.get('failed',0)}\n\n"
+            "Commands: chats scan karo, messages read karo, selected chat ko message bhejo, mute/unmute, private chat auto-reply, order status/queue.\n"
+            "Har write action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\n"
             "Parallel capacity configured MST sessions par depend karti hai (maximum target 15)."
         )
         if status.get("error"):
-            text += "\\nSession status: " + status["error"]
+            text += "\nSession status: " + status["error"]
         return await q.message.reply_text(text, reply_markup=Mk([
             [Btn("💬 Ask AI Manager", callback_data="p:mstaiask"), Btn("🔄 Refresh", callback_data="p:mstai")],
             [Btn("📋 MST Tasks", callback_data="p:mst")],
@@ -1206,8 +1206,8 @@ async def panel_cb(q, ctx, p):
     if act == "mstaiask":
         ADMIN_PENDING[aid] = ("mst_ai",)
         return await q.message.reply_text(
-            "🧠 MST AI Manager ready. Apna command text mein bhejo ya voice note bhejo.\\n"
-            "Example: 'MST chats scan karo', 'recent messages read karo from @username', 'Order 25 ka status batao'.\\n"
+            "🧠 MST AI Manager ready. Apna command text mein bhejo ya voice note bhejo.\n"
+            "Example: 'MST chats scan karo', 'recent messages read karo from @username', 'Order 25 ka status batao'.\n"
             "Message send/mute/auto-reply jaise changes preview + confirmation ke baad hi honge."
         )
     if act == "mst":
