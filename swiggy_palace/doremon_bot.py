@@ -371,6 +371,17 @@ async def mirror_queue_start(bot, uid):
         await mirror_queue_promote(bot)
 
 
+async def mirror_queue_broadcast(bot):
+    active = await db.fetchrow("SELECT public_stage FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+    stage = active["public_stage"] if active else "Service session available soon"
+    rows = await db.fetch("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
+    for index, row in enumerate(rows, 1):
+        try:
+            await bot.send_message(int(row["user_id"]), f"Tatkal Waiting List position: {index} | Current public status: {stage}")
+        except Exception:
+            log.debug("Could not refresh queue position for %s", row["user_id"])
+
+
 async def mirror_queue_promote(bot):
     locked = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
     if locked == "1":
@@ -387,6 +398,7 @@ async def mirror_queue_promote(bot):
             uid = int(nxt["user_id"])
             await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", uid)
     await mirror_queue_start(bot, uid)
+    await mirror_queue_broadcast(bot)
 
 
 async def mirror_queue_finish(bot, uid, status="completed"):
@@ -402,6 +414,7 @@ async def mirror_queue_finish(bot, uid, status="completed"):
     STATE.pop(uid, None)
     await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
     await mirror_queue_promote(bot)
+    await mirror_queue_broadcast(bot)
     return cleanup_ok
 
 
