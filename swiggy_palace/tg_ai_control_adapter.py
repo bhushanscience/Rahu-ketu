@@ -38,6 +38,17 @@ async def init(db):
         targets JSONB NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
         sent_count INT NOT NULL DEFAULT 0, failed_count INT NOT NULL DEFAULT 0,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ);
+      CREATE TABLE IF NOT EXISTS dm_tgai_broadcast_items(
+        id BIGSERIAL PRIMARY KEY, broadcast_id BIGINT NOT NULL REFERENCES dm_tgai_broadcasts(id) ON DELETE CASCADE,
+        peer_id BIGINT NOT NULL, target_name TEXT NOT NULL, message_id BIGINT,
+        status TEXT NOT NULL DEFAULT 'pending', error TEXT, sent_at TIMESTAMPTZ, UNIQUE(broadcast_id,peer_id));
+      CREATE TABLE IF NOT EXISTS dm_tgai_texts(
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by BIGINT, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+      CREATE TABLE IF NOT EXISTS dm_tgai_backups(
+        id BIGSERIAL PRIMARY KEY, admin_id BIGINT NOT NULL, payload JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+      ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS last_reply_at TIMESTAMPTZ;
+      ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS takeover_until TIMESTAMPTZ;
     """)
     for key, value in DEFAULTS.items():
         await db.execute("INSERT INTO dm_tgai_config(key,value) VALUES($1,$2::jsonb) ON CONFLICT(key) DO NOTHING",
