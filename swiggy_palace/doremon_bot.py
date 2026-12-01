@@ -312,8 +312,9 @@ async def mirror_queue_join(uid, name):
                 )
                 await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'MST Agent Menu session started')", session_oid)
                 await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'system','session','Joined Tatkal Waiting List')", session_oid, uid)
+            locked = await conn.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
             active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
-            if active is None:
+            if active is None and locked != "1":
                 nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
                 if nxt:
                     await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", nxt["user_id"])
