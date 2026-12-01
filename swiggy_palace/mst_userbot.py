@@ -370,7 +370,9 @@ if __name__ == "__main__":
 # Each customer temporarily leases one authorized client from the shared pool.
 # No second Telegram poller/client is created, and the account is returned on exit/idle.
 _MIRROR_ACTIVE = {}
-_MIRROR_IDLE_SECONDS = 15 * 60
+_MIRROR_QUARANTINED = []
+_MIRROR_CLOSING = set()
+_MIRROR_IDLE_SECONDS = 40
 
 
 class MstMirrorSession:
@@ -387,13 +389,17 @@ class MstMirrorSession:
         text = re.sub(r"(?i)\\bMST(?:\\s+Food)?\\s+Agent(?:\\s+Bot)?\\b", "Food Support", text)
         return text[:3900]
 
-    def _touch(self, key):
+    def _pause_timer(self):
         if self.timer:
             self.timer.cancel()
+            self.timer = None
+
+    def _touch(self, key):
+        self._pause_timer()
         loop = asyncio.get_running_loop()
         self.timer = loop.call_later(
             _MIRROR_IDLE_SECONDS,
-            lambda: asyncio.create_task(mirror_close(key))
+            lambda: asyncio.create_task(_idle_close(key))
         )
 
     async def _collect(self, timeout=10):
@@ -501,6 +507,13 @@ class MstMirrorSession:
             return await self._collect(timeout=10)
 
 
+async def _idle_close(user_key):
+    try:
+        await mirror_close(user_key)
+    except Exception:
+        logging.getLogger(__name__).exception("MST mirror idle cleanup failed; session remains quarantined")
+
+
 async def mirror_start(user_key):
     await init()
     key = str(user_key)
@@ -516,37 +529,52 @@ async def mirror_start(user_key):
         updates = await session.start()
         session._touch(key)
         return updates
-    except Exception:
+    except Exception as start_exc:
         _MIRROR_ACTIVE.pop(key, None)
-        _pool.put_nowait(client)
-        raise
+        try:
+            await client.send_message(MST_BOT, "/cancel")
+            cleanup = await session._collect(timeout=6)
+            body = " ".join((x.get("text") or "") for x in cleanup).casefold()
+            if not any(token in body for token in ("session closed", "session cancelled", "session canceled", "main menu", "start again", "cancelled successfully", "canceled successfully")):
+                raise MstError("Provider did not confirm partial-session cleanup")
+            _pool.put_nowait(client)
+        except Exception as cleanup_exc:
+            _MIRROR_QUARANTINED.append(client)
+            raise MstError("MST startup failed and provider cleanup is unconfirmed; client quarantined") from cleanup_exc
+        raise start_exc
 
 
 async def mirror_send(user_key, text):
     session = _MIRROR_ACTIVE.get(str(user_key))
     if not session:
         raise MstError("Support menu session expire ho gaya; menu dobara open karein")
-    result = await session.send_text(text)
-    session._touch(str(user_key))
-    return result
+    session._pause_timer()
+    try:
+        return await session.send_text(text)
+    finally:
+        session._touch(str(user_key))
 
 
 async def mirror_send_media(user_key, data, caption="", filename="upload.jpg"):
     session = _MIRROR_ACTIVE.get(str(user_key))
     if not session:
         raise MstError("Support menu session expire ho gaya; menu dobara open karein")
-    result = await session.send_media(data, caption, filename)
-    session._touch(str(user_key))
-    return result
+    session._pause_timer()
+    try:
+        return await session.send_media(data, caption, filename)
+    finally:
+        session._touch(str(user_key))
 
 
 async def mirror_click(user_key, message_id, row, col):
     session = _MIRROR_ACTIVE.get(str(user_key))
     if not session:
         raise MstError("Support menu session expire ho gaya; menu dobara open karein")
-    result = await session.click(message_id, row, col)
-    session._touch(str(user_key))
-    return result
+    session._pause_timer()
+    try:
+        return await session.click(message_id, row, col)
+    finally:
+        session._touch(str(user_key))
 
 
 async def mirror_close(user_key):
@@ -554,19 +582,34 @@ async def mirror_close(user_key):
     session = _MIRROR_ACTIVE.get(key)
     if not session:
         return False
-    async with session.lock:
-        if _MIRROR_ACTIVE.get(key) is not session:
-            return False
-        _MIRROR_ACTIVE.pop(key, None)
-        if session.timer:
-            session.timer.cancel()
-        try:
-            await session.c.send_message(MST_BOT, "/cancel")
-        except Exception:
-            pass
-        if _pool is not None:
-            _pool.put_nowait(session.c)
-    return True
+    _MIRROR_CLOSING.add(key)
+    try:
+        async with session.lock:
+            if _MIRROR_ACTIVE.get(key) is not session:
+                return False
+            if session.timer:
+                session.timer.cancel()
+            try:
+                await session.c.send_message(MST_BOT, "/cancel")
+                cleanup_updates = await session._collect(timeout=6)
+                cleanup_text = " ".join((x.get("text") or "") for x in cleanup_updates).casefold()
+                confirmed = any(token in cleanup_text for token in (
+                    "session closed", "session cancelled", "session canceled",
+                    "request cancelled", "request canceled", "main menu",
+                    "start again", "cancelled successfully", "canceled successfully",
+                ))
+                if not confirmed:
+                    raise MstError("Provider did not confirm session cleanup")
+            except Exception as exc:
+                _MIRROR_ACTIVE.pop(key, None)
+                _MIRROR_QUARANTINED.append(session.c)
+                raise MstError("Provider session cleanup unconfirmed; client quarantined and will not be reused") from exc
+            _MIRROR_ACTIVE.pop(key, None)
+            if _pool is not None:
+                _pool.put_nowait(session.c)
+        return True
+    finally:
+        _MIRROR_CLOSING.discard(key)
 
 # ---------------- Central System: cached authorized account overview ----------------
 # The same Telegram user session is shared with order automation. Central scans must
@@ -713,6 +756,8 @@ async def userbot_status():
         "configured_sessions": len(SESSION_STRINGS),
         "idle_sessions": _pool.qsize() if _pool is not None else 0,
         "active_orders": len(_active),
+        "active_mirror_sessions": len(_MIRROR_ACTIVE),
+        "quarantined_mirror_sessions": len(_MIRROR_QUARANTINED),
         "active_order_keys": [str(key) for key in list(_active.keys())[:15]],
         "parallel_order_capacity": min(MAX_PARALLEL_ORDER_TARGET, len(SESSION_STRINGS)),
         "queue_wait_seconds": MST_QUEUE_WAIT_SECONDS,

@@ -16,6 +16,7 @@ import csv
 import hashlib
 import hmac
 import io
+import json
 import logging
 import os
 import re
@@ -90,29 +91,43 @@ CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NUL
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_qr_requested_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_number TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_tracking_url TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS tracking_shared_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_reminder_sent_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS interaction_type TEXT NOT NULL DEFAULT 'food_order';
+CREATE TABLE IF NOT EXISTS dm_mirror_queue(user_id BIGINT PRIMARY KEY, order_id INT, customer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','active','cancelled','completed','failed')), position BIGINT, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), activated_at TIMESTAMPTZ, last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS dm_mirror_queue_order_idx ON dm_mirror_queue(status,joined_at);
+CREATE UNIQUE INDEX IF NOT EXISTS dm_mirror_queue_single_active_idx ON dm_mirror_queue((status)) WHERE status='active';
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS public_stage TEXT NOT NULL DEFAULT 'MST Agent Menu session active';
+CREATE TABLE IF NOT EXISTS dm_order_interactions(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, user_id BIGINT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('customer','provider','system','admin')), kind TEXT NOT NULL DEFAULT 'text', body TEXT, file_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS dm_order_interactions_order_idx ON dm_order_interactions(order_id,created_at);
+CREATE TABLE IF NOT EXISTS dm_order_rider_history(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, rider_number TEXT, tracking_url TEXT, verified BOOLEAN NOT NULL DEFAULT FALSE, updated_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_late_payment_proofs(id BIGSERIAL PRIMARY KEY,order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE,user_id BIGINT NOT NULL,file_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','verified','rejected')),submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),reviewed_by BIGINT,reviewed_at TIMESTAMPTZ,note TEXT);
 UPDATE dm_orders o SET customer_name=u.name FROM dm_users u WHERE o.user_id=u.id AND o.customer_name IS NULL;
 CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at);
 """
 
 MENU = [
     ["🟢 🛒 New Order", "🔵 📦 My Orders"],
-    ["🔵 🎁 Today's Offer", "🔵 📜 History"],
+    ["🔵 🎁 Today's Offer", "🔵 📜 Userbot History"],
     ["🔴 💬 Support", "🟢 ⭐ Rate Us"],
     ["🟢 💝 Tip", "🔵 📞 Contact"],
     ["🔵 ℹ️ Help", "🍽️ Order Services"],
     ["🔴 ❌ Cancel"],
-    ["🔴 🛠 Admin Panel"],
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
     "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
-    "🔵 📜 History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
+    "🔵 📜 Userbot History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
     "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🧩 MST Agent Menu": "mst_mirror",
     "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
     "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
-    "active": "🟢 Active", "completed": "✅ Completed", "rejected": "❌ Rejected",
+    "active": "🟢 Active", "completed": "✅ Completed", "rejected": "❌ Rejected", "cancelled": "⚪ Cancelled",
 }
 
 
@@ -194,6 +209,10 @@ def pay_kb(oid):
                [Btn("❌ Cancel order", callback_data=f"u:cancel:{oid}")]])
 
 
+def qr_pay_kb(oid):
+    return pay_kb(oid)
+
+
 async def order(oid):
     return await db.fetchrow("SELECT * FROM dm_orders WHERE id=$1", oid)
 
@@ -233,7 +252,7 @@ async def all_admin_ids():
 
 
 async def menu_keyboard():
-    rows = await db.fetch("SELECT label,row_no FROM dm_menu_items WHERE enabled=TRUE ORDER BY row_no,position")
+    rows = await db.fetch("SELECT label,row_no FROM dm_menu_items WHERE enabled=TRUE AND key<>'admin' ORDER BY row_no,position")
     grouped = {}
     for row in rows:
         grouped.setdefault(int(row["row_no"]), []).append(row["label"])
@@ -262,9 +281,13 @@ async def refresh(q, oid):
 # ---------------- customer: start + menu ----------------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
-    if STATE.get(u.id, {}).get("s") == "mst_mirror":
-        await mst.mirror_close(str(u.id))
+    previous = STATE.get(u.id, {}).get("s")
+    if previous == "mst_mirror":
+        await mirror_queue_finish(ctx.bot, u.id, "cancelled")
+    elif previous == "mst_waiting":
+        await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", u.id)
         STATE.pop(u.id, None)
+        await mirror_queue_promote(ctx.bot)
     await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name", u.id, u.full_name)
     avg, n = await rating()
     welcome = await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","welcome")
@@ -274,19 +297,181 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(welcome, reply_markup=await menu_keyboard(), parse_mode="Markdown")
 
 
+
+async def mirror_queue_join(uid, name):
+    """Persist a single active MST mirror lease and FIFO waiting list."""
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(773501)")
+            row = await conn.fetchrow("SELECT status FROM dm_mirror_queue WHERE user_id=$1", uid)
+            if not row or row["status"] in ("cancelled", "completed", "failed"):
+                session_oid = await conn.fetchval(
+                    "INSERT INTO dm_orders(user_id,customer_name,status,interaction_type) VALUES($1,$2,'session','service_session') RETURNING id",
+                    uid, (name or "Customer")[:80],
+                )
+                await conn.execute(
+                    "INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status,joined_at,last_activity_at) VALUES($1,$2,$3,'waiting',now(),now()) ON CONFLICT(user_id) DO UPDATE SET order_id=EXCLUDED.order_id,customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),ended_at=NULL",
+                    uid, session_oid, (name or "Customer")[:80],
+                )
+                await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'MST Agent Menu session started')", session_oid)
+                await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'system','session','Joined Tatkal Waiting List')", session_oid, uid)
+            locked = await conn.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+            active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+            if active is None and locked != "1":
+                nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
+                if nxt:
+                    await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", nxt["user_id"])
+            own = await conn.fetchrow("SELECT status,joined_at FROM dm_mirror_queue WHERE user_id=$1", uid)
+            if own["status"] == "active":
+                return "active", 0
+            ahead = await conn.fetchval("SELECT COUNT(*) FROM dm_mirror_queue WHERE status='waiting' AND (joined_at,user_id)<($1,$2)", own["joined_at"], uid)
+            return "waiting", int(ahead or 0) + 1
+
+
+async def mirror_log(uid, direction, kind, body=None, file_id=None):
+    row = await db.fetchrow("SELECT order_id FROM dm_mirror_queue WHERE user_id=$1 ORDER BY joined_at DESC LIMIT 1", int(uid))
+    if not row or not row["order_id"]:
+        return
+    oid = int(row["order_id"])
+    await db.execute(
+        "INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body,file_id) VALUES($1,$2,$3,$4,$5,$6)",
+        oid, int(uid), direction, kind, str(body)[:3500] if body is not None else None, file_id,
+    )
+    if body:
+        await db.execute("INSERT INTO dm_events(order_id,text) VALUES($1,$2)", oid, f"{direction}: {str(body)[:500]}")
+
+async def mirror_queue_position(uid):
+    row = await db.fetchrow("SELECT status,joined_at FROM dm_mirror_queue WHERE user_id=$1", uid)
+    if not row:
+        return None, None
+    if row["status"] == "active":
+        return "active", 0
+    if row["status"] != "waiting":
+        return row["status"], None
+    ahead = await db.fetchval("SELECT COUNT(*) FROM dm_mirror_queue WHERE status='waiting' AND (joined_at,user_id)<($1,$2)", row["joined_at"], uid)
+    return "waiting", int(ahead or 0) + 1
+
+
+async def mirror_queue_start(bot, uid):
+    uid = int(uid)
+    STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
+    try:
+        updates = await mst.mirror_start(str(uid))
+        if uid not in STATE:
+            await mst.mirror_close(str(uid))
+            return
+        STATE[uid]["busy"] = False
+        STATE[uid]["last_activity"] = asyncio.get_running_loop().time()
+        await bot.send_message(uid, "🍽️ Aapki turn aa gayi. Services menu ready hai.", reply_markup=await menu_keyboard())
+        await deliver_mst_mirror(bot, uid, updates)
+    except Exception as exc:
+        STATE.pop(uid, None)
+        await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+        log.exception("Tatkal MST queue activation failed for %s", uid)
+        try:
+            await bot.send_message(uid, "⚠️ Services session start nahi ho paya. Queue se hata diya gaya; thodi der baad try karein.")
+        except Exception:
+            pass
+        await notify_admins(bot, f"⚠️ Tatkal queue: customer {uid} ka session start fail hua ({type(exc).__name__}).")
+        # Safety lock intentionally prevents promotion after activation failure.
+        await mirror_queue_broadcast(bot)
+
+
+async def mirror_queue_broadcast(bot):
+    active = await db.fetchrow("SELECT public_stage FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+    stage = active["public_stage"] if active else "Service session available soon"
+    rows = await db.fetch("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
+    for index, row in enumerate(rows, 1):
+        try:
+            await bot.send_message(int(row["user_id"]), f"Tatkal Waiting List position: {index} | Current public status: {stage}")
+        except Exception:
+            log.debug("Could not refresh queue position for %s", row["user_id"])
+
+
+async def mirror_queue_promote(bot):
+    locked = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+    if locked == "1":
+        return
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(773501)")
+            active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+            if active is not None:
+                return
+            nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
+            if not nxt:
+                return
+            uid = int(nxt["user_id"])
+            await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", uid)
+    await mirror_queue_start(bot, uid)
+    await mirror_queue_broadcast(bot)
+
+
+async def mirror_queue_finish(bot, uid, status="completed"):
+    uid = int(uid)
+    cleanup_ok = True
+    try:
+        await mst.mirror_close(str(uid))
+    except Exception:
+        cleanup_ok = False
+        log.exception("MST session cleanup failed for customer %s; provider client quarantined", uid)
+        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+        await notify_admins(bot, f"🚨 MST session cleanup failed for customer {uid}. Session client quarantined; Tatkal queue SAFETY LOCKED. Admin must verify provider session cleanup before unlocking.")
+    await mirror_log(uid, "system", "session", "MST session " + (status if cleanup_ok else "failed; cleanup unconfirmed"))
+    STATE.pop(uid, None)
+    await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
+    await mirror_queue_promote(bot)
+    await mirror_queue_broadcast(bot)
+    return cleanup_ok
+
+
+async def mirror_queue_watchdog(bot):
+    alerted = set()
+    while True:
+        try:
+            row = await db.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+            if row:
+                uid = int(row["user_id"])
+                if str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
+                    STATE.pop(uid, None)
+                    await db.execute("UPDATE dm_mirror_queue SET status='completed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+                    quarantined = bool(getattr(mst, "_MIRROR_QUARANTINED", []))
+                    if quarantined:
+                        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+                        if uid not in alerted:
+                            alerted.add(uid)
+                            await notify_admins(bot, f"🚨 Customer {uid} ka provider cleanup confirm nahi hua. Tatkal queue safety locked hai; admin verification required.")
+                    else:
+                        await mirror_queue_promote(bot)
+                        await mirror_queue_broadcast(bot)
+        except Exception:
+            log.exception("Tatkal queue watchdog failed")
+        await asyncio.sleep(3)
+
+
 async def menu_action(update, ctx, act):
     m = update.message
     uid = m.from_user.id
     if act == "cancel":
         old = STATE.get(uid, {})
         if old.get("s") == "mst_mirror":
-            await mst.mirror_close(str(uid))
+            await mirror_queue_finish(ctx.bot, uid, "cancelled")
+        elif old.get("s") == "mst_waiting":
+            await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
+            STATE.pop(uid, None)
+            await mirror_queue_promote(ctx.bot)
         STATE.pop(uid, None)
         ADMIN_PENDING.pop(uid, None)
         return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=await menu_keyboard())
     old = STATE.get(uid, {})
+    if old.get("s") == "mst_mirror" and act == "mst_mirror":
+        return await m.reply_text("🍽️ Aapka MST Agent Menu session already active hai.")
     if old.get("s") == "mst_mirror" and act != "mst_mirror":
-        await mst.mirror_close(str(uid))
+        await mirror_queue_finish(ctx.bot, uid, "completed")
+    elif old.get("s") == "mst_waiting" and act != "mst_mirror":
+        await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
+        await mirror_queue_promote(ctx.bot)
     STATE.pop(uid, None)
     ADMIN_PENDING.pop(uid, None)
     if act == "new":
@@ -295,23 +480,30 @@ async def menu_action(update, ctx, act):
     if act == "mst_mirror":
         if old.get("s") == "mst_mirror" and old.get("busy"):
             return await m.reply_text("⏳ Menu load ho raha hai, ek pal ruk jaiye.")
-        STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
-        try:
-            updates = await mst.mirror_start(str(uid))
-            STATE[uid]["busy"] = False
-            await m.reply_text("🍽️ Services ready hain. Neeche keyboard se option chunein.", reply_markup=await menu_keyboard())
-            return await deliver_mst_mirror(ctx.bot, uid, updates)
-        except Exception:
-            STATE.pop(uid, None)
-            log.exception("Customer services menu could not start")
-            return await m.reply_text("⚠️ Services abhi available nahi hain. Thodi der baad try karein.", reply_markup=await menu_keyboard())
-    if act in ("mine", "hist"):
-        sts = ("new", "processing", "awaiting_payment", "active") if act == "mine" else ("completed", "rejected")
-        rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND status=ANY($2) ORDER BY id DESC LIMIT 10", uid, list(sts))
+        status, position = await mirror_queue_join(uid, m.from_user.full_name)
+        if status == "active":
+            await mirror_queue_start(ctx.bot, uid)
+            return
+        STATE[uid] = {"s": "mst_waiting"}
+        await mirror_queue_broadcast(ctx.bot)
+        return await m.reply_text(
+            f"🕒 Tatkal Waiting List mein aapki position: {position}\n"
+            "Ek customer ka session ek waqt mein active rahega. Turn aate hi notify karenge.\n"
+            "🔄 Refresh Queue ya 🔴 ❌ Cancel use kar sakte hain.",
+            reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
+        )
+    if act == "mine":
+        rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND interaction_type=$2 AND status=ANY($3) ORDER BY id DESC LIMIT 15", uid, "food_order", ["new","processing","awaiting_payment","active","completed","rejected","cancelled"])
         if not rows:
-            return await m.reply_text("Koi order nahi mila.")
-        buttons = [[Btn(f"#{o['id']} · {customer_name(o)[:22]} · {STATUS[o['status']]}", callback_data=f"u:detail:{o['id']}")] for o in rows]
-        return await m.reply_text("📦 Aapke orders — detail dekhne ke liye order select karo:", reply_markup=Mk(buttons), disable_web_page_preview=True)
+            return await m.reply_text("Abhi koi food order nahi mila.")
+        buttons = [[Btn(f"#{o['id']} · {STATUS.get(o['status'], o['status'])}", callback_data=f"u:detail:{o['id']}")] for o in rows]
+        return await m.reply_text("📦 My Orders — apna order select karein:", reply_markup=Mk(buttons), disable_web_page_preview=True)
+    if act == "hist":
+        rows = await db.fetch("SELECT i.order_id,i.direction,i.kind,i.body,i.created_at FROM dm_order_interactions i JOIN dm_orders o ON o.id=i.order_id WHERE i.user_id=$1 AND o.interaction_type=$2 ORDER BY i.id DESC LIMIT 20", uid, "service_session")
+        if not rows:
+            return await m.reply_text("Userbot History abhi khali hai.")
+        lines = [f"#{r['order_id']} · {when(r['created_at'])} · {r['direction']} / {r['kind']} - {(r['body'] or '[media]')[:180]}" for r in rows]
+        return await m.reply_text("📜 USERBOT HISTORY\n━━━━━━━━━━━━━━━━\n" + "\n\n".join(lines), disable_web_page_preview=True)
     if act == "offer":
         return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
                                   reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
@@ -381,9 +573,9 @@ async def zoner_execute_read(action, args):
     if action == "list_orders":
         status = args.get("status", "all")
         if status == "all":
-            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders ORDER BY id DESC LIMIT 10")
+            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders WHERE interaction_type='food_order' ORDER BY id DESC LIMIT 10")
         else:
-            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders WHERE status=$1 ORDER BY id DESC LIMIT 10", status)
+            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders WHERE interaction_type='food_order' AND status=$1 ORDER BY id DESC LIMIT 10", status)
         if not rows:
             return "Koi matching order nahi mila."
         return "📦 Latest orders:\n" + "\n".join(
@@ -791,14 +983,26 @@ async def user_input(update, ctx, uid, t):
     m = update.message
     st = STATE[uid]
     s = st["s"]
+    if s == "mst_waiting":
+        if t == "🔄 Refresh Queue":
+            status, position = await mirror_queue_position(uid)
+            if status == "active":
+                await mirror_queue_start(ctx.bot, uid)
+                return
+            if status != "waiting":
+                STATE.pop(uid, None)
+                return await m.reply_text("Queue request active nahi hai. Menu se dobara join karein.", reply_markup=await menu_keyboard())
+            stage = await db.fetchval("SELECT public_stage FROM dm_mirror_queue WHERE status='active' ORDER BY activated_at LIMIT 1")
+            return await m.reply_text(f"🕒 Tatkal Waiting List position: {position} | Current public status: {stage or 'Service session active'} | Turn available hote hi notify karenge.")
+        return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
         if t == "⬅️ Main Menu":
-            await mst.mirror_close(str(uid))
-            STATE.pop(uid, None)
+            await mirror_queue_finish(ctx.bot, uid, "completed")
             return await m.reply_text("Main menu open hai.", reply_markup=await menu_keyboard())
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
         choice = st.get("mirror_map", {}).get(t)
+        await mirror_log(uid, "customer", "button" if choice else "text", t)
         st["busy"] = True
         try:
             if choice and choice.get("url") and str(choice["url"]).startswith(("https://", "http://")):
@@ -956,6 +1160,22 @@ async def admin_input(update, ctx, pend, t):
             return await m.reply_text("Owner ko remove nahi kiya ja sakta.")
         result = await db.execute("DELETE FROM dm_admins WHERE user_id=$1", target)
         return await m.reply_text("✅ Admin remove ho gaya." if result.endswith("1") else "Ye ID additional admin list me nahi mili.", reply_markup=await panel_kb())
+    if kind == "rider_update":
+        parts = [x.strip() for x in t.split("|", 1)]
+        if len(parts) != 2 or not parts[0] or (parts[1] != "-" and not parts[1].startswith(("https://", "http://"))):
+            ADMIN_PENDING[m.from_user.id] = pend
+            return await m.reply_text("Format: RIDER_NUMBER | TRACKING_URL (ya -)")
+        oid = int(pend[1])
+        o = await order(oid)
+        if not o:
+            return await m.reply_text("Order nahi mila.")
+        rider = None if parts[0] == "-" else parts[0][:80]
+        track = None if parts[1] == "-" else parts[1][:1000]
+        await db.execute("UPDATE dm_orders SET rider_number=$2,rider_tracking_url=$3,tracking_shared_at=CASE WHEN $3 IS NOT NULL THEN now() ELSE tracking_shared_at END,rider_verified=FALSE WHERE id=$1", oid, rider, track)
+        await db.execute("INSERT INTO dm_order_rider_history(order_id,rider_number,tracking_url,verified,updated_by) VALUES($1,$2,$3,FALSE,$4)", oid, rider, track, m.from_user.id)
+        await event(oid, "Rider details updated; awaiting verification")
+        await bot.send_message(o["user_id"], f"🛵 Order #{oid}: rider details received, verification pending.")
+        return await m.reply_text(f"✅ Rider details saved for Order #{oid}. Verify from Rider Manager.", reply_markup=await panel_kb())
     if kind == "menu_label":
         if not 1 <= len(t) <= 40:
             return await m.reply_text("Label 1–40 characters ka hona chahiye.")
@@ -986,6 +1206,32 @@ async def admin_input(update, ctx, pend, t):
         return await m.reply_text("QR ki *photo* bhejo (text nahi).", parse_mode="Markdown")
 
 
+async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    m = update.message
+    uid = m.from_user.id
+    st = STATE.get(uid, {})
+    if st.get("s") != "mst_mirror":
+        return
+    if st.get("busy"):
+        return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
+    obj = m.document or m.video or m.audio
+    if not obj:
+        return
+    st["busy"] = True
+    try:
+        file = await obj.get_file()
+        data = bytes(await file.download_as_bytearray())
+        filename = getattr(obj, "file_name", None) or ("customer-video.mp4" if m.video else "customer-audio.bin" if m.audio else "customer-file.bin")
+        kind = "video" if m.video else "audio" if m.audio else "document"
+        await mirror_log(uid, "customer", kind, m.caption or f"[{kind} upload]", obj.file_id)
+        updates = await mst.mirror_send_media(str(uid), data, m.caption or "", filename)
+        st["busy"] = False
+        return await deliver_mst_mirror(ctx.bot, uid, updates)
+    except Exception:
+        st["busy"] = False
+        log.exception("Customer MST mirror media relay failed")
+        return await m.reply_text("⚠️ File forward nahi ho payi. File chhoti karke dobara try karein.")
+
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
@@ -1001,6 +1247,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         try:
             file = await m.photo[-1].get_file()
             data = bytes(await file.download_as_bytearray())
+            await mirror_log(uid, "customer", "photo", m.caption or "[customer photo]", m.photo[-1].file_id)
             updates = await mst.mirror_send_media(str(uid), data, m.caption or "", "customer-upload.jpg")
             st["busy"] = False
             await deliver_mst_mirror(ctx.bot, uid, updates)
@@ -1008,6 +1255,12 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             st["busy"] = False
             log.exception("Customer services menu photo relay failed")
             await m.reply_text("⚠️ Photo forward nahi ho payi. Dobara try karein.")
+    elif not await is_admin(uid):
+        expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND payment_qr_requested_at IS NOT NULL AND payment_deadline_at < now() ORDER BY id DESC LIMIT 1", uid)
+        if expired:
+            proof_id = await db.fetchval("INSERT INTO dm_late_payment_proofs(order_id,user_id,file_id) VALUES($1,$2,$3) RETURNING id", expired["id"], uid, m.photo[-1].file_id)
+            await notify_admins(ctx.bot, "Late payment proof submitted for Order #{} | Proof #{}. Verify payment manually.".format(expired["id"], proof_id), Mk([[Btn("Verify proof", callback_data="a:latepay:{}:verify".format(proof_id)), Btn("Reject proof", callback_data="a:latepay:{}:reject".format(proof_id))]]))
+            await m.reply_text("Order #{}: late payment proof admin ko bhej diya hai. Dobara payment mat karein.".format(expired["id"]))
 
 
 
@@ -1023,6 +1276,20 @@ async def deliver_mst_mirror(bot, uid, updates):
     for item in updates[:8]:
         text = (item.get("text") or "").strip()
         media = item.get("media")
+        if text:
+            await mirror_log(uid, "provider", "text", text)
+            low = text.casefold()
+            stage = ("Sharing cart link" if "cart" in low and "link" in low else
+                     "Sharing address link" if "address" in low and "link" in low else
+                     "Applying coupon" if "coupon" in low else
+                     "Payment received / verification" if any(x in low for x in ("payment received", "verified", "verification")) else
+                     "Waiting for payment" if any(x in low for x in ("payment", "pay now", "qr")) else
+                     "Order processing" if any(x in low for x in ("processing", "placing order", "order placed")) else
+                     "Order completed" if any(x in low for x in ("completed", "delivered", "successfully placed")) else None)
+            if stage:
+                await db.execute("UPDATE dm_mirror_queue SET public_stage=$2 WHERE user_id=$1 AND status='active'", uid, stage)
+        elif media:
+            await mirror_log(uid, "provider", item.get("media_kind") or "media", "[provider media]")
         if media:
             if item.get("media_kind") == "photo":
                 await bot.send_photo(uid, media, caption=text[:900] or None)
@@ -1074,6 +1341,20 @@ async def admin_cb(q, ctx, p):
     act = p[1]
     bot = ctx.bot
     aid = q.from_user.id
+    if act == "latepay":
+        proof_id = int(p[2])
+        decision = p[3] if len(p) > 3 else "reject"
+        proof = await db.fetchrow("SELECT * FROM dm_late_payment_proofs WHERE id=$1", proof_id)
+        if not proof or proof["status"] != "pending":
+            return await q.message.reply_text("Late payment proof already reviewed or missing.")
+        status = "verified" if decision == "verify" else "rejected"
+        await db.execute("UPDATE dm_late_payment_proofs SET status=$2,reviewed_by=$3,reviewed_at=now() WHERE id=$1", proof_id, status, aid)
+        await event(proof["order_id"], "Late payment proof {} by admin {}; order remains rejected pending manual reconciliation".format(status, aid))
+        if status == "verified":
+            await ctx.bot.send_message(proof["user_id"], "Order #{}: late payment proof manually verified. Admin is reconciling the order; please do not pay again.".format(proof["order_id"]))
+        else:
+            await ctx.bot.send_message(proof["user_id"], "Order #{}: submitted late payment proof could not be verified. Please contact Support.".format(proof["order_id"]))
+        return await q.message.reply_text("Proof #{} {}. Order status has not been auto-reopened.".format(proof_id, status))
     if act == "tre":
         ADMIN_PENDING[aid] = ("treply", int(p[2]))
         return await q.message.reply_text("Reply likho:")
@@ -1218,7 +1499,7 @@ async def run_accept(bot, oid):
         caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ Payment 2 minutes ke andar complete karo.",
         reply_markup=pay_kb(oid),
     )
-    await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
+    await db.execute("UPDATE dm_orders SET payment_qr_requested_at=now(),payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
     spawn(qr_expiry_watch(bot, oid))
     fid = await setting("palace_qr")
     if charge > 0:
@@ -1310,6 +1591,11 @@ async def user_cb(q, ctx, p):
         public_rows = [r for r in rows if not any(term in str(r["text"]).casefold() for term in internal_terms)]
         history = "\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(public_rows[:12])) or "Abhi koi update nahi hai."
         extra = f"\n📍 Tracking: {o['track']}" if o["track"] else ""
+        if o["rider_verified"]:
+            if o["rider_number"]:
+                extra += f"\n🛵 Rider: {o['rider_number']}"
+            if o["rider_tracking_url"]:
+                extra += f"\n🚚 Rider tracking: {o['rider_tracking_url']}"
         cart = f"\n🛒 Cart link: {o['cart_link']}" if o["cart_link"] else ""
         address = f"\n📍 Address link: {o['addr_link']}" if o["addr_link"] else ""
         return await q.message.reply_text(
@@ -1368,7 +1654,7 @@ async def user_cb(q, ctx, p):
             await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
             return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
         await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Updated payment QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ Payment 2 minutes ke andar complete karein.", reply_markup=pay_kb(oid))
-        await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
+        await db.execute("UPDATE dm_orders SET payment_qr_requested_at=now(),payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
         spawn(qr_expiry_watch(bot, oid))
 
 
@@ -1419,12 +1705,16 @@ async def panel_kb():
     B = lambda s, d: Btn(s, callback_data=d)
     receive_mode = (await setting("order_receive_mode", "manual") or "manual").lower()
     mode_label = "AUTO" if receive_mode == "auto" else "MANUAL"
+    queue_lock = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+    queue_text = "🚨 Tatkal Queue LOCKED" if queue_lock == "1" else "🕒 Tatkal Queue: Ready"
     return Mk([
         [B(f"📥 Receive Mode: {mode_label}", "p:ordermode")],
         [B(f"🆕 New ({c.get('new', 0)})", "p:list:new"), B(f"⏳ Pending ({pend})", "p:list:awaiting_payment")],
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
+        [B("🛵 Rider Manager", "p:riders")],
+        [B("🕒 Queue Monitor", "p:queuestatus"), B(queue_text, "p:queueunlock")],
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("🧠 Central System", "p:central:all")],
         [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
@@ -1440,6 +1730,61 @@ async def panel_cb(q, ctx, p):
     aid = q.from_user.id
     if act == "tgai":
         return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
+    if act == "queuestatus":
+        active = await db.fetchrow("SELECT user_id,customer_name,public_stage FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+        waiting = await db.fetch("SELECT user_id,customer_name FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
+        failed = await db.fetchval("SELECT COUNT(*) FROM dm_mirror_queue WHERE status='failed'")
+        lock = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+        active_text = "Active: none" if not active else "Active: " + str(active["customer_name"]) + " (" + str(active["user_id"]) + ") | " + str(active["public_stage"])
+        wait_text = "\\n".join(str(i) + ". " + str(r["customer_name"]) + " (" + str(r["user_id"]) + ")" for i,r in enumerate(waiting,1)) or "No waiting customers"
+        health = "SAFETY LOCKED" if lock == "1" else "Ready"
+        quarantine = len(getattr(mst, "_MIRROR_QUARANTINED", []))
+        return await q.message.reply_text("TATKAL QUEUE MONITOR\\nStatus: " + health + "\\n" + active_text + "\\nWaiting: " + str(len(waiting)) + "\\nFailed: " + str(failed) + "\\nQuarantined clients: " + str(quarantine) + "\\n\\n" + wait_text, reply_markup=await panel_kb())
+    if act == "queueunlock":
+        locked = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+        if locked != "1":
+            return await q.message.reply_text("✅ Tatkal queue safety lock active nahi hai.", reply_markup=await panel_kb())
+        return await q.message.reply_text(
+            "⚠️ Sirf tab unlock karein jab provider-side session manually verify/close ho chuka ho. Unlock karne par waiting customer activate hoga.",
+            reply_markup=Mk([[Btn("I verified provider session — Unlock", callback_data="p:queueunlockconfirm")],
+                             [Btn("Cancel", callback_data="p:back")]]),
+        )
+    if act == "queueunlockconfirm":
+        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','0') ON CONFLICT(key) DO UPDATE SET value='0'")
+        await db.execute("INSERT INTO dm_events(order_id,text) VALUES(NULL,$1)", f"Admin {aid} manually verified MST provider session and unlocked Tatkal queue")
+        await q.message.reply_text("🔓 Queue safety lock removed by admin confirmation.")
+        await mirror_queue_promote(ctx.bot)
+        return await q.message.reply_text("Admin Panel", reply_markup=await panel_kb())
+    if act == "riders":
+        rows = await db.fetch("SELECT id,user_id,customer_name,rider_number,rider_tracking_url,rider_verified,status FROM dm_orders WHERE status IN ('active','completed') ORDER BY id DESC LIMIT 30")
+        if not rows:
+            return await q.message.reply_text("Abhi rider details wale orders nahi hain.", reply_markup=await panel_kb())
+        buttons = []
+        for r in rows:
+            label = f"#{r['id']} · {str(r['customer_name'] or r['user_id'])[:16]} · {'Verified' if r['rider_verified'] else 'Awaiting'}"
+            row = [Btn(label[:45], callback_data=f"p:rideredit:{r['id']}")]
+            if r["rider_number"] and not r["rider_verified"]:
+                row.append(Btn("✅ Verify", callback_data=f"p:riderverify:{r['id']}"))
+            buttons.append(row)
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text("🛵 RIDER NUMBER MANAGER\nOrder select karke rider number / tracking update karein.", reply_markup=Mk(buttons))
+    if act == "rideredit":
+        oid = int(p[2])
+        o = await order(oid)
+        if not o or o["status"] not in ("active", "completed"):
+            return await q.message.reply_text("Active/completed order nahi mila.")
+        ADMIN_PENDING[aid] = ("rider_update", oid)
+        return await q.message.reply_text(f"Order #{oid} ke liye is format me bhejein:\nRIDER_NUMBER | TRACKING_URL\nAgar tracking nahi hai to - bhejein.")
+    if act == "riderverify":
+        oid = int(p[2])
+        o = await order(oid)
+        if not o:
+            return await q.message.reply_text("Order nahi mila.")
+        await db.execute("UPDATE dm_orders SET rider_verified=TRUE,tracking_shared_at=COALESCE(tracking_shared_at,now()) WHERE id=$1", oid)
+        await db.execute("UPDATE dm_order_rider_history SET verified=TRUE WHERE order_id=$1 AND id=(SELECT id FROM dm_order_rider_history WHERE order_id=$1 ORDER BY id DESC LIMIT 1)", oid)
+        await event(oid, "Rider details verified by admin")
+        await ctx.bot.send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['rider_tracking_url'] or o['rider_tracking_url'] or o['track'] or 'Awaiting'}", disable_web_page_preview=True)
+        return await q.message.reply_text(f"Order #{oid} rider details verified.", reply_markup=await panel_kb())
     if act == "admins":
         if not await is_owner(aid):
             return await q.message.reply_text("Admin list sirf owner manage kar sakta hai.")
@@ -1643,7 +1988,7 @@ async def panel_cb(q, ctx, p):
         ADMIN_PENDING[aid] = ("qr",)
         return await q.message.reply_text("Palace QR ki photo bhejo:")
     if act == "csv":
-        rows = await db.fetch("SELECT * FROM dm_orders ORDER BY id")
+        rows = await db.fetch("SELECT * FROM dm_orders WHERE interaction_type='food_order' ORDER BY id")
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["id", "user_id", "status", "price", "charge", "qty", "cart_link", "addr_link", "track", "created_at"])
@@ -1682,6 +2027,19 @@ async def autodeliver(bot):
         except Exception:
             log.exception("autodeliver error")
 
+
+async def rider_reminder_worker(bot):
+    while True:
+        await asyncio.sleep(60)
+        try:
+            rows = await db.fetch("""UPDATE dm_orders SET rider_reminder_sent_at=now()
+                WHERE status='active' AND activated_at<=now()-interval '5 minutes'
+                  AND rider_number IS NULL AND rider_reminder_sent_at IS NULL
+                RETURNING id,user_id,customer_name""")
+            for row in rows:
+                await notify_admins(bot, f"🛵 Rider details reminder | Order #{row['id']} | {row['customer_name'] or row['user_id']} | 5 minutes since order activation. Add verified rider number/tracking in Rider Manager when available.")
+        except Exception:
+            log.exception("Rider reminder worker failed")
 
 async def telegram_schedule_worker():
     """Send only admin-confirmed, explicitly targeted scheduled messages via MST's shared pool."""
@@ -1838,6 +2196,7 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5, statement_cache_size=0)
     await db.execute(SCHEMA)
+    await db.execute("UPDATE dm_mirror_queue SET status='waiting',activated_at=NULL WHERE status='active'")
     await tg_ai_control.init(db)
     for owner_id in OWNER_IDS:
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
@@ -1845,6 +2204,7 @@ async def main():
         for position, label in enumerate(row):
             await db.execute("INSERT INTO dm_menu_items(key,label,row_no,position) VALUES($1,$2,$3,$4) ON CONFLICT(key) DO NOTHING", ACTION[label], label, row_no, position)
     await db.execute("UPDATE dm_menu_items SET label='🍽️ Order Services' WHERE key='mst_mirror'")
+    await db.execute("UPDATE dm_menu_items SET label='🔵 📜 Userbot History' WHERE key='hist'")
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("o", cmd_order))
@@ -1856,6 +2216,7 @@ async def main():
     app.add_handler(CommandHandler("ai", cmd_ai))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_mirror_media))
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
@@ -1911,6 +2272,7 @@ async def main():
         if legacy:
             await notify_admins(app.bot, f"⚠️ {len(legacy)} purane MST queue order manual review mein wapas aaye hain. Admin panel se order dobara Accept karein; koi payment request nahi bheji gayi.")
         spawn(autodeliver(app.bot))
+        spawn(rider_reminder_worker(app.bot))
         # Direct processing mode: no serialized order queue or worker.
         orphaned = await db.fetch(
             """UPDATE dm_mst_tasks t SET status='orphaned_payment',
@@ -1925,6 +2287,8 @@ async def main():
             oid = int(item["order_id"])
             log.error("Order %s has a pre-restart MST payment session; manual payment reconciliation required", oid)
             await notify_admins(app.bot, f"⚠️ Order #{oid}: service restart ke baad MST session recover nahi hua. Customer ko purane QR par dobara payment na karne dein; pehle payment verify karein, phir admin se fresh QR workflow karayein.")
+        spawn(mirror_queue_promote(app.bot))
+        spawn(mirror_queue_watchdog(app.bot))
         spawn(zoner_auto_reply_worker())
         spawn(telegram_schedule_worker())
         spawn(tgai_maintenance_worker())
