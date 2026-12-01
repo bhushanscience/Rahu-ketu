@@ -58,8 +58,10 @@ async def init(db):
         await db.execute("INSERT INTO dm_tgai_config(key,value) VALUES($1,$2::jsonb) ON CONFLICT(key) DO NOTHING",
                          key, json.dumps(value))
     os.environ["AI_PROVIDER_STRATEGY"] = str(await get(db, "brain"))
-    os.environ["GEMINI_MODEL"] = str(await get(db, "gemini_model"))
-    os.environ["GROQ_MODEL"] = str(await get(db, "groq_model"))
+    gemini_model = str(await get(db, "gemini_model") or "").strip()
+    groq_model = str(await get(db, "groq_model") or "").strip()
+    if gemini_model: os.environ["GEMINI_MODEL"] = gemini_model
+    if groq_model: os.environ["GROQ_MODEL"] = groq_model
 
 async def get(db, key):
     v = await db.fetchval("SELECT value FROM dm_tgai_config WHERE key=$1", key)
