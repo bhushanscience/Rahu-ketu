@@ -419,7 +419,6 @@ async def mirror_queue_finish(bot, uid, status="completed"):
 
 
 async def mirror_queue_watchdog(bot):
-    """Recover the queue if the userbot's 40-second idle closer ends a session."""
     alerted = set()
     while True:
         try:
@@ -429,12 +428,15 @@ async def mirror_queue_watchdog(bot):
                 if str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}):
                     STATE.pop(uid, None)
                     await db.execute("UPDATE dm_mirror_queue SET status='completed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
-                    if len(getattr(mst, "_MIRROR_QUARANTINED", [])):
+                    quarantined = bool(getattr(mst, "_MIRROR_QUARANTINED", []))
+                    if quarantined:
                         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-                    if uid not in alerted and len(getattr(mst, "_MIRROR_QUARANTINED", [])):
-                        alerted.add(uid)
-                        await notify_admins(bot, f"⚠️ Customer {uid} ka MST session inactivity/cleanup ke baad close hua. Queue next customer ko promote kar rahi hai.")
-                    await mirror_queue_promote(bot)
+                        if uid not in alerted:
+                            alerted.add(uid)
+                            await notify_admins(bot, f"🚨 Customer {uid} ka provider cleanup confirm nahi hua. Tatkal queue safety locked hai; admin verification required.")
+                    else:
+                        await mirror_queue_promote(bot)
+                        await mirror_queue_broadcast(bot)
         except Exception:
             log.exception("Tatkal queue watchdog failed")
         await asyncio.sleep(3)
