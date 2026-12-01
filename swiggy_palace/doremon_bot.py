@@ -48,6 +48,7 @@ STATE = {}           # customer ka chalu step
 ADMIN_PENDING = {}   # admin ka agla text kis kaam ke liye hai
 TASKS = set()
 VERIFYING = set()
+AI_PENDING = {}  # admin_id -> action awaiting explicit confirmation
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIMESTAMPTZ DEFAULT now());
@@ -264,18 +265,160 @@ async def zoner_context():
     return f"Orders by status: {order_summary}. Open support tickets: {tickets}. MST tasks: {task_summary}."
 
 
+
+async def zoner_execute_read(action, args):
+    if action == "list_orders":
+        status = args.get("status", "all")
+        if status == "all":
+            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders ORDER BY id DESC LIMIT 10")
+        else:
+            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders WHERE status=$1 ORDER BY id DESC LIMIT 10", status)
+        if not rows:
+            return "Koi matching order nahi mila."
+        return "📦 Latest orders:\n" + "\n".join(
+            f"#{r['id']} · {r['status']} · Swiggy ₹{num(r['price'])} · Charge ₹{num(r['charge'])} · {when(r['created_at'])}"
+            for r in rows
+        )
+    if action == "order_status":
+        o = await order(args["order_id"])
+        return card(o) if o else f"Order #{args['order_id']} nahi mila."
+    if action == "telegram_dialogs":
+        data = await mst.central_snapshot(limit=100)
+        category = args.get("category", "all")
+        cats = ("groups", "channels", "bots") if category == "all" else (category,)
+        lines = []
+        for cat in cats:
+            items = data.get(cat, [])
+            lines.append(f"{cat.title()} ({len(items)}):")
+            lines.extend(
+                f"• {x['name']} (@{x['username']})" if x.get("username") else f"• {x['name']}"
+                for x in items[:30]
+            )
+        return "\n".join(lines)[:3500]
+    return None
+
+
+async def zoner_resolve_dialog(target, category):
+    data = await mst.central_snapshot(limit=100)
+    needle = str(target).strip().lstrip("@").lower()
+    matches = [
+        x for x in data.get(category, [])
+        if needle in (str(x["id"]).lower(), (x.get("username") or "").lower().lstrip("@"), x["name"].lower())
+    ]
+    if len(matches) != 1:
+        raise ValueError("Exact ek match nahi mila. Naam/username/ID ko aur specific karo.")
+    return matches[0]
+
+
+async def zoner_execute_confirmed(bot, admin_id, action, args):
+    if action in ("mute_dialog", "unmute_dialog"):
+        item = await zoner_resolve_dialog(args["target"], args["category"])
+        muted = action == "mute_dialog"
+        await mst.central_set_muted(item["id"], muted)
+        return f"✅ {item['name']} {'mute' if muted else 'unmute'} ho gaya."
+    oid = int(args["order_id"])
+    o = await order(oid)
+    if not o:
+        return f"Order #{oid} nahi mila."
+    if action == "accept_order":
+        if o["status"] != "new":
+            return f"Order #{oid} ab '{o['status']}' hai; sirf new order accept ho sakta hai."
+        if o["quote_state"] in ("quoted", "negotiating"):
+            return "Pehle Palace charge negotiation complete karo."
+        r = await db.fetchrow(
+            "UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='new' RETURNING id",
+            oid,
+        )
+        if not r:
+            return "Order status badal chuka hai; refresh karke dobara check karo."
+        await event(oid, f"Accepted by ZoNer AI admin {admin_id}")
+        await db.execute(
+            """INSERT INTO dm_mst_tasks(order_id,status,updated_at) VALUES($1,'queued',now())
+               ON CONFLICT(order_id) DO UPDATE SET status='queued',last_error=NULL,updated_at=now()""",
+            oid,
+        )
+        spawn(run_accept(bot, oid))
+        return f"✅ Order #{oid} accept ho gaya. MST workflow start kiya; QR result aane par update milega."
+    if action == "reject_order":
+        if o["status"] in ("completed", "rejected"):
+            return f"Order #{oid} already {o['status']} hai."
+        reason = str(args.get("reason") or "Admin ne ZoNer AI se reject kiya")[:160]
+        await finish_reject(bot, oid, reason)
+        return f"✅ Order #{oid} reject kar diya."
+    return "Ye action supported nahi hai."
+
+
+async def zoner_handle(update: Update, prompt: str):
+    uid = update.effective_user.id
+    m = update.effective_message
+    try:
+        plan = await zoner_ai.plan(prompt, context=await zoner_context())
+        action = plan.get("action", "answer")
+        args = plan.get("args") or {}
+        if action == "answer":
+            return await m.reply_text("🧠 ZoNer AI\n" + (plan.get("text") or "Request samajh nahi aayi. Thoda aur detail do."))
+        if action in ("list_orders", "order_status", "telegram_dialogs"):
+            result = await zoner_execute_read(action, args)
+            return await m.reply_text("🧠 ZoNer AI · Live result\n" + str(result), disable_web_page_preview=True)
+        if action in ("mute_dialog", "unmute_dialog"):
+            item = await zoner_resolve_dialog(args["target"], args["category"])
+            desc = f"{'Mute' if action == 'mute_dialog' else 'Unmute'} {item['name']}?"
+        elif action == "accept_order":
+            o = await order(args["order_id"])
+            if not o or o["status"] != "new":
+                return await m.reply_text(f"Order #{args['order_id']} new status mein nahi hai.")
+            if o["quote_state"] in ("quoted", "negotiating"):
+                return await m.reply_text("Pehle Palace charge negotiation complete karo.")
+            desc = f"Order #{o['id']} accept karke MST workflow start karna hai?"
+        elif action == "reject_order":
+            o = await order(args["order_id"])
+            if not o or o["status"] in ("completed", "rejected"):
+                return await m.reply_text(f"Order #{args['order_id']} reject nahi ho sakta.")
+            desc = f"Order #{o['id']} reject karna hai?"
+        else:
+            return await m.reply_text("Is action ko abhi support nahi kiya gaya.")
+        AI_PENDING[uid] = {"action": action, "args": args, "at": datetime.now(IST)}
+        return await m.reply_text(
+            f"⚠️ Confirmation required: {desc}\nExecute karne ke liye 90 seconds ke andar 'confirm' bhejo. Cancel karne ke liye 'cancel'."
+        )
+    except Exception as exc:
+        log.warning("ZoNer action request failed: %s", type(exc).__name__)
+        return await m.reply_text(f"ZoNer AI action error: {str(exc)[:250]}")
+
+
+async def zoner_confirm_pending(update: Update, bot, text: str):
+    uid = update.effective_user.id
+    pending = AI_PENDING.get(uid)
+    if not pending:
+        return False
+    age = (datetime.now(IST) - pending["at"]).total_seconds()
+    if age > 90:
+        AI_PENDING.pop(uid, None)
+        await update.effective_message.reply_text("Confirmation expire ho gaya. Command dobara bhejo.")
+        return True
+    low = text.strip().lower()
+    if low in ("cancel", "no", "stop", "nahi"):
+        AI_PENDING.pop(uid, None)
+        await update.effective_message.reply_text("Action cancel kar diya.")
+        return True
+    if low not in ("confirm", "yes", "haan", "ha"):
+        await update.effective_message.reply_text("Pending action execute nahi hua. 'confirm' ya 'cancel' bhejo.")
+        return True
+    AI_PENDING.pop(uid, None)
+    result = await zoner_execute_confirmed(bot, uid, pending["action"], pending["args"])
+    await update.effective_message.reply_text(result)
+    return True
+
+
 async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return await update.message.reply_text("ZoNer AI admin-only hai.")
     prompt = " ".join(ctx.args).strip()
     if not prompt:
-        return await update.message.reply_text("Use: /ai apna sawal likho")
-    try:
-        answer = await zoner_ai.ask(prompt, context=await zoner_context())
-        await update.message.reply_text("🧠 ZoNer AI (Gemini → Groq fallback)\n" + answer)
-    except Exception as exc:
-        log.warning("ZoNer AI request failed: %s", type(exc).__name__)
-        await update.message.reply_text(f"ZoNer AI error: {str(exc)[:300]}")
+        return await update.message.reply_text("Use: /ai apna instruction likho")
+    if await zoner_confirm_pending(update, ctx.bot, prompt):
+        return
+    await zoner_handle(update, prompt)
 
 
 async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -293,13 +436,15 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         tg_file = await ctx.bot.get_file(voice.file_id)
         audio = bytes(await tg_file.download_as_bytearray())
-        answer = await zoner_ai.ask(
-            "Admin voice instruction ko samjho, zarurat par transcript ka short summary do.",
-            context=await zoner_context(),
+        transcript = await zoner_ai.ask(
+            "Voice note ko Hinglish mein transcribe karo. Sirf transcript do; action execute ya claim mat karo.",
             audio=audio,
             mime_type=voice.mime_type or "audio/ogg",
         )
-        await update.message.reply_text("🧠 ZoNer AI (Gemini → Groq fallback)\n" + answer)
+        await update.message.reply_text(
+            "🎙️ Voice transcript:\n" + transcript +
+            "\n\nAbhi voice commands transcript-only hain; same instruction text mein bhejo."
+        )
     except Exception as exc:
         log.warning("ZoNer AI voice request failed: %s", type(exc).__name__)
         await update.message.reply_text(f"Voice AI error: {str(exc)[:300]}")
@@ -341,12 +486,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid in STATE:
         return await user_input(update, ctx, uid, t)
     if uid in ADMIN_IDS:
-        try:
-            answer = await zoner_ai.ask(t, context=await zoner_context())
-            return await m.reply_text("🧠 ZoNer AI (Gemini → Groq fallback)\n" + answer)
-        except Exception as exc:
-            log.warning("ZoNer AI text request failed: %s", type(exc).__name__)
-            return await m.reply_text(f"ZoNer AI error: {str(exc)[:300]}")
+        if await zoner_confirm_pending(update, ctx.bot, t):
+            return
+        return await zoner_handle(update, t)
     tk = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open'", uid)
     if tk:
         await notify_admins(ctx.bot, f"🎫 #{tk['id']} | {uid}:\n{t}",
