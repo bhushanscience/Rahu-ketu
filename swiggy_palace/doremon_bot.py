@@ -408,15 +408,36 @@ async def mirror_queue_start(bot, uid):
         await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
         await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
         await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
-        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-        log.exception("Tatkal service activation failed for %s", uid)
+        # A temporary provider timeout or exhausted pool must not permanently
+        # block every customer. Keep the global lock only when a client was
+        # quarantined (or health cannot be verified), i.e. cleanup is uncertain.
+        try:
+            provider_status = await mst.userbot_status()
+            quarantine_count = int(provider_status.get("quarantined_mirror_sessions", 0))
+            status_verified = True
+        except Exception:
+            quarantine_count = 0
+            status_verified = False
+            log.exception("MST provider status unavailable after activation failure")
+        safety_lock = (not status_verified) or quarantine_count > 0
+        if safety_lock:
+            await put_setting("mirror_safety_lock", "1")
+            log.error(
+                "Tatkal service activation failed for %s; safety lock retained (status_verified=%s, quarantined=%s)",
+                uid, status_verified, quarantine_count,
+            )
+        else:
+            log.exception("Tatkal service activation failed for %s; no provider client quarantined, queue may continue", uid)
         try:
             await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch. Aap baad mein dobara try kar sakte hain.", reply_markup=await menu_keyboard())
         except Exception:
             pass
-        await notify_admins(bot, f"⚠️ Tatkal queue: customer {uid} ka session start fail hua ({type(exc).__name__}).")
-        # Safety lock intentionally prevents promotion after activation failure.
-        await mirror_queue_broadcast(bot)
+        if safety_lock:
+            await notify_admins(bot, f"⚠️ Tatkal queue safety-locked: customer {uid} ka MST session start fail hua ({type(exc).__name__}); quarantined clients: {quarantine_count}. Provider cleanup verify karke /resume_services use karein.")
+            await mirror_queue_broadcast(bot)
+        else:
+            await notify_admins(bot, f"⚠️ Customer {uid} ka MST activation fail hua ({type(exc).__name__}), lekin provider client safely pool mein hai. Queue next customer ko try karegi.")
+            spawn(mirror_queue_promote(bot))
 
 
 async def mirror_queue_broadcast(bot):
