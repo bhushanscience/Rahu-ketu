@@ -983,7 +983,8 @@ async def user_input(update, ctx, uid, t):
             if status != "waiting":
                 STATE.pop(uid, None)
                 return await m.reply_text("Queue request active nahi hai. Menu se dobara join karein.", reply_markup=await menu_keyboard())
-            return await m.reply_text(f"🕒 Tatkal Waiting List position: {position}\nAbhi ek customer ka service session active hai. Aapki baari aate hi notify karenge.")
+            stage = await db.fetchval("SELECT public_stage FROM dm_mirror_queue WHERE status='active' ORDER BY activated_at LIMIT 1")
+            return await m.reply_text(f"🕒 Tatkal Waiting List position: {position} | Current public status: {stage or 'Service session active'} | Turn available hote hi notify karenge.")
         return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
         if t == "⬅️ Main Menu":
