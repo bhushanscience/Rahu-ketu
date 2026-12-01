@@ -1099,21 +1099,25 @@ async def user_input(update, ctx, uid, t):
     m = update.message
     st = STATE[uid]
     s = st["s"]
-    if s in ("mst_waiting", "mst_mirror") and not st.get("busy"):
-        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status=ANY($2)", uid, ["waiting", "active"])
+    if s == "mst_mirror" and not st.get("busy"):
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
     if s == "mst_waiting":
+        # Check expiry before treating this incoming message as fresh activity.
+        status, position = await mirror_queue_position(uid)
+        if status == "active":
+            await mirror_queue_start(ctx.bot, uid)
+            return
+        if status != "waiting":
+            STATE.pop(uid, None)
+            return await m.reply_text(
+                "⌛ Aapki 45-second inactivity window khatam ho chuki hai; purani Waiting List request release ho gayi. Nayi request ke liye Order Services chunein.",
+                reply_markup=await menu_keyboard(),
+            )
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='waiting'", uid)
         if t == "🔄 Refresh Queue":
-            status, position = await mirror_queue_position(uid)
-            if status == "active":
-                await mirror_queue_start(ctx.bot, uid)
-                return
-            if status != "waiting":
-                STATE.pop(uid, None)
-                return await m.reply_text("Queue request active nahi hai. Menu se dobara join karein.", reply_markup=await menu_keyboard())
             active_now = await db.fetchval("SELECT 1 FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             public_stage = "Ek request process ho rahi hai." if active_now else "Aapki baari ka intezar hai."
             template = await setting("copy_waiting_update", "🕒 Aap Waiting List mein hain.\nAapki position: {position}\nCurrent status: {stage}\nAapki baari aate hi yahin update milega.")
-            await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='waiting'", uid)
             return await m.reply_text(template.format(position=position, stage=public_stage))
         return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
