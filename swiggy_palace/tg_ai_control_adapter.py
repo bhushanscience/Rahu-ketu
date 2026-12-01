@@ -355,7 +355,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         except Exception as exc:
             st={"configured_sessions":0,"idle_sessions":0,"active_orders":0,"error":str(exc)[:180]}
         logs=await db.fetch("SELECT action,details,created_at FROM dm_tgai_logs ORDER BY id DESC LIMIT 8")
-        recovery=await db.fetchrow("SELECT COUNT(*) FILTER(WHERE status='paused') AS paused, COUNT(*) FILTER(WHERE status='uncertain') AS uncertain FROM dm_tgai_broadcasts b LEFT JOIN dm_tgai_broadcast_items i ON i.broadcast_id=b.id WHERE b.status='paused'")
+        recovery=await db.fetchrow("SELECT COUNT(DISTINCT b.id) FILTER(WHERE b.status='paused') AS paused FROM dm_tgai_broadcasts b")
         uncertain=await db.fetchval("SELECT COUNT(*) FROM dm_tgai_broadcast_items WHERE status='uncertain'")
         lines=["📊 STATUS",f"Paused: {await is_paused(db)}",f"Broadcast recovery: paused jobs {int(recovery['paused'] or 0)} · uncertain targets {int(uncertain or 0)}",
                f"AI providers: Gemini {'ON' if os.environ.get('GEMINI_API_KEY') else 'OFF'} · Groq {'ON' if os.environ.get('GROQ_API_KEY') else 'OFF'}",
@@ -364,9 +364,15 @@ async def callback(q, ctx, p, db, mst, admin_pending):
                f"Idle sessions: {st.get('idle_sessions',0)} · Active orders: {st.get('active_orders',0)}"]
         if st.get("error"):
             lines.append("MST status error: "+st["error"])
+        jobs=await db.fetch("SELECT id,status,sent_count,failed_count FROM dm_tgai_broadcasts WHERE status IN ('paused','running') ORDER BY id DESC LIMIT 5")
+        if jobs:
+            lines.append("Recoverable broadcasts:")
+            lines += [f"• #{j['id']} · {j['status']} · sent {j['sent_count']} · failed {j['failed_count']}" for j in jobs]
         lines.append("Recent logs:")
         lines += [f"• {r['created_at'].astimezone(TZ):%H:%M} {r['action']} {r['details'][:80]}" for r in logs]
-        return await q.message.reply_text("\n".join(lines),reply_markup=K([[btn("🔄 Refresh","status"),btn("⬅️ Back","home")]]))
+        kb=[[btn(f"▶️ Resume #{j['id']}",f"bc_resume:{j['id']}")] for j in jobs if j["status"]=="paused"]
+        kb += [[btn("🔄 Refresh","status"),btn("⬅️ Back","home")]]
+        return await q.message.reply_text("\n".join(lines),reply_markup=K(kb))
     if act=="settings":
         keys=("feat_broadcast","feat_autoreply","feat_schedule","feat_ai","typing","gap_min","gap_max","daily_limit","quiet_start","quiet_end","reply_delay","reply_hour_limit","takeover_min","loop_limit","retention_days","state_ttl_min","brain","gemini_model","groq_model")
         vals={k:await get(db,k) for k in keys}
