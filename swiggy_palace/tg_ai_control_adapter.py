@@ -234,8 +234,8 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         return await q.message.reply_text("Broadcast message bhejo. {name} placeholder optional hai.")
     if act=="autoreply":
         rows=await db.fetch("SELECT peer_id,target_name,enabled FROM dm_zoner_auto_replies ORDER BY target_name LIMIT 30")
-        kb=[[btn(("🟢 " if r["enabled"] else "🔴 ")+r["target_name"][:25],f"ar_toggle:{r['peer_id']}"),
-             btn("🗑",f"ar_del:{r['peer_id']}")] for r in rows]
+        kb=[[btn(("🟢 " if r["enabled"] else "🔴 ")+r["target_name"][:18],f"ar_toggle:{r['peer_id']}"),
+             btn("⚙️",f"ar_edit:{r['peer_id']}"),btn("🗑",f"ar_del:{r['peer_id']}")] for r in rows]
         kb.insert(0,[btn("➕ Add private chat rule","ar_add")]); kb.append([btn("⬅️ Back","home")])
         text="🤖 AUTO-REPLY\nSirf explicitly selected private user/bot chats.\n"
         text+="\n".join(f"{'ON' if r['enabled'] else 'OFF'} · {r['target_name']}" for r in rows) or "No rules yet."
@@ -243,6 +243,9 @@ async def callback(q, ctx, p, db, mst, admin_pending):
     if act=="ar_add":
         PENDING[aid]={"step":"ar_target"}; admin_pending[aid]=("tgai",)
         return await q.message.reply_text("Private user/bot chat ka exact name, username ya ID bhejo.")
+    if act=="ar_edit":
+        pid=int(p[1]); PENDING[aid]={"step":"ar_instruction_edit","peer_id":pid}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("Is private chat ke liye updated AI instruction bhejo (max 500 chars).")
     if act in ("ar_toggle","ar_del"):
         pid=int(p[1])
         if act=="ar_toggle":
@@ -465,6 +468,10 @@ async def input_text(update, text, db, mst, admin_pending):
         admin_pending.pop(aid,None)
         return await update.message.reply_text(f"⚠️ PREVIEW ({len(st['targets'])} targets)\n{names}\n\n{t[:1000]}",
           reply_markup=K([[btn("✅ Confirm Send","bc_send"),btn("❌ Cancel","home")]]))
+    if step=="ar_instruction_edit":
+        await db.execute("UPDATE dm_zoner_auto_replies SET instruction=$2,updated_at=now() WHERE peer_id=$1",st["peer_id"],t[:500])
+        PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"autoreply_instruction",str(st["peer_id"]))
+        return await update.message.reply_text("Auto-reply instruction updated.",reply_markup=K([[btn("⬅️ Auto-Reply","autoreply")]]))
     if step=="ar_instruction":
         x=st["target"]
         await db.execute("""INSERT INTO dm_zoner_auto_replies(peer_id,target_name,peer_type,style,instruction,enabled,last_message_id,enabled_by,target_username)
