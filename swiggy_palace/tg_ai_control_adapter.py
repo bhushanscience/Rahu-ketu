@@ -148,6 +148,27 @@ async def run_broadcast(q,db,mst,aid,bid):
     kb=K([[btn("▶️ Resume",f"bc_resume:{bid}") if state=='paused' else btn("📊 Status","status"),btn("⏸ Pause",f"bc_pause:{bid}")],
           [btn("⏹ Stop",f"bc_stop:{bid}"),btn("↩️ Undo sent",f"bc_undo:{bid}")],[btn("⬅️ Back","home")]])
     return await q.message.reply_text(f"Broadcast #{bid}: {state} | sent {counts['sent_count']} | failed {counts['failed_count']} | pending {pending}",reply_markup=kb)
+async def broadcast_picker(q,mst,aid,category="users",page=0):
+    data=await dialogs(mst); items=data.get(category,[])
+    page=max(0,min(int(page),max(0,(len(items)-1)//8)))
+    selected=PENDING.setdefault(aid,{"step":"bc_pick","selected":[]})["selected"]
+    selected_ids={int(x["id"]) for x in selected}
+    start=page*8; shown=items[start:start+8]
+    kb=[]
+    for item in shown:
+        pid=int(item["id"]); mark="☑️" if pid in selected_ids else "⬜"
+        kb.append([btn(mark+" "+str(item.get("name","?"))[:20],f"bc_toggle:{pid}:{category}:{page}")])
+    cats=[("users","Users"),("groups","Groups"),("channels","Channels"),("bots","Bots")]
+    kb.append([btn(label, "bc_cat:"+key) for key,label in cats])
+    kb.append([btn("☑️ Select page","bc_all:"+category+":"+str(page)),btn("🚫 None","bc_none")])
+    nav=[]
+    if page>0: nav.append(btn("⬅️ Prev",f"bc_page:{category}:{page-1}"))
+    if start+8<len(items): nav.append(btn("Next ➡️",f"bc_page:{category}:{page+1}"))
+    if nav: kb.append(nav)
+    kb.append([btn("✍️ Enter manually","bc_manual"),btn("Continue ("+str(len(selected))+")","bc_done")])
+    kb.append([btn("⬅️ Back","home")])
+    return await q.message.reply_text(f"📢 Pick targets · {category} · page {page+1}/{max(1,(len(items)+7)//8)} · selected {len(selected)}/20",reply_markup=K(kb))
+
 async def callback(q, ctx, p, db, mst, admin_pending):
     aid=q.from_user.id
     act=p[0] if p else "home"
@@ -174,8 +195,43 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         return await q.message.reply_document(file,caption="TG AI Control settings backup.",reply_markup=K([[btn("♻️ Restore Backup","backup:restore")],[btn("⬅️ Back","home")]]))
     if act=="broadcast":
         if not await get(db,"feat_broadcast"): return await q.message.reply_text("Broadcast OFF hai.")
+        PENDING[aid]={"step":"bc_pick","selected":[]}; admin_pending[aid]=("tgai",)
+        return await broadcast_picker(q,mst,aid,"users",0)
+    if act=="bc_cat":
+        return await broadcast_picker(q,mst,aid,p[1],0)
+    if act=="bc_page":
+        return await broadcast_picker(q,mst,aid,p[1],int(p[2]))
+    if act=="bc_toggle":
+        st=PENDING.setdefault(aid,{"step":"bc_pick","selected":[]}); pid=int(p[1]); category=p[2]; page=int(p[3])
+        data=await dialogs(mst); item=next((x for x in data.get(category,[]) if int(x["id"])==pid),None)
+        if not item: return await q.message.reply_text("Chat list refresh karo; target ab available nahi hai.")
+        selected=st.setdefault("selected",[]); existing=next((x for x in selected if int(x["id"])==pid),None)
+        if existing: selected.remove(existing)
+        elif len(selected)>=20: return await q.message.reply_text("Ek broadcast mein maximum 20 targets select kar sakte ho.")
+        elif not await blocked(db,pid,item.get("name",""),item.get("username","")): selected.append({"id":pid,"name":item.get("name",""),"username":item.get("username") or "","kind":category})
+        else: return await q.message.reply_text("Protected/blacklisted target select nahi ho sakta.")
+        st["step"]="bc_pick"; admin_pending[aid]=("tgai",)
+        return await broadcast_picker(q,mst,aid,category,page)
+    if act=="bc_all":
+        st=PENDING.setdefault(aid,{"step":"bc_pick","selected":[]}); category=p[1]; page=int(p[2]); data=await dialogs(mst)
+        selected=st.setdefault("selected",[]); ids={int(x["id"]) for x in selected}
+        for item in data.get(category,[])[page*8:page*8+8]:
+            pid=int(item["id"])
+            if pid not in ids and len(selected)<20 and not await blocked(db,pid,item.get("name",""),item.get("username","")):
+                selected.append({"id":pid,"name":item.get("name",""),"username":item.get("username") or "","kind":category}); ids.add(pid)
+        st["step"]="bc_pick"; admin_pending[aid]=("tgai",)
+        return await broadcast_picker(q,mst,aid,category,page)
+    if act=="bc_none":
+        PENDING[aid]={"step":"bc_pick","selected":[]}; admin_pending[aid]=("tgai",)
+        return await broadcast_picker(q,mst,aid,"users",0)
+    if act=="bc_manual":
         PENDING[aid]={"step":"bc_targets"}; admin_pending[aid]=("tgai",)
-        return await q.message.reply_text("1–20 exact chat names/usernames/IDs comma-separated bhejo. Sirf selected targets use honge.")
+        return await q.message.reply_text("Comma-separated exact chat names, @usernames ya IDs bhejo (maximum 20).")
+    if act=="bc_done":
+        st=PENDING.get(aid,{})
+        if not st.get("selected"): return await q.message.reply_text("Kam se kam ek target select karo.")
+        PENDING[aid]={"step":"bc_message","targets":st["selected"]}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("Broadcast message bhejo. {name} placeholder optional hai.")
     if act=="autoreply":
         rows=await db.fetch("SELECT peer_id,target_name,enabled FROM dm_zoner_auto_replies ORDER BY target_name LIMIT 30")
         kb=[[btn(("🟢 " if r["enabled"] else "🔴 ")+r["target_name"][:25],f"ar_toggle:{r['peer_id']}"),
