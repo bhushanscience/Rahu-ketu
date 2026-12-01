@@ -484,6 +484,18 @@ async def central_snapshot(limit=100):
     return await _CENTRAL_REFRESH_TASK
 
 
+async def userbot_status():
+    """Safe runtime capacity snapshot for the MST AI Manager; never exposes session data."""
+    await init()
+    return {
+        "configured_sessions": len(SESSION_STRINGS),
+        "idle_sessions": _pool.qsize() if _pool is not None else 0,
+        "active_orders": len(_active),
+        "active_order_keys": [str(key) for key in list(_active.keys())[:15]],
+        "parallel_order_capacity": min(15, len(SESSION_STRINGS)),
+    }
+
+
 async def _resolve_dialog_entity(client, peer_id):
     """Resolve from the account's live dialog list, which includes the required access hash."""
     wanted = int(peer_id)
