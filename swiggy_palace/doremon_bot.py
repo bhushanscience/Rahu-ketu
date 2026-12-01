@@ -756,8 +756,32 @@ async def user_input(update, ctx, uid, t):
         o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty) VALUES($1,$2,$3,$4) RETURNING *",
                               uid, st["cart"], st["addr"], int(t))
         await event(o["id"], "Order bana")
+        receive_mode = (await setting("order_receive_mode", "manual") or "manual").lower()
+        if receive_mode == "auto" and o["quote_state"] not in ("quoted", "negotiating"):
+            accepted = await db.fetchrow(
+                "UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='new' RETURNING id",
+                o["id"],
+            )
+            if accepted:
+                await event(o["id"], "Auto accepted; MST workflow queued")
+                await db.execute(
+                    """INSERT INTO dm_mst_tasks(order_id,status,updated_at) VALUES($1,'queued',now())
+                       ON CONFLICT(order_id) DO UPDATE SET status='queued',last_error=NULL,updated_at=now()""",
+                    o["id"],
+                )
+                spawn(run_accept(ctx.bot, o["id"]))
+                o = await order(o["id"])
+                await notify_admins(ctx.bot, "🤖 AUTO-ACCEPTED ORDER\\n" + card(o), admin_kb(o))
+                return await m.reply_text(
+                    f"✅ Order #{o['id']} automatically receive aur accept ho gaya. MST processing start ho gayi hai.",
+                    reply_markup=await menu_keyboard(),
+                )
         await notify_admins(ctx.bot, card(o), admin_kb(o))
-        return await m.reply_text(f"✅ Order #{o['id']} mil gaya. Admin ke accept karne ka wait karo.", reply_markup=await menu_keyboard())
+        if receive_mode == "auto" and o["quote_state"] in ("quoted", "negotiating"):
+            customer_msg = f"✅ Order #{o['id']} mil gaya. Palace charge review/negotiation ke liye admin ko bhej diya hai."
+        else:
+            customer_msg = f"✅ Order #{o['id']} mil gaya. Admin ke accept karne ka wait karo."
+        return await m.reply_text(customer_msg, reply_markup=await menu_keyboard())
     if s == "offer":
         o = await order(st["oid"])
         try:
@@ -1176,7 +1200,10 @@ async def panel_kb():
     t = await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'")
     pend = c.get("awaiting_payment", 0) + c.get("processing", 0)
     B = lambda s, d: Btn(s, callback_data=d)
+    receive_mode = (await setting("order_receive_mode", "manual") or "manual").lower()
+    mode_label = "AUTO" if receive_mode == "auto" else "MANUAL"
     return Mk([
+        [B(f"📥 Receive Mode: {mode_label}", "p:ordermode")],
         [B(f"🆕 New ({c.get('new', 0)})", "p:list:new"), B(f"⏳ Pending ({pend})", "p:list:awaiting_payment")],
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
@@ -1225,6 +1252,32 @@ async def panel_cb(q, ctx, p):
     if act == "menurename":
         ADMIN_PENDING[aid] = ("menu_label", p[2])
         return await q.message.reply_text("Naya menu label bhejo (1–40 characters):")
+    if act == "ordermode":
+        if not await is_owner(aid):
+            return await q.message.reply_text("Order receive mode sirf owner change kar sakta hai.")
+        mode = (await setting("order_receive_mode", "manual") or "manual").lower()
+        mode = "auto" if mode not in ("manual", "auto") else mode
+        return await q.message.reply_text(
+            f"📥 ORDER RECEIVE MODE: {mode.upper()}\\n\\n"
+            "MANUAL: order aayega, admin Accept/Reject karega.\\n"
+            "AUTO: order aate hi accept hoga aur MST workflow start hoga. "
+            "Charge negotiation pending hone par order manual review mein rahega.",
+            reply_markup=Mk([
+                [Btn(("✅ " if mode == "manual" else "") + "Manual Receive", callback_data="p:ordermode:set:manual")],
+                [Btn(("✅ " if mode == "auto" else "") + "Auto Receive", callback_data="p:ordermode:set:auto")],
+                [Btn("⬅️ Main Panel", callback_data="p:back")],
+            ]),
+        )
+    if act == "ordermode_set":
+        if not await is_owner(aid):
+            return await q.message.reply_text("Order receive mode sirf owner change kar sakta hai.")
+        selected = p[2] if len(p) > 2 else ""
+        if selected not in ("manual", "auto"):
+            return await q.message.reply_text("Invalid receive mode.")
+        await put_setting("order_receive_mode", selected)
+        await event(0, f"Order receive mode changed to {selected} by {aid}") if False else None
+        await q.message.reply_text(f"✅ Order receive mode {selected.upper()} set ho gaya.")
+        return await q.message.reply_text("🌑 ZONER OWNER PANEL", reply_markup=await panel_kb())
     if act == "back":
         return await q.message.reply_text("🌑 ZONER OWNER PANEL", reply_markup=await panel_kb())
     if act == "central":
