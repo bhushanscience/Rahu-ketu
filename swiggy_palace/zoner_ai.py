@@ -217,12 +217,14 @@ async def ask(prompt="", *, context="", audio=None, mime_type="audio/ogg"):
 ACTION_SCHEMA_PROMPT = """
 You are the intent parser for a Telegram management agent. Return ONLY one valid JSON object.
 Never invent IDs or targets. Use only these action values:
-answer, list_orders, order_status, telegram_dialogs, mute_dialog, unmute_dialog, accept_order, reject_order.
+answer, list_orders, order_status, telegram_dialogs, read_messages, send_message, mute_dialog, unmute_dialog, accept_order, reject_order.
 Shape:
 {"action":"answer","text":"short Hinglish reply"}
 {"action":"list_orders","args":{"status":"all|new|processing|awaiting_payment|active|completed|rejected"}}
 {"action":"order_status","args":{"order_id":123}}
 {"action":"telegram_dialogs","args":{"category":"all|groups|channels|bots"}}
+{"action":"read_messages","args":{"target":"exact title, username or numeric ID","category":"groups|channels","limit":10}}
+{"action":"send_message","args":{"target":"exact title, username or numeric ID","category":"groups|channels","text":"exact message to send"}}
 {"action":"mute_dialog","args":{"target":"exact title, username or numeric ID","category":"groups|channels"}}
 {"action":"unmute_dialog","args":{"target":"exact title, username or numeric ID","category":"groups|channels"}}
 {"action":"accept_order","args":{"order_id":123}}
@@ -253,7 +255,7 @@ async def plan(prompt, *, context=""):
         return {"action": "answer", "text": raw[:1800]}
     action = data.get("action")
     allowed = {
-        "answer", "list_orders", "order_status", "telegram_dialogs",
+        "answer", "list_orders", "order_status", "telegram_dialogs", "read_messages", "send_message",
         "mute_dialog", "unmute_dialog", "accept_order", "reject_order",
     }
     if action not in allowed:
@@ -268,12 +270,22 @@ async def plan(prompt, *, context=""):
                 raise ValueError()
         except (TypeError, ValueError):
             return {"action": "answer", "text": "Order ID clear nahi hai. Order number batao."}
-    if action in ("mute_dialog", "unmute_dialog"):
+    if action in ("mute_dialog", "unmute_dialog", "read_messages", "send_message"):
         target = str(args.get("target") or "").strip()
         category = str(args.get("category") or "").lower()
         if not target or category not in ("groups", "channels"):
             return {"action": "answer", "text": "Group/channel ka exact naam ya username batao."}
         args["target"] = target[:120]
+        if action == "send_message":
+            message = str(args.get("text") or "").strip()
+            if not message or len(message) > 3500:
+                return {"action": "answer", "text": "Message 1 se 3500 characters ke beech bhejo."}
+            args["text"] = message
+        if action == "read_messages":
+            try:
+                args["limit"] = max(1, min(int(args.get("limit", 10)), 20))
+            except (TypeError, ValueError):
+                args["limit"] = 10
     if action == "telegram_dialogs" and args.get("category", "all") not in ("all", "groups", "channels", "bots"):
         args["category"] = "all"
     if action == "list_orders" and args.get("status", "all") not in ("all", "new", "processing", "awaiting_payment", "active", "completed", "rejected"):
