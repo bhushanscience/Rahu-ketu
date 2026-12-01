@@ -541,13 +541,8 @@ async def zoner_execute_confirmed(bot, admin_id, action, args):
         if not r:
             return "Order status badal chuka hai; refresh karke dobara check karo."
         await event(oid, f"Accepted by ZoNer AI admin {admin_id}")
-        await db.execute(
-            """INSERT INTO dm_mst_tasks(order_id,status,updated_at) VALUES($1,'queued',now())
-               ON CONFLICT(order_id) DO UPDATE SET status='queued',last_error=NULL,updated_at=now()""",
-            oid,
-        )
-        log.info("Order queued for serialized MST processing")
-        return f"✅ Order #{oid} accept ho gaya. MST workflow start kiya; QR result aane par update milega."
+        spawn(run_accept(bot, oid))
+        return f"✅ Order #{oid} accept ho gaya. MST workflow direct start kar diya hai; QR result aane par update milega."
     if action == "reject_order":
         if o["status"] in ("completed", "rejected"):
             return f"Order #{oid} already {o['status']} hai."
@@ -804,12 +799,7 @@ async def user_input(update, ctx, uid, t):
             )
             if accepted:
                 await event(o["id"], "Auto accepted; MST workflow queued")
-                await db.execute(
-                    """INSERT INTO dm_mst_tasks(order_id,status,updated_at) VALUES($1,'queued',now())
-                       ON CONFLICT(order_id) DO UPDATE SET status='queued',last_error=NULL,updated_at=now()""",
-                    o["id"],
-                )
-                log.info("Order queued for serialized MST processing")
+                spawn(run_accept(ctx.bot, int(o["id"])))
                 o = await order(o["id"])
                 await notify_admins(ctx.bot, "🤖 AUTO-ACCEPTED ORDER\\n" + card(o), admin_kb(o))
                 return await m.reply_text(
@@ -996,10 +986,7 @@ async def admin_cb(q, ctx, p):
             return await q.message.reply_text("Ye order ab 'new' nahi hai.")
         await event(oid, f"Accepted by {aid}")
         await refresh(q, oid)
-        await db.execute("""INSERT INTO dm_mst_tasks(order_id,status,updated_at)
-            VALUES($1,'queued',now()) ON CONFLICT(order_id) DO UPDATE
-            SET status='queued', last_error=NULL, updated_at=now()""", oid)
-        log.info("Order queued for serialized MST processing")
+        spawn(run_accept(bot, oid))
     elif act == "rej":
         await finish_reject(bot, oid, "Admin ne reject kiya")
         await refresh(q, oid)
@@ -1081,55 +1068,10 @@ async def finish_reject(bot, oid, reason):
         pass
 
 
-async def order_queue_worker(bot):
-    """Durable serialized MST dispatcher with stale-lease recovery and retry backoff."""
-    while True:
-        try:
-            async with QUEUE_LOCK:
-                async with db.acquire() as conn:
-                    async with conn.transaction():
-                        await conn.execute("SELECT pg_advisory_xact_lock(781204120)")
-                        # A previous worker may have died after claiming a task.
-                        # Recover only dispatch states, never a live payment session.
-                        recovered = await conn.fetch(
-                            """UPDATE dm_mst_tasks t SET status='queued',
-                               last_error=COALESCE(t.last_error,'Recovered stale MST dispatch lease'),
-                               updated_at=now()
-                               FROM dm_orders o
-                               WHERE o.id=t.order_id AND o.status='processing'
-                                 AND t.status IN ('dispatching','running')
-                                 AND t.updated_at < now() - interval '8 minutes'
-                               RETURNING t.order_id"""
-                        )
-                        for item in recovered:
-                            log.warning("Recovered stale MST dispatch for order %s", item["order_id"])
-                        active = await conn.fetchval(
-                            "SELECT EXISTS(SELECT 1 FROM dm_mst_tasks WHERE status IN ('dispatching','running','waiting_payment'))"
-                        )
-                        row = None
-                        if not active:
-                            row = await conn.fetchrow(
-                                """WITH candidate AS (
-                                     SELECT t.order_id FROM dm_mst_tasks t JOIN dm_orders o ON o.id=t.order_id
-                                     WHERE t.status='queued' AND o.status='processing'
-                                       AND t.updated_at <= now() - (GREATEST(t.attempts,1) * interval '15 seconds')
-                                     ORDER BY t.updated_at,t.order_id
-                                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
-                                   )
-                                   UPDATE dm_mst_tasks t SET status='dispatching',updated_at=now()
-                                   FROM candidate c WHERE t.order_id=c.order_id RETURNING t.order_id"""
-                            )
-                if row:
-                    log.info("Dispatching order %s to MST userbot", row["order_id"])
-                    spawn(run_accept(bot, int(row["order_id"])))
-        except Exception:
-            log.exception("MST order queue worker failed")
-        await asyncio.sleep(3)
-
-
 async def run_accept(bot, oid):
+    """Run one MST order directly; no serialized order queue or worker."""
     o = await order(oid)
-    if not o:
+    if not o or o["status"] != "processing":
         return
     await db.execute("""INSERT INTO dm_mst_tasks(order_id,status,attempts,started_at,updated_at)
         VALUES($1,'running',1,now(),now())
@@ -1138,42 +1080,35 @@ async def run_accept(bot, oid):
     try:
         info = await mst.start_order(str(oid), o["cart_link"], o["addr_link"])
     except Exception as e:
-        attempts = await db.fetchval("SELECT attempts FROM dm_mst_tasks WHERE order_id=$1", oid) or 1
-        retry = int(attempts) < 5
-        next_status = 'queued' if retry else 'failed'
         await db.execute(
-            "UPDATE dm_mst_tasks SET status=$2,last_error=$3,updated_at=now() WHERE order_id=$1",
-            oid, next_status, str(e)[:1000]
+            "UPDATE dm_mst_tasks SET status='failed',last_error=$2,updated_at=now() WHERE order_id=$1",
+            oid, str(e)[:1000]
         )
-        # Keep the customer-facing order in Processing while automatic retries run.
-        await db.execute("UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='processing'", oid)
-        await event(oid, f"MST dispatch error ({type(e).__name__}); {'retry scheduled' if retry else 'retry limit reached'}")
+        await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1 AND status='processing'", oid)
+        await event(oid, f"MST direct dispatch failed ({type(e).__name__})")
         try:
-            msg = (f"⏳ Order #{oid}: MST agent tak bhejne ki koshish dobara ho rahi hai. "
-                   "Aapko update mil jayega." if retry else
-                   f"⚠️ Order #{oid}: MST dispatch abhi fail hai. Admin ko alert kar diya gaya hai; payment dobara na karein.")
-            await bot.send_message(o["user_id"], msg)
+            await bot.send_message(o["user_id"], f"⚠️ Order #{oid}: MST processing start nahi ho payi. Admin ko alert kar diya gaya hai; payment mat karein.")
         except Exception:
             log.warning("Could not notify customer about MST failure for order %s", oid)
-        await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) MST dispatch fail ({type(e).__name__}); "
-                                 f"attempt {attempts}/5; status {next_status}. Error: {str(e)[:500]}")
-        log.exception("MST order %s failed (attempt %s/5)", oid, attempts)
+        await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) MST direct dispatch failed: {type(e).__name__}: {str(e)[:500]}")
+        log.exception("MST direct dispatch failed for order %s", oid)
         return
     price = None
     if info.get("amount"):
         try:
             price = float(info["amount"].replace(",", ""))
-        except ValueError:
+        except (ValueError, AttributeError):
             pass
-    await db.execute("UPDATE dm_mst_tasks SET status='waiting_payment', last_error=NULL, updated_at=now() WHERE order_id=$1", oid)
-    await db.execute("UPDATE dm_orders SET status='awaiting_payment', price=$2, mst_order_id=$3 WHERE id=$1", oid, price, info.get("order_id"))
+    await db.execute("UPDATE dm_mst_tasks SET status='waiting_payment',last_error=NULL,updated_at=now() WHERE order_id=$1", oid)
+    await db.execute("UPDATE dm_orders SET status='awaiting_payment',price=$2,mst_order_id=$3 WHERE id=$1", oid, price, info.get("order_id"))
     await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
     charge = o["charge"] or 0
-    await bot.send_photo(o["user_id"], info["qr_bytes"],
-                         caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ Payment 2 minutes ke andar complete karo.",
-                         reply_markup=pay_kb(oid))
-    # Verify once after the QR's advertised five-minute validity window. This
-    # releases expired sessions without requiring the customer to press Paid.
+    # Deadline starts only after Telegram confirms that the MST QR was delivered.
+    await bot.send_photo(
+        o["user_id"], info["qr_bytes"],
+        caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ Payment 2 minutes ke andar complete karo.",
+        reply_markup=pay_kb(oid),
+    )
     await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
     spawn(qr_expiry_watch(bot, oid))
     fid = await setting("palace_qr")
@@ -1182,7 +1117,7 @@ async def run_accept(bot, oid):
             await bot.send_photo(o["user_id"], fid, caption=f"💝 Palace charge: ₹{num(charge)}\nIsko is QR par pay karo.")
         else:
             await bot.send_message(o["user_id"], f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
-    await notify_admins(bot, f"✅ Order #{oid}: QR customer ko bhej diya. Swiggy ₹{num(price)} | Palace charge ₹{num(charge)}")
+    await notify_admins(bot, f"✅ Order #{oid} ({customer_name(o)}): QR customer ko bhej diya. Swiggy ₹{num(price)} | Palace charge ₹{num(charge)}")
 
 
 async def qr_expiry_watch(bot, oid):
@@ -1482,9 +1417,9 @@ async def panel_cb(q, ctx, p):
             f"AI providers: Gemini {'ON' if providers['gemini'] else 'OFF'} · Groq {'ON' if providers['groq'] else 'OFF'} · Refuseless {'ON' if providers['refuseless'] else 'OFF'}\n"
             f"Telegram sessions configured: {status.get('configured_sessions', 0)}\n"
             f"Idle sessions: {status.get('idle_sessions', 0)} · Active orders: {status.get('active_orders', 0)}\n"
-            f"Parallel account capacity: {status.get('parallel_order_capacity', 0)}/15 · Queue wait: {int(status.get('queue_wait_seconds', 900)) // 60} min\n"
+            f"Parallel account capacity: {status.get('parallel_order_capacity', 0)}/15\n"
             f"Tasks: queued {summary.get('queued',0)} · running {summary.get('running',0)} · failed {summary.get('failed',0)}\n\n"
-            "Commands: chats scan/search/read, selected chat ko message/forward, mark read, own messages delete, group/channel leave, mute/unmute, scheduled message, private chat auto-reply with custom instruction, order status/queue.\n"
+            "Commands: chats scan/search/read, selected chat ko message/forward, mark read, own messages delete, group/channel leave, mute/unmute, scheduled message, private chat auto-reply with custom instruction, order status.\n"
             "Har write/destructive action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\n"
             "Parallel capacity configured MST sessions par depend karti hai (maximum target 15)."
         )
@@ -1509,7 +1444,7 @@ async def panel_cb(q, ctx, p):
         counts = await db.fetch("SELECT status,COUNT(*) n FROM dm_mst_tasks GROUP BY status")
         summary = {r["status"]: r["n"] for r in counts}
         msg = ("🤖 MST USERBOT CONTROL\n"
-               f"⏳ Queued: {summary.get('queued',0)} | ⚙️ Running: {summary.get('running',0)}\n"
+               f"⚙️ Running: {summary.get('running',0)} | ❌ Failed: {summary.get('failed',0)}\n"
                f"💳 Waiting payment: {summary.get('waiting_payment',0)}\n"
                f"✅ Completed: {summary.get('completed',0)} | ❌ Failed: {summary.get('failed',0)}\n\n")
         if not rows:
@@ -1541,10 +1476,10 @@ async def panel_cb(q, ctx, p):
         r = await db.fetchrow("UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='new' RETURNING id", oid)
         if not r:
             return await q.message.reply_text("Order retry ke liye 'new' status me nahi hai.")
-        await db.execute("UPDATE dm_mst_tasks SET status='queued',last_error=NULL,updated_at=now() WHERE order_id=$1", oid)
-        await event(oid, f"MST retry requested by admin {aid}")
-        log.info("Order queued for serialized MST processing")
-        return await q.message.reply_text(f"🔁 Order #{oid} MST retry queue me daal diya.")
+        await db.execute("UPDATE dm_mst_tasks SET status='running',last_error=NULL,updated_at=now() WHERE order_id=$1", oid)
+        await event(oid, f"MST direct retry requested by admin {aid}")
+        spawn(run_accept(ctx.bot, oid))
+        return await q.message.reply_text(f"🔁 Order #{oid} MST direct retry start kar diya.")
     if act == "list":
         sts = ["awaiting_payment", "processing"] if p[2] == "awaiting_payment" else [p[2]]
         rows = await db.fetch("SELECT o.id,o.user_id,o.priority,COALESCE(o.customer_name,o.customer_username,u.name,'Name not provided') AS customer_name FROM dm_orders o LEFT JOIN dm_users u ON u.id=o.user_id WHERE o.status=ANY($1) ORDER BY o.priority DESC,o.id DESC LIMIT 20", sts)
@@ -1834,19 +1769,7 @@ async def main():
             raise
         log.info("Doremon bot webhook mode started at %s", public_url)
         spawn(autodeliver(app.bot))
-        # On process restart, in-memory Telethon sessions no longer exist.
-        # Recover unfinished dispatches; preserve old payment records for manual reconciliation.
-        recovered = await db.fetch(
-            """UPDATE dm_mst_tasks t SET status='queued',
-               last_error=COALESCE(t.last_error,'Recovered after service restart'),
-               updated_at=now()
-               FROM dm_orders o
-               WHERE o.id=t.order_id AND o.status='processing'
-                 AND t.status IN ('dispatching','running')
-               RETURNING t.order_id"""
-        )
-        if recovered:
-            log.warning("Recovered %s interrupted MST dispatch task(s) after restart", len(recovered))
+        # Direct processing mode: no serialized order queue or worker.
         orphaned = await db.fetch(
             """UPDATE dm_mst_tasks t SET status='orphaned_payment',
                last_error='Service restarted; previous in-memory MST session is unavailable',
@@ -1860,7 +1783,6 @@ async def main():
             oid = int(item["order_id"])
             log.error("Order %s has a pre-restart MST payment session; manual payment reconciliation required", oid)
             await notify_admins(app.bot, f"⚠️ Order #{oid}: service restart ke baad MST session recover nahi hua. Customer ko purane QR par dobara payment na karne dein; pehle payment verify karein, phir admin se fresh QR workflow karayein.")
-        spawn(order_queue_worker(app.bot))
         spawn(zoner_auto_reply_worker())
         spawn(telegram_schedule_worker())
         spawn(tgai_maintenance_worker())
