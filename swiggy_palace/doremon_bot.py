@@ -76,6 +76,12 @@ CREATE TABLE IF NOT EXISTS dm_zoner_auto_replies(
 );
 ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS peer_type TEXT NOT NULL DEFAULT 'users';
 ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS instruction TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS dm_telegram_schedules(
+ id SERIAL PRIMARY KEY, peer_id BIGINT NOT NULL, target_name TEXT NOT NULL, message TEXT NOT NULL,
+ send_at TIMESTAMPTZ NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_by BIGINT NOT NULL,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(), sent_at TIMESTAMPTZ, last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS dm_telegram_schedules_due_idx ON dm_telegram_schedules(status,send_at);
 CREATE TABLE IF NOT EXISTS dm_admins(user_id BIGINT PRIMARY KEY, added_by BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled BOOLEAN NOT NULL DEFAULT TRUE,row_no INT NOT NULL,position INT NOT NULL);
 """
@@ -349,6 +355,14 @@ async def zoner_execute_read(action, args):
         return f"🔎 {item['name']} search results:\n" + "\n".join(
             f"[{x['sender']}] {x['text']}" for x in messages
         )[:3200]
+    if action == "schedule_status":
+        rows = await db.fetch("SELECT id,target_name,message,send_at,status FROM dm_telegram_schedules WHERE status IN ('pending','sending','failed') ORDER BY send_at DESC LIMIT 15")
+        if not rows:
+            return "Koi pending ya failed scheduled message nahi hai."
+        return "⏰ Scheduled messages:\n" + "\n".join(
+            f"#{r['id']} · {r['target_name']} · {r['status']} · {when(r['send_at'])} · {r['message'][:90]}"
+            for r in rows
+        )
     if action == "auto_reply_status":
         rows = await db.fetch("SELECT peer_id,target_name,style,instruction,enabled,updated_at FROM dm_zoner_auto_replies ORDER BY updated_at DESC LIMIT 30")
         if not rows:
@@ -409,11 +423,18 @@ async def zoner_execute_confirmed(bot, admin_id, action, args):
             await asyncio.sleep(0.8)
         return f"📨 Bulk send result: {len(sent)} sent, {len(failed)} failed.\nSent: " + ", ".join(sent[:20]) + ("\nFailed: " + "; ".join(failed[:10]) if failed else "")
     if action in ("mute_dialog", "unmute_dialog", "send_message", "auto_reply_enable", "auto_reply_disable",
-                  "mark_read", "delete_my_messages", "leave_chat"):
+                  "mark_read", "delete_my_messages", "leave_chat", "schedule_message"):
         item = await zoner_resolve_dialog(args["target"], args["category"])
         if action == "send_message":
             msg_id = await mst.send_dialog_message(item["id"], args["text"])
             return f"✅ Message {item['name']} mein send ho gaya (message ID {msg_id})."
+        if action == "schedule_message":
+            row = await db.fetchrow(
+                """INSERT INTO dm_telegram_schedules(peer_id,target_name,message,send_at,created_by)
+                   VALUES($1,$2,$3,now()+($4 * interval '1 minute'),$5) RETURNING id,send_at""",
+                int(item["id"]), item["name"], args["text"], int(args["delay_minutes"]), admin_id,
+            )
+            return f"⏰ Message #{row['id']} {item['name']} ke liye {when(row['send_at'])} par schedule ho gaya."
         if action == "auto_reply_enable":
             if args["category"] not in ("users", "bots"):
                 return "AI auto-reply sirf explicitly selected private user ya bot chat par allowed hai; groups/channels par nahi."
@@ -501,11 +522,11 @@ async def zoner_handle(update: Update, prompt: str):
         args = plan.get("args") or {}
         if action == "answer":
             return await m.reply_text("🧠 ZoNer AI\n" + (plan.get("text") or "Request samajh nahi aayi. Thoda aur detail do."))
-        if action in ("list_orders", "order_status", "telegram_dialogs", "read_messages", "search_messages", "auto_reply_status"):
+        if action in ("list_orders", "order_status", "telegram_dialogs", "read_messages", "search_messages", "auto_reply_status", "schedule_status"):
             result = await zoner_execute_read(action, args)
             return await m.reply_text("🧠 ZoNer AI · Live result\n" + str(result), disable_web_page_preview=True)
         if action in ("mute_dialog", "unmute_dialog", "send_message", "auto_reply_enable", "auto_reply_disable",
-                      "mark_read", "delete_my_messages", "leave_chat"):
+                      "mark_read", "delete_my_messages", "leave_chat", "schedule_message"):
             item = await zoner_resolve_dialog(args["target"], args["category"])
             if action == "send_message":
                 desc = f"{item['name']} mein ye message bhejna hai?\n\n{args['text'][:300]}"
@@ -517,6 +538,8 @@ async def zoner_handle(update: Update, prompt: str):
                 desc = f"{item['name']} mein aapke last {args.get('count', 1)} messages delete karne hain?"
             elif action == "leave_chat":
                 desc = f"{item['name']} group/channel leave karna hai?"
+            elif action == "schedule_message":
+                desc = f"{args['text'][:250]} ko {item['name']} mein {args['delay_minutes']} minutes baad bhejna hai?"
             else:
                 desc = f"{'Mute' if action == 'mute_dialog' else 'Unmute'} {item['name']}?"
         elif action == "forward_messages":
@@ -1379,6 +1402,39 @@ async def autodeliver(bot):
             log.exception("autodeliver error")
 
 
+async def telegram_schedule_worker():
+    """Send only admin-confirmed, explicitly targeted scheduled messages via MST's shared pool."""
+    while True:
+        await asyncio.sleep(10)
+        try:
+            rows = await db.fetch(
+                """WITH due AS (
+                     SELECT id FROM dm_telegram_schedules
+                     WHERE status='pending' AND send_at<=now()
+                     ORDER BY send_at FOR UPDATE SKIP LOCKED LIMIT 10
+                   )
+                   UPDATE dm_telegram_schedules s SET status='sending'
+                   FROM due WHERE s.id=due.id
+                   RETURNING s.id,s.peer_id,s.target_name,s.message"""
+            )
+            for row in rows:
+                try:
+                    await mst.send_dialog_message(int(row["peer_id"]), row["message"])
+                    await db.execute(
+                        "UPDATE dm_telegram_schedules SET status='sent',sent_at=now(),last_error=NULL WHERE id=$1",
+                        row["id"],
+                    )
+                    log.info("Scheduled Telegram message #%s sent to %s", row["id"], row["target_name"])
+                except Exception as exc:
+                    await db.execute(
+                        "UPDATE dm_telegram_schedules SET status='failed',last_error=$2 WHERE id=$1",
+                        row["id"], str(exc)[:500],
+                    )
+                    log.warning("Scheduled Telegram message #%s failed: %s", row["id"], type(exc).__name__)
+        except Exception:
+            log.exception("Telegram schedule worker failed")
+
+
 async def zoner_auto_reply_worker():
     """Poll only explicitly enabled private chats, using the existing pooled MST session."""
     while True:
@@ -1468,6 +1524,7 @@ async def main():
         await app.updater.start_polling(drop_pending_updates=True)
         spawn(autodeliver(app.bot))
         spawn(zoner_auto_reply_worker())
+        spawn(telegram_schedule_worker())
         log.info("Doremon bot chal raha hai")
         await asyncio.Event().wait()
 
