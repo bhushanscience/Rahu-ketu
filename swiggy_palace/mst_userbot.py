@@ -390,6 +390,32 @@ class MstMirrorSession:
         text = re.sub(r"(?i)\\bMST(?:\\s+Food)?\\s+Agent(?:\\s+Bot)?\\b", "Food Support", text)
         return text[:3900]
 
+    @staticmethod
+    def _cleanup_confirmed(updates):
+        """Accept cleanup only when provider text or its main-menu buttons confirm it."""
+        texts = []
+        button_labels = []
+        for update in updates or []:
+            texts.append(str(update.get("text") or ""))
+            for row in update.get("buttons") or []:
+                button_labels.extend(
+                    str(button.get("text") or "").strip().casefold()
+                    for button in row
+                )
+        body = " ".join(texts).casefold()
+        confirmations = (
+            "session closed", "session cancelled", "session canceled",
+            "request cancelled", "request canceled", "cancelled successfully",
+            "canceled successfully", "main menu", "start again",
+            "request has been cancelled", "request has been canceled",
+        )
+        if any(token in body for token in confirmations):
+            return True
+        # Some provider builds send a blank menu message and expose the home
+        # state only through its inline keyboard. Require the distinctive root
+        # action; generic buttons such as Back/Cancel are not sufficient.
+        return any("order directly" in label for label in button_labels)
+
     def _pause_timer(self):
         if self.timer:
             self.timer.cancel()
@@ -535,8 +561,7 @@ async def mirror_start(user_key):
         try:
             await client.send_message(MST_BOT, "/cancel")
             cleanup = await session._collect(timeout=6)
-            body = " ".join((x.get("text") or "") for x in cleanup).casefold()
-            if not any(token in body for token in ("session closed", "session cancelled", "session canceled", "main menu", "start again", "cancelled successfully", "canceled successfully")):
+            if not session._cleanup_confirmed(cleanup):
                 raise MstError("Provider did not confirm partial-session cleanup")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
@@ -593,13 +618,7 @@ async def mirror_close(user_key):
             try:
                 await session.c.send_message(MST_BOT, "/cancel")
                 cleanup_updates = await session._collect(timeout=6)
-                cleanup_text = " ".join((x.get("text") or "") for x in cleanup_updates).casefold()
-                confirmed = any(token in cleanup_text for token in (
-                    "session closed", "session cancelled", "session canceled",
-                    "request cancelled", "request canceled", "main menu",
-                    "start again", "cancelled successfully", "canceled successfully",
-                ))
-                if not confirmed:
+                if not session._cleanup_confirmed(cleanup_updates):
                     raise MstError("Provider did not confirm session cleanup")
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)

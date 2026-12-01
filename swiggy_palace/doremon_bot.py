@@ -311,9 +311,8 @@ async def mirror_queue_join(uid, name):
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
             row = await conn.fetchrow("SELECT status,last_activity_at FROM dm_mirror_queue WHERE user_id=$1", uid)
-            locked = await conn.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
-            if locked == "1":
-                return "blocked", 0
+            # No global provider lock: an unhealthy MST client is quarantined individually.
+            # Other healthy pooled clients must remain available to customer requests.
             # A stale waiter must not retain a slot merely because the watchdog
             # has not reached its next polling tick yet.
             if row and row["status"] == "waiting":
@@ -344,7 +343,7 @@ async def mirror_queue_join(uid, name):
                 await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'Order Services session started')", session_oid)
                 await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'system','session','Joined Tatkal Waiting List')", session_oid, uid)
             active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
-            if active is None and locked != "1":
+            if active is None:
                 nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
                 if nxt:
                     await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", nxt["user_id"])
@@ -408,15 +407,31 @@ async def mirror_queue_start(bot, uid):
         await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
         await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
         await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
-        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-        log.exception("Tatkal service activation failed for %s", uid)
+        # A temporary provider timeout or exhausted pool must not permanently
+        # block every customer. Keep the global lock only when a client was
+        # quarantined (or health cannot be verified), i.e. cleanup is uncertain.
+        try:
+            provider_status = await mst.userbot_status()
+            quarantine_count = int(provider_status.get("quarantined_mirror_sessions", 0))
+            status_verified = True
+        except Exception:
+            quarantine_count = 0
+            status_verified = False
+            log.exception("MST provider status unavailable after activation failure")
+        safety_lock = (not status_verified) or quarantine_count > 0
+        if safety_lock:
+            log.error(
+                "Tatkal activation failed for %s; quarantined=%s; healthy pool remains available",
+                uid, quarantine_count,
+            )
+        else:
+            log.exception("Tatkal service activation failed for %s; no provider client quarantined, queue may continue", uid)
         try:
             await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch. Aap baad mein dobara try kar sakte hain.", reply_markup=await menu_keyboard())
         except Exception:
             pass
-        await notify_admins(bot, f"⚠️ Tatkal queue: customer {uid} ka session start fail hua ({type(exc).__name__}).")
-        # Safety lock intentionally prevents promotion after activation failure.
-        await mirror_queue_broadcast(bot)
+        await notify_admins(bot, f"⚠️ Customer {uid} ka MST activation fail hua ({type(exc).__name__}); quarantined clients: {quarantine_count}. Healthy MST sessions available hon to queue continue karegi.")
+        spawn(mirror_queue_promote(bot))
 
 
 async def mirror_queue_broadcast(bot):
@@ -432,9 +447,7 @@ async def mirror_queue_broadcast(bot):
 
 
 async def mirror_queue_promote(bot):
-    locked = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
-    if locked == "1":
-        return
+    # Global safety-lock gating removed; quarantined clients are excluded from the pool.
     async with db.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
@@ -458,8 +471,7 @@ async def mirror_queue_finish(bot, uid, status="completed"):
     except Exception:
         cleanup_ok = False
         log.exception("service session cleanup failed for customer %s; provider client quarantined", uid)
-        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-        await notify_admins(bot, f"🚨 Customer {uid} ki service safely close confirm nahi ho saki. Nayi requests filhaal pause hain. Admin: connection close verify karke hi waiting list resume karein.")
+        await notify_admins(bot, f"⚠️ Customer {uid} ka MST session cleanup confirm nahi hua; sirf wahi provider client quarantine hai. Baaki healthy sessions par queue continue rahegi.")
     await mirror_log(uid, "system", "session", "service session " + (status if cleanup_ok else "failed; cleanup unconfirmed"))
     STATE.pop(uid, None)
     await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
@@ -519,14 +531,12 @@ async def mirror_queue_watchdog(bot):
                     STATE.pop(uid, None)
                     await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
                     quarantined = bool(getattr(mst, "_MIRROR_QUARANTINED", []))
-                    if quarantined:
-                        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-                        if uid not in alerted:
-                            alerted.add(uid)
-                            await notify_admins(bot, f"🚨 Customer {uid} ka provider cleanup confirm nahi hua. Tatkal queue safety locked hai; admin verification required.")
-                    else:
-                        await mirror_queue_promote(bot)
-                        await mirror_queue_broadcast(bot)
+                    if quarantined and uid not in alerted:
+                        alerted.add(uid)
+                        await notify_admins(bot, f"⚠️ Customer {uid} ka provider cleanup confirm nahi hua. Sirf us provider client ko quarantine kiya gaya; healthy pool active rahega.")
+                    # Always continue with another healthy pooled client when available.
+                    await mirror_queue_promote(bot)
+                    await mirror_queue_broadcast(bot)
         except Exception:
             log.exception("Tatkal queue watchdog failed")
         await asyncio.sleep(3)
@@ -1051,7 +1061,7 @@ async def zoner_customer_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, t
     except Exception as exc:
         log.warning("ZoNer customer auto-reply failed for user %s: %s", uid, type(exc).__name__)
         await update.effective_message.reply_text(
-            "Aapka message mil gaya. AI support abhi busy hai; please Support option se admin ko message bhejo.",
+            "Aapka message mil gaya. Swagger Support abhi busy hai; please Support option se admin ko message bhejo.",
             reply_markup=await menu_keyboard(),
         )
 
@@ -1078,7 +1088,7 @@ async def support_ai_reply(bot, ticket_id: int, user_id: int, customer_text: str
         if not current or current["status"] != "open" or not current["ai_enabled"] or current["takeover_by"]:
             return False
         await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,0,'ai',$2)", ticket_id, answer)
-        await bot.send_message(user_id, "🤖 Support Assistant\n" + answer)
+        await bot.send_message(user_id, "🤖 Swagger Support\n" + answer)
         return True
     except Exception as exc:
         log.warning("Support AI failed for ticket %s: %s", ticket_id, type(exc).__name__)
@@ -1135,7 +1145,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # Customer-facing AI is intentionally ticket-scoped. Unmatched messages
     # must not start an AI-managed conversation outside Support.
     return await m.reply_text(
-        "ℹ️ AI Support sirf Support Ticket ke andar reply karta hai. Madad ke liye Support option chunein.",
+        "ℹ️ Swagger Support sirf Support Ticket ke andar reply karta hai. Madad ke liye Support option chunein.",
         reply_markup=await menu_keyboard(),
     )
 
@@ -1988,8 +1998,7 @@ async def panel_kb():
     B = lambda s, d: Btn(s, callback_data=d)
     receive_mode = (await setting("order_receive_mode", "manual") or "manual").lower()
     mode_label = "AUTO" if receive_mode == "auto" else "MANUAL"
-    queue_lock = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
-    queue_text = "🚨 Tatkal Queue LOCKED" if queue_lock == "1" else "🕒 Tatkal Queue: Ready"
+    queue_text = "🕒 Tatkal Queue: Ready (healthy MST sessions)"
     return Mk([
         [B(f"📥 Receive Mode: {mode_label}", "p:ordermode")],
         [B(f"🆕 New ({c.get('new', 0)})", "p:list:new"), B(f"⏳ Pending ({pend})", "p:list:awaiting_payment")],
@@ -2019,7 +2028,7 @@ async def panel_cb(q, ctx, p):
         active = await db.fetchrow("SELECT user_id,customer_name,public_stage FROM dm_mirror_queue WHERE status='active' LIMIT 1")
         waiting = await db.fetch("SELECT user_id,customer_name FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
         failed = await db.fetchval("SELECT COUNT(*) FROM dm_mirror_queue WHERE status='failed'")
-        lock = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+        lock = "0"  # Legacy global lock is ignored; client quarantine is per-session.
         active_text = "Active: none" if not active else "Active: " + str(active["customer_name"]) + " (" + str(active["user_id"]) + ") | " + str(active["public_stage"])
         wait_text = "\\n".join(str(i) + ". " + str(r["customer_name"]) + " (" + str(r["user_id"]) + ")" for i,r in enumerate(waiting,1)) or "No waiting customers"
         health = "SAFETY LOCKED" if lock == "1" else "Ready"
@@ -2139,8 +2148,8 @@ async def panel_cb(q, ctx, p):
     if act == "support":
         enabled = (await setting("support_ai_enabled", "1")) == "1"
         count = await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'")
-        return await q.message.reply_text(f"🎧 SUPPORT CONTROL\nOpen tickets: {count}\nAI auto-reply: {'ON' if enabled else 'OFF'}\n\nAI uses read-only order facts. Payment verification and order changes always require a human.", reply_markup=Mk([
-            [Btn("🤖 AI: " + ("ON" if enabled else "OFF"), callback_data="p:supportaitoggle")],
+        return await q.message.reply_text(f"🎧 SWAGGER SUPPORT CONTROL\nOpen tickets: {count}\nSwagger Support auto-reply: {'ON' if enabled else 'OFF'}\n\nRead-only order facts. Payment verification and order changes always require a human.", reply_markup=Mk([
+            [Btn("🤖 Swagger Support: " + ("ON" if enabled else "OFF"), callback_data="p:supportaitoggle")],
             [Btn("🎫 Open Tickets", callback_data="p:tickets")],
             [Btn("⬅️ Main Panel", callback_data="p:back")]]))
     if act == "supportaitoggle":
