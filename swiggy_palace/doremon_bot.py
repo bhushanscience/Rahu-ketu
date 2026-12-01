@@ -966,6 +966,7 @@ async def user_input(update, ctx, uid, t):
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
         choice = st.get("mirror_map", {}).get(t)
+        await mirror_log(uid, "customer", "button" if choice else "text", t)
         st["busy"] = True
         try:
             if choice and choice.get("url") and str(choice["url"]).startswith(("https://", "http://")):
@@ -1184,6 +1185,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         try:
             file = await m.photo[-1].get_file()
             data = bytes(await file.download_as_bytearray())
+            await mirror_log(uid, "customer", "photo", m.caption or "[customer photo]", m.photo[-1].file_id)
             updates = await mst.mirror_send_media(str(uid), data, m.caption or "", "customer-upload.jpg")
             st["busy"] = False
             await deliver_mst_mirror(ctx.bot, uid, updates)
@@ -1206,6 +1208,8 @@ async def deliver_mst_mirror(bot, uid, updates):
     for item in updates[:8]:
         text = (item.get("text") or "").strip()
         media = item.get("media")
+        if text:
+            await mirror_log(uid, "provider", "text", text)
         if media:
             if item.get("media_kind") == "photo":
                 await bot.send_photo(uid, media, caption=text[:900] or None)
