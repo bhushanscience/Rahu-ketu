@@ -1687,7 +1687,7 @@ async def panel_kb():
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
         [B("🛵 Rider Manager", "p:riders")],
-        [B(queue_text, "p:queueunlock")],
+        [B("🕒 Queue Monitor", "p:queuestatus"), B(queue_text, "p:queueunlock")],
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("🧠 Central System", "p:central:all")],
         [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
@@ -1703,6 +1703,16 @@ async def panel_cb(q, ctx, p):
     aid = q.from_user.id
     if act == "tgai":
         return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
+    if act == "queuestatus":
+        active = await db.fetchrow("SELECT user_id,customer_name,public_stage FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+        waiting = await db.fetch("SELECT user_id,customer_name FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
+        failed = await db.fetchval("SELECT COUNT(*) FROM dm_mirror_queue WHERE status='failed'")
+        lock = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+        active_text = "Active: none" if not active else "Active: " + str(active["customer_name"]) + " (" + str(active["user_id"]) + ") | " + str(active["public_stage"])
+        wait_text = "\\n".join(str(i) + ". " + str(r["customer_name"]) + " (" + str(r["user_id"]) + ")" for i,r in enumerate(waiting,1)) or "No waiting customers"
+        health = "SAFETY LOCKED" if lock == "1" else "Ready"
+        quarantine = len(getattr(mst, "_MIRROR_QUARANTINED", []))
+        return await q.message.reply_text("TATKAL QUEUE MONITOR\\nStatus: " + health + "\\n" + active_text + "\\nWaiting: " + str(len(waiting)) + "\\nFailed: " + str(failed) + "\\nQuarantined clients: " + str(quarantine) + "\\n\\n" + wait_text, reply_markup=await panel_kb())
     if act == "queueunlock":
         locked = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
         if locked != "1":
