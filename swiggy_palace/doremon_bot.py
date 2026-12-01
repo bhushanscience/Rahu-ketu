@@ -379,8 +379,8 @@ async def mirror_queue_start(bot, uid):
 
 
 async def mirror_queue_broadcast(bot):
-    active = await db.fetchrow("SELECT public_stage FROM dm_mirror_queue WHERE status='active' LIMIT 1")
-    stage = active["public_stage"] if active else "Service session available soon"
+    active = await db.fetchval("SELECT 1 FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+    stage = "Ek request process ho rahi hai." if active else "Aapki baari ka intezar hai."
     rows = await db.fetch("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
     for index, row in enumerate(rows, 1):
         try:
@@ -499,11 +499,7 @@ async def menu_action(update, ctx, act):
         buttons = [[Btn(f"#{o['id']} · {STATUS.get(o['status'], o['status'])}", callback_data=f"u:detail:{o['id']}")] for o in rows]
         return await m.reply_text("📦 My Orders — apna order select karein:", reply_markup=Mk(buttons), disable_web_page_preview=True)
     if act == "hist":
-        rows = await db.fetch("SELECT i.order_id,i.direction,i.kind,i.body,i.created_at FROM dm_order_interactions i JOIN dm_orders o ON o.id=i.order_id WHERE i.user_id=$1 AND o.interaction_type=$2 ORDER BY i.id DESC LIMIT 20", uid, "service_session")
-        if not rows:
-            return await m.reply_text("Service History abhi khali hai.")
-        lines = [f"#{r['order_id']} · {when(r['created_at'])} · {r['direction']} / {r['kind']} - {(r['body'] or '[media]')[:180]}" for r in rows]
-        return await m.reply_text("📜 SERVICE HISTORY\n━━━━━━━━━━━━━━━━\n" + "\n\n".join(lines), disable_web_page_preview=True)
+        return await m.reply_text("📦 Aapke food orders aur unke updates ke liye My Orders kholein.", reply_markup=await menu_keyboard())
     if act == "offer":
         return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
                                   reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
@@ -992,9 +988,10 @@ async def user_input(update, ctx, uid, t):
             if status != "waiting":
                 STATE.pop(uid, None)
                 return await m.reply_text("Queue request active nahi hai. Menu se dobara join karein.", reply_markup=await menu_keyboard())
-            stage = await db.fetchval("SELECT public_stage FROM dm_mirror_queue WHERE status='active' ORDER BY activated_at LIMIT 1")
+            active_now = await db.fetchval("SELECT 1 FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+            public_stage = "Ek request process ho rahi hai." if active_now else "Aapki baari ka intezar hai."
             template = await setting("copy_waiting_update", "🕒 Aap Waiting List mein hain.\nAapki position: {position}\nCurrent status: {stage}\nAapki baari aate hi yahin update milega.")
-            return await m.reply_text(template.format(position=position, stage=stage or "Aapki baari ka intezar hai."))
+            return await m.reply_text(template.format(position=position, stage=public_stage))
         return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
         if t == "⬅️ Main Menu":
