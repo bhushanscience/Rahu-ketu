@@ -378,6 +378,8 @@ async def _build_central_snapshot(limit=100):
 
     try:
         users, groups, channels, bots = [], [], [], []
+        me = await client.get_me()
+        own_user_id = int(me.id)
         async for d in client.iter_dialogs(limit=limit):
             entity = d.entity
             item = {
@@ -407,7 +409,7 @@ async def _build_central_snapshot(limit=100):
 
             if getattr(entity, "bot", False):
                 bots.append(item)
-            elif getattr(d, "is_user", False):
+            elif getattr(d, "is_user", False) and int(entity.id) != own_user_id:
                 users.append(item)
             elif getattr(d, "is_group", False):
                 groups.append(item)
