@@ -1,7 +1,6 @@
 """ZoNer AI: Gemini primary + Groq fallback.
 
-Admin-only assistant. It can explain and summarize supplied read-only context;
-it has no tools for order, payment, database, account, or deployment actions.
+Admin-only intent planner. It returns allowlisted action plans; the application validates and executes them.
 """
 import asyncio
 import base64
@@ -235,12 +234,17 @@ Use answer for unsupported, ambiguous, or unclear requests. For destructive/sens
 async def plan(prompt, *, context=""):
     """Convert natural language into a strictly allowlisted action plan."""
     raw = await ask(
-        ACTION_SCHEMA_PROMPT + "\\nAdmin request: " + (prompt or "")[:4000],
+        ACTION_SCHEMA_PROMPT + "\nAdmin request: " + (prompt or "")[:4000],
         context=context,
     )
     candidate = raw.strip()
     if candidate.startswith("```"):
-        candidate = candidate.split("\\n", 1)[-1].rsplit("```", 1)[0].strip()
+        lines = candidate.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        candidate = "\n".join(lines).strip()
     try:
         data = json.loads(candidate)
     except (TypeError, ValueError):
