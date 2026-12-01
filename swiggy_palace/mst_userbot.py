@@ -384,7 +384,7 @@ class MstMirrorSession:
     def _safe_text(value):
         text = str(value or "")
         text = re.sub(r"(?i)@mstfoodagent", "support", text)
-        text = re.sub(r"(?i)MST\s+Food\s+Agent", "Food Support", text)
+        text = re.sub(r"(?i)\\bMST(?:\\s+Food)?\\s+Agent(?:\\s+Bot)?\\b", "Food Support", text)
         return text[:3900]
 
     def _touch(self, key):
