@@ -296,9 +296,12 @@ async def plan(prompt, *, context=""):
     if action in ("mute_dialog", "unmute_dialog", "read_messages", "send_message", "auto_reply_enable", "auto_reply_disable"):
         target = str(args.get("target") or "").strip()
         category = str(args.get("category") or "").lower()
-        allowed_categories = ("groups", "channels") if action in ("mute_dialog", "unmute_dialog") else ("users", "groups", "channels")
-        if action in ("auto_reply_enable", "auto_reply_disable") and category != "users":
-            return {"action": "answer", "text": "Auto-reply sirf selected private user chat ke liye enable hoga."}
+        if action in ("auto_reply_enable", "auto_reply_disable"):
+            allowed_categories = ("users", "bots")
+        elif action in ("mute_dialog", "unmute_dialog"):
+            allowed_categories = ("groups", "channels")
+        else:
+            allowed_categories = ("users", "groups", "channels")
         if not target or category not in allowed_categories:
             return {"action": "answer", "text": "Chat/group/channel ka exact naam ya username batao."}
         args["target"] = target[:120]
