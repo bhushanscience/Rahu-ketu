@@ -398,19 +398,62 @@ async def input_text(update, text, db, mst, admin_pending):
         return await update.message.reply_text("✅ Schedule saved.",reply_markup=K([[btn("⬅️ Schedules","schedules")]]))
     if step=="setting_value":
         key=st["key"]
-        limits={"gap_min":(3,30),"gap_max":(3,60),"daily_limit":(1,5000)}
-        if not t.isdigit() or not limits[key][0] <= int(t) <= limits[key][1]:
-            return await update.message.reply_text(f"{limits[key][0]}–{limits[key][1]} ke beech number bhejo.")
-        value=int(t)
-        if key=="gap_min" and value>int(await get(db,"gap_max")):
-            return await update.message.reply_text("Min gap max gap se bada nahi ho sakta.")
-        if key=="gap_max" and value<int(await get(db,"gap_min")):
-            return await update.message.reply_text("Max gap min gap se chhota nahi ho sakta.")
+        limits={"gap_min":(3,30),"gap_max":(3,60),"daily_limit":(1,5000),"reply_delay":(0,30),"reply_hour_limit":(1,60),"takeover_min":(0,1440),"loop_limit":(1,20),"retention_days":(1,365),"state_ttl_min":(1,1440)}
+        if key in limits:
+            lo,hi=limits[key]
+            if not t.isdigit() or not lo<=int(t)<=hi: return await update.message.reply_text(f"{lo}–{hi} ke beech integer bhejo.")
+            value=int(t)
+        elif key in ("quiet_start","quiet_end"):
+            import re
+            if not re.fullmatch(r"(?:[01]\\d|2[0-3]):[0-5]\\d",t): return await update.message.reply_text("HH:MM format bhejo, jaise 22:00.")
+            value=t
+        elif key=="brain":
+            value=t.lower()
+            if value not in ("both_equal","gemini_first","groq_first"): return await update.message.reply_text("both_equal, gemini_first ya groq_first bhejo.")
+        elif key in ("gemini_model","groq_model"):
+            if not 3<=len(t)<=100: return await update.message.reply_text("Model name 3–100 chars.")
+            value=t
+        else: return await update.message.reply_text("Unknown setting.")
+        if key=="gap_min" and value>int(await get(db,"gap_max")): return await update.message.reply_text("Min gap max gap se bada nahi ho sakta.")
+        if key=="gap_max" and value<int(await get(db,"gap_min")): return await update.message.reply_text("Max gap min gap se chhota nahi ho sakta.")
         await put(db,key,value,aid); PENDING.pop(aid,None); admin_pending.pop(aid,None)
         return await update.message.reply_text("✅ Setting saved.",reply_markup=K([[btn("⬅️ Settings","settings")]]))
+    if step=="text_edit":
+        if not 1<=len(t)<=3000: return await update.message.reply_text("Text 1–3000 characters.")
+        await db.execute("INSERT INTO dm_tgai_texts(key,value,updated_by) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET value=$2,updated_by=$3,updated_at=now()",st["key"],t,aid)
+        PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"text_edit",st["key"])
+        return await update.message.reply_text("Text updated.",reply_markup=K([[btn("⬅️ Control Center","control")]]))
+    if step=="menu_rename":
+        if not 1<=len(t)<=40: return await update.message.reply_text("Label 1–40 chars.")
+        if await db.fetchval("SELECT EXISTS(SELECT 1 FROM dm_menu_items WHERE label=$1 AND key<>$2)",t,st["key"]): return await update.message.reply_text("Label already exists.")
+        await db.execute("UPDATE dm_menu_items SET label=$2 WHERE key=$1",st["key"],t)
+        PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"menu_rename",st["key"])
+        return await update.message.reply_text("Menu label updated.",reply_markup=K([[btn("⬅️ Control Center","control")]]))
+    if step=="restore_json":
+        try:
+            payload=json.loads(t)
+            if payload.get("version")!=1 or not isinstance(payload.get("config"),dict): raise ValueError("Invalid backup")
+            for key,value in payload["config"].items():
+                if key in DEFAULTS: await put(db,key,value,aid)
+            for key,value in (payload.get("texts") or {}).items():
+                if key in ("help","welcome","broadcast_footer") and isinstance(value,str):
+                    await db.execute("INSERT INTO dm_tgai_texts(key,value,updated_by) VALUES($1,$2,$3) ON CONFLICT(key) DO UPDATE SET value=$2,updated_by=$3,updated_at=now()",key,value[:3000],aid)
+            PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"restore","settings/texts")
+            return await update.message.reply_text("Backup restored. Orders, payment records and sessions untouched.")
+        except Exception as exc: return await update.message.reply_text("Invalid backup: "+str(exc)[:150])
+    if step=="list_remove":
+        needle=t.lstrip("@").casefold(); changed=False
+        for key in ("protected","blacklist"):
+            vals=await get(db,key); new=[v for v in vals if str(v).lstrip("@").casefold()!=needle]
+            if len(vals)!=len(new): await put(db,key,new,aid); changed=True
+        PENDING.pop(aid,None); admin_pending.pop(aid,None)
+        return await update.message.reply_text("List entry removed." if changed else "Entry not found.")
     if step=="list_add":
-        key=st["key"]; vals=await get(db,key); val=t.lstrip("@")
-        if val and val not in vals: vals.append(val); await put(db,key,vals,aid)
+        key=st["key"]; vals=await get(db,key); val=t.lstrip("@").strip()
+        if not val or len(val)>100: return await update.message.reply_text("Valid username ya numeric ID bhejo.")
+        if not any(str(v).casefold()==val.casefold() for v in vals):
+            if len(vals)>=500: return await update.message.reply_text("List limit 500 entries.")
+            vals.append(val); await put(db,key,vals,aid)
         PENDING.pop(aid,None); admin_pending.pop(aid,None)
         return await update.message.reply_text("✅ List updated.",reply_markup=K([[btn("⬅️ Control Center","control")]]))
     return await update.message.reply_text("TG AI Control input expired. Panel se dobara shuru karo.")
