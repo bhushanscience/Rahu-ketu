@@ -142,8 +142,8 @@ def spawn(coro):
 
 
 def customer_name(o):
-    name = o["customer_name"] if "customer_name" in o else None
-    username = o["customer_username"] if "customer_username" in o else None
+    name = o["customer_name"]
+    username = o["customer_username"]
     return str(name or ("@" + username if username else "Name not provided"))[:80]
 
 
@@ -1474,11 +1474,11 @@ async def panel_cb(q, ctx, p):
         return await q.message.reply_text(f"🔁 Order #{oid} MST retry queue me daal diya.")
     if act == "list":
         sts = ["awaiting_payment", "processing"] if p[2] == "awaiting_payment" else [p[2]]
-        rows = await db.fetch("SELECT id,user_id,priority FROM dm_orders WHERE status=ANY($1) ORDER BY priority DESC, id DESC LIMIT 20", sts)
+        rows = await db.fetch("SELECT o.id,o.user_id,o.priority,COALESCE(o.customer_name,o.customer_username,u.name,'Name not provided') AS customer_name FROM dm_orders o LEFT JOIN dm_users u ON u.id=o.user_id WHERE o.status=ANY($1) ORDER BY o.priority DESC,o.id DESC LIMIT 20", sts)
         if not rows:
             return await q.message.reply_text("Khali hai.")
         return await q.message.reply_text("Order chuno:", reply_markup=Mk(
-            [[Btn(f"#{r['id']} · {r['user_id']} · ⭐{r['priority']}", callback_data=f"p:open:{r['id']}")] for r in rows]))
+            [[Btn(f"#{r['id']} · {r['customer_name'][:20]} · ⭐{r['priority']}", callback_data=f"p:open:{r['id']}")] for r in rows]))
     if act == "open":
         o = await order(int(p[2]))
         if not o:
