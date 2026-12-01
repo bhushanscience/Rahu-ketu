@@ -71,7 +71,7 @@ def configured():
     return bool(
         os.environ.get("GEMINI_API_KEY", "").strip()
         or os.environ.get("GROQ_API_KEY", "").strip()
-        or os.environ.get("REFUSELESS_API_KEY", "").strip()
+        or (os.environ.get("REFUSELESS_API_KEY") or os.environ.get("refuseless_api_key") or "").strip()
     )
 
 
