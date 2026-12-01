@@ -1255,6 +1255,12 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             st["busy"] = False
             log.exception("Customer services menu photo relay failed")
             await m.reply_text("⚠️ Photo forward nahi ho payi. Dobara try karein.")
+    elif not await is_admin(uid):
+        expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND payment_qr_requested_at IS NOT NULL AND payment_deadline_at < now() ORDER BY id DESC LIMIT 1", uid)
+        if expired:
+            proof_id = await db.fetchval("INSERT INTO dm_late_payment_proofs(order_id,user_id,file_id) VALUES($1,$2,$3) RETURNING id", expired["id"], uid, m.photo[-1].file_id)
+            await notify_admins(ctx.bot, "Late payment proof submitted for Order #{} | Proof #{}. Verify payment manually.".format(expired["id"], proof_id), Mk([[Btn("Verify proof", callback_data="a:latepay:{}:verify".format(proof_id)), Btn("Reject proof", callback_data="a:latepay:{}:reject".format(proof_id))]]))
+            await m.reply_text("Order #{}: late payment proof admin ko bhej diya hai. Dobara payment mat karein.".format(expired["id"]))
 
 
 
