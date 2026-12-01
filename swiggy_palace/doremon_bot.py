@@ -207,7 +207,8 @@ async def menu_keyboard():
     grouped = {}
     for row in rows:
         grouped.setdefault(int(row["row_no"]), []).append(row["label"])
-    return ReplyKeyboardMarkup([grouped[k] for k in sorted(grouped)], resize_keyboard=True, is_persistent=True)
+    keyboard = [grouped[k] for k in sorted(grouped)] or [["🟢 🛒 New Order", "🔴 ❌ Cancel"]]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
 
 
 async def notify_admins(bot, text, kb=None):
@@ -556,12 +557,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await central_command(update, type("Ctx", (), {"args": ["bots"]})())
         if low.startswith("mute ") or low.startswith("unmute "):
             return await zoner_handle(update, t)
-    menu_key = await db.fetchval("SELECT key FROM dm_menu_items WHERE label=$1 AND enabled=TRUE", t)
-    act = menu_key or ACTION.get(t)
-    if act:
-        return await menu_action(update, ctx, act)
     if uid in ADMIN_PENDING:
         return await admin_input(update, ctx, ADMIN_PENDING.pop(uid), t)
+    menu_key = await db.fetchval("SELECT key FROM dm_menu_items WHERE label=$1 AND enabled=TRUE", t)
+    if menu_key:
+        return await menu_action(update, ctx, menu_key)
     if uid in STATE:
         return await user_input(update, ctx, uid, t)
     if await is_admin(uid):
@@ -702,6 +702,9 @@ async def admin_input(update, ctx, pend, t):
     if kind == "menu_label":
         if not 1 <= len(t) <= 40:
             return await m.reply_text("Label 1–40 characters ka hona chahiye.")
+        duplicate = await db.fetchval("SELECT EXISTS(SELECT 1 FROM dm_menu_items WHERE label=$1 AND key<>$2)", t, pend[1])
+        if duplicate:
+            return await m.reply_text("Ye label pehle se use ho raha hai. Dusra naam bhejo.")
         await db.execute("UPDATE dm_menu_items SET label=$2 WHERE key=$1", pend[1], t)
         return await m.reply_text("✅ Menu label update ho gaya.", reply_markup=await menu_keyboard())
     if kind == "treply":
@@ -1055,6 +1058,8 @@ async def panel_cb(q, ctx, p):
         buttons.append([Btn("⬅️ Back", callback_data="p:back")])
         return await q.message.reply_text("🧩 MENU EDITOR\n━━━━━━━━━━━━━━━━\nGreen = visible · Grey = hidden\nTap button to show/hide; Rename to edit label.", reply_markup=Mk(buttons))
     if act == "menutoggle":
+        if p[2] == "admin":
+            return await q.message.reply_text("Admin Panel button ko hide nahi kiya ja sakta.")
         await db.execute("UPDATE dm_menu_items SET enabled=NOT enabled WHERE key=$1", p[2])
         return await q.message.reply_text("✅ Menu visibility updated.", reply_markup=Mk([[Btn("🔄 Refresh editor", callback_data="p:menulist")], [Btn("⬅️ Back", callback_data="p:back")]]))
     if act == "menurename":
