@@ -388,13 +388,17 @@ class MstMirrorSession:
         text = re.sub(r"(?i)\\bMST(?:\\s+Food)?\\s+Agent(?:\\s+Bot)?\\b", "Food Support", text)
         return text[:3900]
 
-    def _touch(self, key):
+    def _pause_timer(self):
         if self.timer:
             self.timer.cancel()
+            self.timer = None
+
+    def _touch(self, key):
+        self._pause_timer()
         loop = asyncio.get_running_loop()
         self.timer = loop.call_later(
             _MIRROR_IDLE_SECONDS,
-            lambda: asyncio.create_task(mirror_close(key))
+            lambda: asyncio.create_task(_idle_close(key))
         )
 
     async def _collect(self, timeout=10):
@@ -502,6 +506,13 @@ class MstMirrorSession:
             return await self._collect(timeout=10)
 
 
+async def _idle_close(user_key):
+    try:
+        await mirror_close(user_key)
+    except Exception:
+        logging.getLogger(__name__).exception("MST mirror idle cleanup failed; session remains quarantined")
+
+
 async def mirror_start(user_key):
     await init()
     key = str(user_key)
@@ -527,27 +538,33 @@ async def mirror_send(user_key, text):
     session = _MIRROR_ACTIVE.get(str(user_key))
     if not session:
         raise MstError("Support menu session expire ho gaya; menu dobara open karein")
-    result = await session.send_text(text)
-    session._touch(str(user_key))
-    return result
+    session._pause_timer()
+    try:
+        return await session.send_text(text)
+    finally:
+        session._touch(str(user_key))
 
 
 async def mirror_send_media(user_key, data, caption="", filename="upload.jpg"):
     session = _MIRROR_ACTIVE.get(str(user_key))
     if not session:
         raise MstError("Support menu session expire ho gaya; menu dobara open karein")
-    result = await session.send_media(data, caption, filename)
-    session._touch(str(user_key))
-    return result
+    session._pause_timer()
+    try:
+        return await session.send_media(data, caption, filename)
+    finally:
+        session._touch(str(user_key))
 
 
 async def mirror_click(user_key, message_id, row, col):
     session = _MIRROR_ACTIVE.get(str(user_key))
     if not session:
         raise MstError("Support menu session expire ho gaya; menu dobara open karein")
-    result = await session.click(message_id, row, col)
-    session._touch(str(user_key))
-    return result
+    session._pause_timer()
+    try:
+        return await session.click(message_id, row, col)
+    finally:
+        session._touch(str(user_key))
 
 
 async def mirror_close(user_key):
@@ -717,6 +734,8 @@ async def userbot_status():
         "configured_sessions": len(SESSION_STRINGS),
         "idle_sessions": _pool.qsize() if _pool is not None else 0,
         "active_orders": len(_active),
+        "active_mirror_sessions": len(_MIRROR_ACTIVE),
+        "quarantined_mirror_sessions": len(_MIRROR_QUARANTINED),
         "active_order_keys": [str(key) for key in list(_active.keys())[:15]],
         "parallel_order_capacity": min(MAX_PARALLEL_ORDER_TARGET, len(SESSION_STRINGS)),
         "queue_wait_seconds": MST_QUEUE_WAIT_SECONDS,
