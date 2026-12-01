@@ -314,6 +314,7 @@ async def menu_action(update, ctx, act):
             "If this happens, contact our support team. We will review your concern and guide you "
             "through the available options.\n\n"
             "❤️ We value every customer and want you to keep enjoying our service.\n"
+            "Need help? Contact us: @Swagger_swiggy_bot\n"
             "Thank you for choosing SWIGGY PALACE!"
         )
         return await m.reply_text((help_text + customer_guidance)[:4000])
