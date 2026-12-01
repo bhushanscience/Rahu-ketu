@@ -159,8 +159,9 @@ async def run_broadcast(q,db,mst,aid,bid):
             await db.execute("UPDATE dm_tgai_broadcast_items SET status='sent',message_id=$3,sent_at=now() WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],int(mid))
         except Exception as exc:
             # A network timeout can happen after Telegram accepted the send.
-            # Keep it out of automatic retry until an admin reviews the uncertain result.
-            await db.execute("UPDATE dm_tgai_broadcast_items SET status='uncertain',error=$3 WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],str(exc)[:300])
+            # Permission blocks are definite failures; ambiguous network errors are not retried.
+            status = "failed" if isinstance(exc, PermissionError) else "uncertain"
+            await db.execute("UPDATE dm_tgai_broadcast_items SET status=$3,error=$4 WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],status,str(exc)[:300])
         counts=await db.fetchrow("SELECT COUNT(*) FILTER(WHERE status='sent') sent,COUNT(*) FILTER(WHERE status='failed') failed FROM dm_tgai_broadcast_items WHERE broadcast_id=$1",bid)
         await db.execute("UPDATE dm_tgai_broadcasts SET sent_count=$2,failed_count=$3 WHERE id=$1",bid,int(counts["sent"]),int(counts["failed"]))
         await asyncio.sleep(random.uniform(lo,hi))
