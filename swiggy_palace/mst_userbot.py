@@ -579,12 +579,19 @@ async def mirror_close(user_key):
         if session.timer:
             session.timer.cancel()
         try:
-            # Only return a shared client to the pool after the provider confirms
-            # the cancellation command was accepted by Telegram.
             await session.c.send_message(MST_BOT, "/cancel")
+            cleanup_updates = await session._collect(timeout=6)
+            cleanup_text = " ".join((x.get("text") or "") for x in cleanup_updates).casefold()
+            confirmed = any(token in cleanup_text for token in (
+                "session closed", "session cancelled", "session canceled",
+                "request cancelled", "request canceled", "main menu",
+                "start again", "cancelled successfully", "canceled successfully",
+            ))
+            if not confirmed:
+                raise MstError("Provider did not confirm session cleanup")
         except Exception as exc:
             _MIRROR_QUARANTINED.append(session.c)
-            raise MstError("Provider session cleanup failed; client quarantined and will not be reused") from exc
+            raise MstError("Provider session cleanup unconfirmed; client quarantined and will not be reused") from exc
         if _pool is not None:
             _pool.put_nowait(session.c)
     return True
