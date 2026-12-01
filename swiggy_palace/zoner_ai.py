@@ -5,6 +5,7 @@ it has no tools for order, payment, database, account, or deployment actions.
 """
 import asyncio
 import base64
+import json
 import os
 import random
 
@@ -19,10 +20,7 @@ SYSTEM_INSTRUCTION = (
     "You are ZoNer AI, an administrative assistant for the Doremon/Rahu Ketu "
     "order-management system. Understand Hindi, Hinglish and English. Reply in clear Hinglish written in Latin/Roman script by default; use Devanagari only if explicitly requested. Use only "
     "the operational context supplied in this request; if data is absent, say "
-    "you cannot verify it. You may explain, summarize, diagnose, and suggest "
-    "next steps. You are NOT connected to action tools and must never claim to "
-    "have changed settings, accepted/cancelled orders, verified payments, "
-    "modified a database, restarted a service, or deployed code. Never ask for "
+    "you cannot verify it. You can classify admin requests into the documented action plan schema when asked. You do not execute actions yourself and must never claim an action has completed. Never ask for "
     "API keys, Telegram session strings, passwords, payment PINs, or other "
     "secrets. Payments, order cancellation, destructive database actions, "
     "credential changes, and production deployments require explicit admin "
@@ -215,3 +213,65 @@ async def ask(prompt="", *, context="", audio=None, mime_type="audio/ogg"):
     if not failures:
         raise ZonerAIError("AI keys configure nahi hain. Render me GEMINI_API_KEY aur/or GROQ_API_KEY add karo.")
     raise ZonerAIError("Dono AI providers se response nahi mila. " + " | ".join(failures))
+
+
+ACTION_SCHEMA_PROMPT = """
+You are the intent parser for a Telegram management agent. Return ONLY one valid JSON object.
+Never invent IDs or targets. Use only these action values:
+answer, list_orders, order_status, telegram_dialogs, mute_dialog, unmute_dialog, accept_order, reject_order.
+Shape:
+{"action":"answer","text":"short Hinglish reply"}
+{"action":"list_orders","args":{"status":"all|new|processing|awaiting_payment|active|completed|rejected"}}
+{"action":"order_status","args":{"order_id":123}}
+{"action":"telegram_dialogs","args":{"category":"all|groups|channels|bots"}}
+{"action":"mute_dialog","args":{"target":"exact title, username or numeric ID","category":"groups|channels"}}
+{"action":"unmute_dialog","args":{"target":"exact title, username or numeric ID","category":"groups|channels"}}
+{"action":"accept_order","args":{"order_id":123}}
+{"action":"reject_order","args":{"order_id":123,"reason":"optional short reason"}}
+Use answer for unsupported, ambiguous, or unclear requests. For destructive/sensitive requests still return the requested action; the application will ask for confirmation. Never output markdown fences or extra text.
+"""
+
+
+async def plan(prompt, *, context=""):
+    """Convert natural language into a strictly allowlisted action plan."""
+    raw = await ask(
+        ACTION_SCHEMA_PROMPT + "\\nAdmin request: " + (prompt or "")[:4000],
+        context=context,
+    )
+    candidate = raw.strip()
+    if candidate.startswith("```"):
+        candidate = candidate.split("\\n", 1)[-1].rsplit("```", 1)[0].strip()
+    try:
+        data = json.loads(candidate)
+    except (TypeError, ValueError):
+        return {"action": "answer", "text": raw[:1800]}
+    if not isinstance(data, dict):
+        return {"action": "answer", "text": raw[:1800]}
+    action = data.get("action")
+    allowed = {
+        "answer", "list_orders", "order_status", "telegram_dialogs",
+        "mute_dialog", "unmute_dialog", "accept_order", "reject_order",
+    }
+    if action not in allowed:
+        return {"action": "answer", "text": "Is request ke liye supported action nahi mila."}
+    args = data.get("args") or {}
+    if not isinstance(args, dict):
+        args = {}
+    if action in ("order_status", "accept_order", "reject_order"):
+        try:
+            args["order_id"] = int(args.get("order_id"))
+            if args["order_id"] <= 0:
+                raise ValueError()
+        except (TypeError, ValueError):
+            return {"action": "answer", "text": "Order ID clear nahi hai. Order number batao."}
+    if action in ("mute_dialog", "unmute_dialog"):
+        target = str(args.get("target") or "").strip()
+        category = str(args.get("category") or "").lower()
+        if not target or category not in ("groups", "channels"):
+            return {"action": "answer", "text": "Group/channel ka exact naam ya username batao."}
+        args["target"] = target[:120]
+    if action == "telegram_dialogs" and args.get("category", "all") not in ("all", "groups", "channels", "bots"):
+        args["category"] = "all"
+    if action == "list_orders" and args.get("status", "all") not in ("all", "new", "processing", "awaiting_payment", "active", "completed", "rejected"):
+        args["status"] = "all"
+    return {"action": action, "args": args, "text": str(data.get("text") or "")[:1800]}
