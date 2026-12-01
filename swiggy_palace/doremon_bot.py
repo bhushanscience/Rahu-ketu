@@ -541,7 +541,7 @@ async def zoner_execute_confirmed(bot, admin_id, action, args):
             return "Order status badal chuka hai; refresh karke dobara check karo."
         await event(oid, f"Accepted by ZoNer AI admin {admin_id}")
         spawn(run_accept(bot, oid))
-        return f"✅ Order #{oid} accept ho gaya. MST workflow direct start kar diya hai; QR result aane par update milega."
+        return f"✅ Order #{oid} accept ho gaya. Payment details ready hone par customer ko bhej di jayengi."
     if action == "reject_order":
         if o["status"] in ("completed", "rejected"):
             return f"Order #{oid} already {o['status']} hai."
@@ -596,7 +596,7 @@ async def zoner_handle(update: Update, prompt: str):
                 return await m.reply_text(f"Order #{args['order_id']} new status mein nahi hai.")
             if o["quote_state"] in ("quoted", "negotiating"):
                 return await m.reply_text("Pehle Palace charge negotiation complete karo.")
-            desc = f"Order #{o['id']} accept karke MST workflow start karna hai?"
+            desc = f"Order #{o['id']} accept karna hai?"
         elif action == "reject_order":
             o = await order(args["order_id"])
             if not o or o["status"] in ("completed", "rejected"):
@@ -802,7 +802,7 @@ async def user_input(update, ctx, uid, t):
                 o = await order(o["id"])
                 await notify_admins(ctx.bot, "🤖 AUTO-ACCEPTED ORDER\\n" + card(o), admin_kb(o))
                 return await m.reply_text(
-                    f"✅ Order #{o['id']} automatically receive aur accept ho gaya. MST processing start ho gayi hai.",
+                    f"✅ Order #{o['id']} receive aur accept ho gaya. Payment details yahin share ki jayengi.",
                     reply_markup=await menu_keyboard(),
                 )
         await notify_admins(ctx.bot, card(o), admin_kb(o))
@@ -1086,7 +1086,7 @@ async def run_accept(bot, oid):
         await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1 AND status='processing'", oid)
         await event(oid, f"MST direct dispatch failed ({type(e).__name__})")
         try:
-            await bot.send_message(o["user_id"], f"⚠️ Order #{oid}: MST processing start nahi ho payi. Admin ko alert kar diya gaya hai; payment mat karein.")
+            await bot.send_message(o["user_id"], f"⚠️ Order #{oid} abhi start nahi ho paya. Please Support se contact karein. Payment na karein jab tak nayi payment details na milen.")
         except Exception:
             log.warning("Could not notify customer about MST failure for order %s", oid)
         await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) MST direct dispatch failed: {type(e).__name__}: {str(e)[:500]}")
@@ -1181,13 +1181,16 @@ async def user_cb(q, ctx, p):
         o = await order(oid)
         if not o or o["user_id"] != uid:
             return await q.message.reply_text("Order nahi mila.")
-        rows = await db.fetch("SELECT ts,text FROM dm_events WHERE order_id=$1 ORDER BY id DESC LIMIT 12", oid)
-        history = "\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(rows)) or "Abhi koi update nahi hai."
+        rows = await db.fetch("SELECT ts,text FROM dm_events WHERE order_id=$1 ORDER BY id DESC LIMIT 30", oid)
+        # Customer order history must contain only public milestones, never internal provider/session details.
+        internal_terms = ("mst", "userbot", "dispatch", "queue", "session", "worker", "orphaned")
+        public_rows = [r for r in rows if not any(term in str(r["text"]).casefold() for term in internal_terms)]
+        history = "\n".join(f"• {when(r['ts'])} — {r['text']}" for r in public_rows[-12:]) or "Abhi koi update nahi hai."
         extra = f"\n📍 Tracking: {o['track']}" if o["track"] else ""
         cart = f"\n🛒 Cart link: {o['cart_link']}" if o["cart_link"] else ""
         address = f"\n📍 Address link: {o['addr_link']}" if o["addr_link"] else ""
         return await q.message.reply_text(
-            f"📦 ORDER #{oid}\n👤 Customer: {customer_name(o)}\n📌 Status: {STATUS.get(o['status'], o['status'])}\n"
+            f"📦 ORDER #{oid}\n📌 Status: {STATUS.get(o['status'], o['status'])}\n"
             f"🔢 Quantity: {o['qty']}\n💰 Swiggy amount: ₹{num(o['price'])}\n💝 Palace charge: ₹{num(o['charge'])}"
             f"{extra}{cart}{address}\n\n📜 ORDER UPDATES\n{history}",
             reply_markup=Mk([[Btn("🔄 Refresh", callback_data=f"u:detail:{oid}")]]),
@@ -1241,7 +1244,7 @@ async def user_cb(q, ctx, p):
             log.exception("New QR generation failed for order %s",oid)
             await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
             return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
-        await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ Payment 2 minutes ke andar complete karein.", reply_markup=pay_kb(oid))
+        await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Updated payment QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ Payment 2 minutes ke andar complete karein.", reply_markup=pay_kb(oid))
         await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
         spawn(qr_expiry_watch(bot, oid))
 
