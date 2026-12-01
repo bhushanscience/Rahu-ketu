@@ -160,7 +160,8 @@ class MstSession:
         order_id = re.search(r"Order ID:\s*(\d+)", t)
         upi = re.search(r"upi://pay\?[^\s]+", t.replace("\n", ""))
         amount = re.search(r"Amount:\s*[₹Rs.\s]*([\d.,]+)", t)
-        self.qr_msg_id = m.id
+        if m.photo:
+            self.qr_msg_id = m.id
         return {
             "amount": amount.group(1) if amount else None,
             "bill_text": bill_text,
