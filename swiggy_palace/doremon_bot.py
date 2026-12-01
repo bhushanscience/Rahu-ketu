@@ -1272,7 +1272,7 @@ async def panel_cb(q, ctx, p):
         summary = {r["status"]: int(r["n"]) for r in counts}
         text = (
             "🧠 MST AI MANAGER\n━━━━━━━━━━━━━━━━\n"
-            f"AI providers: Gemini {'ON' if providers['gemini'] else 'OFF'} · Groq {'ON' if providers['groq'] else 'OFF'}\n"
+            f"AI providers: Gemini {'ON' if providers['gemini'] else 'OFF'} · Groq {'ON' if providers['groq'] else 'OFF'} · Refuseless {'ON' if providers['refuseless'] else 'OFF'}\n"
             f"Telegram sessions configured: {status.get('configured_sessions', 0)}\n"
             f"Idle sessions: {status.get('idle_sessions', 0)} · Active orders: {status.get('active_orders', 0)}\n"
             f"Parallel account capacity: {status.get('parallel_order_capacity', 0)}/15 · Queue wait: {int(status.get('queue_wait_seconds', 900)) // 60} min\n"
