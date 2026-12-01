@@ -513,7 +513,7 @@ async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    if uid not in ADMIN_IDS:
+    if not await is_admin(uid):
         return
     if uid in ADMIN_PENDING or uid in STATE:
         return await update.message.reply_text(
@@ -604,7 +604,7 @@ async def user_input(update, ctx, uid, t):
                               uid, st["cart"], st["addr"], int(t))
         await event(o["id"], "Order bana")
         await notify_admins(ctx.bot, card(o), admin_kb(o))
-        return await m.reply_text(f"✅ Order #{o['id']} mil gaya. Admin ke accept karne ka wait karo.", reply_markup=KB)
+        return await m.reply_text(f"✅ Order #{o['id']} mil gaya. Admin ke accept karne ka wait karo.", reply_markup=await menu_keyboard())
     if s == "offer":
         o = await order(st["oid"])
         try:
@@ -997,7 +997,7 @@ async def central_menu_text(kind="groups"):
 
 
 async def central_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id not in ADMIN_IDS:
+    if not await is_admin(update.effective_user.id):
         return await update.message.reply_text("Sirf admin ke liye.")
     command_name = (update.message.text or "").split()[0].split("@")[0].lstrip("/").lower()
     kind = ctx.args[0].lower() if ctx.args else (command_name if command_name in ("groups", "channels", "bots") else "all")
@@ -1047,6 +1047,8 @@ async def panel_cb(q, ctx, p):
             return await q.message.reply_text("Ye option sirf owner ke liye hai.")
         ADMIN_PENDING[aid] = (act,)
         return await q.message.reply_text("Telegram user ki numeric ID bhejo:")
+    if act in ("menulist", "menutoggle", "menurename") and not await is_owner(aid):
+        return await q.message.reply_text("Menu editor sirf owner manage kar sakta hai.")
     if act == "menulist":
         rows = await db.fetch("SELECT key,label,enabled FROM dm_menu_items ORDER BY row_no,position")
         buttons = [[Btn(("🟢 " if r["enabled"] else "⚫ ") + r["label"][:28], callback_data="p:menutoggle:" + r["key"]), Btn("✏️ Rename", callback_data="p:menurename:" + r["key"])] for r in rows]
@@ -1183,7 +1185,7 @@ async def panel_cb(q, ctx, p):
 
 
 async def cmd_order(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id not in ADMIN_IDS or not ctx.args or not ctx.args[0].isdigit():
+    if not await is_admin(update.effective_user.id) or not ctx.args or not ctx.args[0].isdigit():
         return
     o = await order(int(ctx.args[0]))
     if o:
