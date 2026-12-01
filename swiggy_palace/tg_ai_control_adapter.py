@@ -103,6 +103,33 @@ async def dialogs(mst):
     d=await mst.central_snapshot(limit=100)
     return d if isinstance(d,dict) else {}
 
+async def run_broadcast(q,db,mst,aid,bid):
+    row=await db.fetchrow("SELECT * FROM dm_tgai_broadcasts WHERE id=$1",bid)
+    if not row: return await q.message.reply_text("Broadcast record missing.")
+    await db.execute("UPDATE dm_tgai_broadcasts SET status='running',finished_at=NULL WHERE id=$1",bid)
+    lo=max(3,min(30,int(await get(db,"gap_min")))); hi=max(lo,min(60,int(await get(db,"gap_max"))))
+    items=await db.fetch("SELECT * FROM dm_tgai_broadcast_items WHERE broadcast_id=$1 AND status='pending' ORDER BY id",bid)
+    for item in items:
+        state=await db.fetchval("SELECT status FROM dm_tgai_broadcasts WHERE id=$1",bid)
+        if state!='running' or await is_paused(db): break
+        try:
+            if await blocked(db,item["peer_id"],item["target_name"]): raise PermissionError("protected/blacklisted")
+            mid=await mst.send_dialog_message(item["peer_id"],row["message"].replace("{name}",item["target_name"]))
+            await db.execute("UPDATE dm_tgai_broadcast_items SET status='sent',message_id=$3,sent_at=now() WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],int(mid))
+        except Exception as exc:
+            await db.execute("UPDATE dm_tgai_broadcast_items SET status='failed',error=$3 WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],str(exc)[:300])
+        counts=await db.fetchrow("SELECT COUNT(*) FILTER(WHERE status='sent') sent,COUNT(*) FILTER(WHERE status='failed') failed FROM dm_tgai_broadcast_items WHERE broadcast_id=$1",bid)
+        await db.execute("UPDATE dm_tgai_broadcasts SET sent_count=$2,failed_count=$3 WHERE id=$1",bid,int(counts["sent"]),int(counts["failed"]))
+        await asyncio.sleep(random.uniform(lo,hi))
+    state=await db.fetchval("SELECT status FROM dm_tgai_broadcasts WHERE id=$1",bid)
+    pending=await db.fetchval("SELECT COUNT(*) FROM dm_tgai_broadcast_items WHERE broadcast_id=$1 AND status='pending'",bid)
+    if state=='running':
+        state='done' if not pending else 'paused'
+        await db.execute("UPDATE dm_tgai_broadcasts SET status=$2,finished_at=CASE WHEN $2='done' THEN now() ELSE NULL END WHERE id=$1",bid,state)
+    counts=await db.fetchrow("SELECT sent_count,failed_count FROM dm_tgai_broadcasts WHERE id=$1",bid)
+    kb=K([[btn("▶️ Resume",f"bc_resume:{bid}") if state=='paused' else btn("📊 Status","status"),btn("⏸ Pause",f"bc_pause:{bid}")],
+          [btn("⏹ Stop",f"bc_stop:{bid}"),btn("↩️ Undo sent",f"bc_undo:{bid}")],[btn("⬅️ Back","home")]])
+    return await q.message.reply_text(f"Broadcast #{bid}: {state} | sent {counts['sent_count']} | failed {counts['failed_count']} | pending {pending}",reply_markup=kb)
 async def callback(q, ctx, p, db, mst, admin_pending):
     aid=q.from_user.id
     act=p[0] if p else "home"
@@ -283,24 +310,33 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         if st.get("step")!="bc_confirm": return await q.message.reply_text("Preview expire. Dobara start karo.")
         if await is_paused(db): return await q.message.reply_text("Global pause enabled.")
         targets=st["targets"]; msg=st["message"]
-        today_sent = await db.fetchval("SELECT COALESCE(SUM(sent_count),0) FROM dm_tgai_broadcasts WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date")
-        if int(today_sent or 0) + len(targets) > int(await get(db,"daily_limit")):
-            return await q.message.reply_text(f"Daily broadcast limit {await get(db,'daily_limit')} hai; aaj already {today_sent} sent.")
-        if len(targets)>20: return await q.message.reply_text("Recipient cap 20 hai.")
+        today_sent=await db.fetchval("SELECT COALESCE(SUM(sent_count),0) FROM dm_tgai_broadcasts WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date")
+        if int(today_sent or 0)+len(targets)>int(await get(db,"daily_limit")): return await q.message.reply_text("Daily broadcast limit reached.")
         bid=await db.fetchval("INSERT INTO dm_tgai_broadcasts(admin_id,message,targets,status) VALUES($1,$2,$3::jsonb,'running') RETURNING id",aid,msg,json.dumps(targets))
-        PENDING.pop(aid,None); admin_pending.pop(aid,None); sent=failed=0
-        gap_min=max(3,min(30,int(await get(db,"gap_min")))); gap_max=max(gap_min,min(60,int(await get(db,"gap_max"))))
         for x in targets:
-            if await is_paused(db): break
+            await db.execute("INSERT INTO dm_tgai_broadcast_items(broadcast_id,peer_id,target_name) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",bid,x["id"],x["name"])
+        PENDING.pop(aid,None); admin_pending.pop(aid,None)
+        return await run_broadcast(q,db,mst,aid,bid)
+    if act in ("bc_pause","bc_resume","bc_stop","bc_undo"):
+        bid=int(p[1])
+        if act=="bc_pause":
+            await db.execute("UPDATE dm_tgai_broadcasts SET status='paused' WHERE id=$1 AND status='running'",bid)
+            return await q.message.reply_text("Broadcast paused.")
+        if act=="bc_stop":
+            await db.execute("UPDATE dm_tgai_broadcasts SET status='stopped',finished_at=now() WHERE id=$1 AND status IN ('running','paused')",bid)
+            return await q.message.reply_text("Broadcast stopped.")
+        if act=="bc_resume":
+            await db.execute("UPDATE dm_tgai_broadcasts SET status='running',finished_at=NULL WHERE id=$1 AND status='paused'",bid)
+            return await run_broadcast(q,db,mst,aid,bid)
+        rows=await db.fetch("SELECT peer_id,message_id FROM dm_tgai_broadcast_items WHERE broadcast_id=$1 AND status='sent' AND message_id IS NOT NULL",bid)
+        deleted=0
+        for row in rows:
             try:
-                if await blocked(db,x["id"],x["name"],x.get("username","")): failed+=1
-                else: await mst.send_dialog_message(int(x["id"]),msg.replace("{name}",x["name"])); sent+=1
-            except Exception: failed+=1
-            await asyncio.sleep(random.uniform(gap_min,gap_max))
-        status="paused" if await is_paused(db) else "done"
-        await db.execute("UPDATE dm_tgai_broadcasts SET status=$2,sent_count=$3,failed_count=$4,finished_at=now() WHERE id=$1",bid,status,sent,failed)
-        await log(db,aid,"broadcast_complete",f"#{bid}: sent={sent},failed={failed}")
-        return await q.message.reply_text(f"📢 Broadcast #{bid}: sent {sent}, failed {failed}.",reply_markup=K([[btn("⬅️ Back","home")]]))
+                deleted+=await mst.delete_dialog_message_ids(row["peer_id"],[row["message_id"]])
+                await db.execute("UPDATE dm_tgai_broadcast_items SET status='undone' WHERE broadcast_id=$1 AND peer_id=$2",bid,row["peer_id"])
+            except Exception as exc: await log(db,aid,"broadcast_undo_error",str(exc)[:200])
+        await log(db,aid,"broadcast_undo",str(bid)+": "+str(deleted))
+        return await q.message.reply_text("Undo: "+str(deleted)+" sent messages deleted.")
     return await q.message.reply_text("Unknown TG AI Control action.",reply_markup=K([[btn("⬅️ Back","home")]]))
 
 async def input_text(update, text, db, mst, admin_pending):
