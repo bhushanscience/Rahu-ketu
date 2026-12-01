@@ -32,3 +32,26 @@ async def test_schema_and_constraints():
         await conn.execute("DELETE FROM users WHERE id=$1",user)
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_tatkal_queue_order_history_and_rider_schema():
+    conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+    uid = 9911223388
+    try:
+        await conn.execute((ROOT/"schema.sql").read_text())
+        session_order = await conn.fetchval("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type) VALUES($1,'Queue Test','session','service_session') RETURNING id", uid)
+        food_order = await conn.fetchval("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type) VALUES($1,'Queue Test','new','food_order') RETURNING id", uid)
+        await conn.execute("INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status) VALUES($1,$2,'Queue Test','active')", uid, session_order)
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await conn.execute("INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status) VALUES($1,$2,'Second Customer','active')", uid+1, session_order)
+        await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'customer','text','test interaction')", session_order, uid)
+        await conn.execute("INSERT INTO dm_order_rider_history(order_id,rider_number,tracking_url,updated_by) VALUES($1,'RIDER-TEST','https://example.com/track',$2)", food_order, uid)
+        history_count = await conn.fetchval("SELECT COUNT(*) FROM dm_order_interactions i JOIN dm_orders o ON o.id=i.order_id WHERE i.user_id=$1 AND o.interaction_type='service_session'", uid)
+        assert history_count == 1
+        my_orders_count = await conn.fetchval("SELECT COUNT(*) FROM dm_orders WHERE user_id=$1 AND interaction_type='food_order'", uid)
+        assert my_orders_count == 1
+    finally:
+        await conn.execute("DELETE FROM dm_mirror_queue WHERE user_id IN ($1,$2)", uid, uid+1)
+        await conn.execute("DELETE FROM dm_orders WHERE user_id IN ($1,$2)", uid, uid+1)
+        await conn.close()
