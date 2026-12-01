@@ -48,6 +48,9 @@ async def init(db):
       CREATE TABLE IF NOT EXISTS dm_tgai_backups(
         id BIGSERIAL PRIMARY KEY, admin_id BIGINT NOT NULL, payload JSONB NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+      CREATE TABLE IF NOT EXISTS dm_tgai_config_history(
+        id BIGSERIAL PRIMARY KEY, key TEXT NOT NULL, old_value JSONB, new_value JSONB NOT NULL,
+        updated_by BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
       ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS last_reply_at TIMESTAMPTZ;
       ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS takeover_until TIMESTAMPTZ;
       ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS last_bot_message_id BIGINT NOT NULL DEFAULT 0;
@@ -70,6 +73,9 @@ async def get(db, key):
     return json.loads(v) if isinstance(v, str) else v
 
 async def put(db, key, value, aid):
+    old_value=await db.fetchval("SELECT value FROM dm_tgai_config WHERE key=$1",key)
+    old_json=json.dumps(old_value) if old_value is not None and not isinstance(old_value,str) else old_value
+    await db.execute("INSERT INTO dm_tgai_config_history(key,old_value,new_value,updated_by) VALUES($1,$2::jsonb,$3::jsonb,$4)",key,old_json,json.dumps(value),aid)
     await db.execute("""INSERT INTO dm_tgai_config(key,value,updated_by,updated_at)
       VALUES($1,$2::jsonb,$3,now()) ON CONFLICT(key) DO UPDATE SET
       value=EXCLUDED.value,updated_by=EXCLUDED.updated_by,updated_at=now()""",
