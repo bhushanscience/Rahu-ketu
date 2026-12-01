@@ -364,13 +364,15 @@ async def mirror_queue_start(bot, uid):
     except Exception as exc:
         STATE.pop(uid, None)
         await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
         log.exception("Tatkal MST queue activation failed for %s", uid)
         try:
             await bot.send_message(uid, "⚠️ Services session start nahi ho paya. Queue se hata diya gaya; thodi der baad try karein.")
         except Exception:
             pass
         await notify_admins(bot, f"⚠️ Tatkal queue: customer {uid} ka session start fail hua ({type(exc).__name__}).")
-        await mirror_queue_promote(bot)
+        # Safety lock intentionally prevents promotion after activation failure.
+        await mirror_queue_broadcast(bot)
 
 
 async def mirror_queue_broadcast(bot):
