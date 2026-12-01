@@ -499,9 +499,20 @@ async def mirror_queue_watchdog(bot):
                 ))
                 # Never count time spent waiting for a provider response as customer inactivity.
                 if inactive and not state.get("busy"):
-                    await mirror_queue_finish(bot, uid, "rejected")
+                    await db.execute(
+                        "UPDATE dm_orders SET status='rejected',note='Customer inactive for 45 seconds' "
+                        "WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1 AND status='active')",
+                        uid,
+                    )
+                    await db.execute(
+                        "INSERT INTO dm_events(order_id,text) "
+                        "SELECT order_id,'Session released: customer inactive for 45 seconds' "
+                        "FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL",
+                        uid,
+                    )
+                    await mirror_queue_finish(bot, uid, "failed")
                     try:
-                        await bot.send_message(uid, "❌ Order Services request reject ho gayi: 45 seconds tak aapki taraf se koi activity nahi mili.", reply_markup=await menu_keyboard())
+                        await bot.send_message(uid, "⌛ 45 seconds tak aapki taraf se activity nahi mili. Aapka Order Services slot release kar diya gaya hai aur next customer ko turn mil gayi.", reply_markup=await menu_keyboard())
                     except Exception:
                         pass
                 elif str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
@@ -1190,7 +1201,7 @@ async def user_input(update, ctx, uid, t):
         except Exception:
             st["busy"] = False
             log.exception("Customer services menu action failed")
-            await mirror_queue_finish(ctx.bot, uid, "rejected")
+            await mirror_queue_finish(ctx.bot, uid, "failed")
             await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
             await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
             return await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
@@ -1429,7 +1440,7 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         st["busy"] = False
         log.exception("Customer service media relay failed")
-        await mirror_queue_finish(ctx.bot, uid, "rejected")
+        await mirror_queue_finish(ctx.bot, uid, "failed")
         await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
         await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
         return await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
@@ -1458,7 +1469,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             st["busy"] = False
             log.exception("Customer services menu photo relay failed")
-            await mirror_queue_finish(ctx.bot, uid, "rejected")
+            await mirror_queue_finish(ctx.bot, uid, "failed")
             await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
             await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
             await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
@@ -1471,13 +1482,36 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 
+def brand_mst_reply(message):
+    """Add Swiggy Palace branding while preserving the provider's original wording and facts."""
+    body = str(message or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not body:
+        return "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━"
+    if body.startswith("✨ SWIGGY PALACE UPDATE"):
+        return body
+    return "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━\n\n" + body + "\n\n— Swiggy Palace"
+
+
+async def send_branded_mst_text(bot, uid, message):
+    """Send the full branded response in Telegram-safe chunks without dropping details."""
+    formatted = brand_mst_reply(message)
+    while len(formatted) > 3900:
+        cut = formatted.rfind("\n", 0, 3900)
+        if cut < 1200:
+            cut = 3900
+        await bot.send_message(uid, formatted[:cut], disable_web_page_preview=False)
+        formatted = formatted[cut:].lstrip("\n")
+    if formatted:
+        await bot.send_message(uid, formatted, disable_web_page_preview=False)
+
+
 async def deliver_mst_mirror(bot, uid, updates):
-    """Show provider content in chat, but keep all choices on the persistent reply keyboard."""
+    """Brand every MST response while keeping provider choices on the persistent reply keyboard."""
     st = STATE.get(uid)
     if not st or st.get("s") != "mst_mirror":
         return
     if not updates:
-        return await bot.send_message(uid, "ℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.")
+        return await bot.send_message(uid, "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━\nℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.")
     latest_buttons = []
     latest_button_message_id = None
     for item in updates[:8]:
@@ -1498,12 +1532,20 @@ async def deliver_mst_mirror(bot, uid, updates):
         elif media:
             await mirror_log(uid, "provider", item.get("media_kind") or "media", "[provider media]")
         if media:
-            if item.get("media_kind") == "photo":
-                await bot.send_photo(uid, media, caption=text[:900] or None)
+            caption = brand_mst_reply(text) if text else "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━"
+            if len(caption) <= 900:
+                if item.get("media_kind") == "photo":
+                    await bot.send_photo(uid, media, caption=caption)
+                else:
+                    await bot.send_document(uid, media, caption=caption)
             else:
-                await bot.send_document(uid, media, caption=text[:900] or None)
+                if item.get("media_kind") == "photo":
+                    await bot.send_photo(uid, media)
+                else:
+                    await bot.send_document(uid, media)
+                await send_branded_mst_text(bot, uid, text)
         elif text:
-            await bot.send_message(uid, text[:3900], disable_web_page_preview=False)
+            await send_branded_mst_text(bot, uid, text)
         if item.get("buttons"):
             latest_buttons = item["buttons"]
             latest_button_message_id = int(item["message_id"])
@@ -1527,7 +1569,7 @@ async def deliver_mst_mirror(bot, uid, updates):
         keyboard.append(["⬅️ Main Menu"])
         st["mirror_map"] = mapping
         await bot.send_message(
-            uid, "👇 Options keyboard mein hain.",
+            uid, "✨ SWIGGY PALACE • OPTIONS\n👇 Neeche se option chunein.",
             reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
         )
 
