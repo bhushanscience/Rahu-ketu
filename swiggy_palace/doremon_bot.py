@@ -1098,7 +1098,7 @@ async def order_queue_worker(bot):
                                      SELECT t.order_id FROM dm_mst_tasks t JOIN dm_orders o ON o.id=t.order_id
                                      WHERE t.status='queued' AND o.status='processing'
                                      ORDER BY t.updated_at,t.order_id
-                                     FOR UPDATE OF t SKIP LOCKED LIMIT 1
+                                     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
                                    )
                                    UPDATE dm_mst_tasks t SET status='dispatching',updated_at=now()
                                    FROM candidate c WHERE t.order_id=c.order_id RETURNING t.order_id"""
@@ -1179,15 +1179,23 @@ async def user_cb(q, ctx, p):
     bot = ctx.bot
     uid = q.from_user.id
     if act == "detail":
-        oid=oid_from_callback(p)
-        o=await order(oid)
-        if not o or o["user_id"] != uid: return await q.message.reply_text("Order nahi mila.")
-        rows=await db.fetch("SELECT ts,text FROM dm_events WHERE order_id=$1 ORDER BY id DESC LIMIT 12",oid)
-        history="\\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(rows)) or "Abhi koi update nahi hai."
-        pos=await db.fetchval("SELECT COUNT(*) FROM dm_mst_tasks WHERE status='queued' AND order_id<=$1",oid) if o["status"] in ("new","processing") else 0
-        extra=f"\\n📍 Tracking: {o['track']}" if o["track"] else ""
-        if pos: extra+=f"\\n🧾 Queue position: {int(pos)}"
-        return await q.message.reply_text(f"📦 Order #{oid}\\n👤 {customer_name(o)}\\n📌 {STATUS.get(o['status'],o['status'])}\\n💰 Swiggy amount: ₹{num(o['price'])}\\n💝 Palace charge: ₹{num(o['charge'])}{extra}\\n\\n📜 Updates\\n{history}",reply_markup=Mk([[Btn("🔄 Refresh",callback_data=f"u:detail:{oid}")]]),disable_web_page_preview=True)
+        oid = oid_from_callback(p)
+        o = await order(oid)
+        if not o or o["user_id"] != uid:
+            return await q.message.reply_text("Order nahi mila.")
+        rows = await db.fetch("SELECT ts,text FROM dm_events WHERE order_id=$1 ORDER BY id DESC LIMIT 12", oid)
+        history = "\\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(rows)) or "Abhi koi update nahi hai."
+        pos = await db.fetchval("SELECT COUNT(*) FROM dm_mst_tasks WHERE status='queued' AND order_id<=$1", oid) if o["status"] in ("new", "processing") else 0
+        extra = f"\\n📍 Tracking: {o['track']}" if o["track"] else ""
+        if pos:
+            extra += f"\\n🧾 Queue position: {int(pos)}"
+        return await q.message.reply_text(
+            f"📦 Order #{oid}\\n👤 {customer_name(o)}\\n📌 {STATUS.get(o['status'], o['status'])}\\n"
+            f"💰 Swiggy amount: ₹{num(o['price'])}\\n💝 Palace charge: ₹{num(o['charge'])}{extra}\\n\\n"
+            f"📜 Updates\\n{history}",
+            reply_markup=Mk([[Btn("🔄 Refresh", callback_data=f"u:detail:{oid}")]]),
+            disable_web_page_preview=True,
+        )
     if act == "offer":
         try:
             await q.edit_message_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
