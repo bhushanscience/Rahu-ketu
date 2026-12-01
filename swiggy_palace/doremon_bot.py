@@ -438,12 +438,38 @@ async def mirror_queue_watchdog(bot):
     alerted = set()
     while True:
         try:
-            row = await db.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+            # Waiting leases expire 45 seconds after the customer's last activity.
+            expired_waiters = await db.fetch(
+                "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() "
+                "WHERE status='waiting' AND last_activity_at <= now()-interval '45 seconds' "
+                "RETURNING user_id"
+            )
+            for expired in expired_waiters:
+                uid = int(expired["user_id"])
+                if STATE.get(uid, {}).get("s") == "mst_waiting":
+                    STATE.pop(uid, None)
+                try:
+                    await bot.send_message(uid, "⌛ 45 seconds tak activity nahi mili, isliye aapki Waiting List request release kar di gayi. Dobara request bhej sakte hain.", reply_markup=await menu_keyboard())
+                except Exception:
+                    log.debug("Could not notify expired waiting customer %s", uid)
+
+            row = await db.fetchrow("SELECT user_id,last_activity_at FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             if row:
                 uid = int(row["user_id"])
-                if str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
+                state = STATE.get(uid, {})
+                inactive = row["last_activity_at"] is not None and (await db.fetchval(
+                    "SELECT last_activity_at <= now()-interval '45 seconds' FROM dm_mirror_queue WHERE user_id=$1 AND status='active'", uid
+                ))
+                # Never count time spent waiting for a provider response as customer inactivity.
+                if inactive and not state.get("busy"):
+                    await mirror_queue_finish(bot, uid, "rejected")
+                    try:
+                        await bot.send_message(uid, "❌ Order Services request reject ho gayi: 45 seconds tak aapki taraf se koi activity nahi mili.", reply_markup=await menu_keyboard())
+                    except Exception:
+                        pass
+                elif str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
                     STATE.pop(uid, None)
-                    await db.execute("UPDATE dm_mirror_queue SET status='completed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+                    await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
                     quarantined = bool(getattr(mst, "_MIRROR_QUARANTINED", []))
                     if quarantined:
                         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
@@ -1021,6 +1047,8 @@ async def user_input(update, ctx, uid, t):
     m = update.message
     st = STATE[uid]
     s = st["s"]
+    if s in ("mst_waiting", "mst_mirror") and not st.get("busy"):
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status=ANY($2)", uid, ["waiting", "active"])
     if s == "mst_waiting":
         if t == "🔄 Refresh Queue":
             status, position = await mirror_queue_position(uid)
@@ -1033,6 +1061,7 @@ async def user_input(update, ctx, uid, t):
             active_now = await db.fetchval("SELECT 1 FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             public_stage = "Ek request process ho rahi hai." if active_now else "Aapki baari ka intezar hai."
             template = await setting("copy_waiting_update", "🕒 Aap Waiting List mein hain.\nAapki position: {position}\nCurrent status: {stage}\nAapki baari aate hi yahin update milega.")
+            await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='waiting'", uid)
             return await m.reply_text(template.format(position=position, stage=public_stage))
         return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
@@ -1053,6 +1082,8 @@ async def user_input(update, ctx, uid, t):
             else:
                 updates = await mst.mirror_send(str(uid), t)
             st["busy"] = False
+            st["last_activity"] = asyncio.get_running_loop().time()
+            await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
             return await deliver_mst_mirror(ctx.bot, uid, updates)
         except Exception:
             st["busy"] = False
