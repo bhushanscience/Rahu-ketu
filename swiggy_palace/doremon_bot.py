@@ -1263,8 +1263,8 @@ async def panel_cb(q, ctx, p):
             f"Idle sessions: {status.get('idle_sessions', 0)} · Active orders: {status.get('active_orders', 0)}\n"
             f"Parallel account capacity: {status.get('parallel_order_capacity', 0)}/15 · Queue wait: {int(status.get('queue_wait_seconds', 900)) // 60} min\n"
             f"Tasks: queued {summary.get('queued',0)} · running {summary.get('running',0)} · failed {summary.get('failed',0)}\n\n"
-            "Commands: chats scan karo, messages read karo, selected chat ko message bhejo, mute/unmute, private chat auto-reply, order status/queue.\n"
-            "Har write action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\n"
+            "Commands: chats scan/search/read, selected chat ko message/forward, mark read, own messages delete, group/channel leave, mute/unmute, scheduled message, private chat auto-reply with custom instruction, order status/queue.\n"
+            "Har write/destructive action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\n"
             "Parallel capacity configured MST sessions par depend karti hai (maximum target 15)."
         )
         if status.get("error"):
