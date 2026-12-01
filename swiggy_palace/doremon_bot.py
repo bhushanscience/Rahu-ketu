@@ -287,6 +287,116 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(welcome, reply_markup=await menu_keyboard(), parse_mode="Markdown")
 
 
+
+async def mirror_queue_join(uid, name):
+    """Persist a single active MST mirror lease and FIFO waiting list."""
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(773501)")
+            row = await conn.fetchrow("SELECT status FROM dm_mirror_queue WHERE user_id=$1", uid)
+            if not row or row["status"] in ("cancelled", "completed", "failed"):
+                await conn.execute(
+                    "INSERT INTO dm_mirror_queue(user_id,customer_name,status,joined_at,last_activity_at) VALUES($1,$2,'waiting',now(),now()) ON CONFLICT(user_id) DO UPDATE SET customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),ended_at=NULL",
+                    uid, (name or "Customer")[:80],
+                )
+            active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+            if active is None:
+                nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
+                if nxt:
+                    await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", nxt["user_id"])
+            own = await conn.fetchrow("SELECT status,joined_at FROM dm_mirror_queue WHERE user_id=$1", uid)
+            if own["status"] == "active":
+                return "active", 0
+            ahead = await conn.fetchval("SELECT COUNT(*) FROM dm_mirror_queue WHERE status='waiting' AND (joined_at,user_id)<($1,$2)", own["joined_at"], uid)
+            return "waiting", int(ahead or 0) + 1
+
+
+async def mirror_queue_position(uid):
+    row = await db.fetchrow("SELECT status,joined_at FROM dm_mirror_queue WHERE user_id=$1", uid)
+    if not row:
+        return None, None
+    if row["status"] == "active":
+        return "active", 0
+    if row["status"] != "waiting":
+        return row["status"], None
+    ahead = await db.fetchval("SELECT COUNT(*) FROM dm_mirror_queue WHERE status='waiting' AND (joined_at,user_id)<($1,$2)", row["joined_at"], uid)
+    return "waiting", int(ahead or 0) + 1
+
+
+async def mirror_queue_start(bot, uid):
+    uid = int(uid)
+    STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
+    try:
+        updates = await mst.mirror_start(str(uid))
+        if uid not in STATE:
+            await mst.mirror_close(str(uid))
+            return
+        STATE[uid]["busy"] = False
+        STATE[uid]["last_activity"] = asyncio.get_running_loop().time()
+        await bot.send_message(uid, "🍽️ Aapki turn aa gayi. Services menu ready hai.", reply_markup=await menu_keyboard())
+        await deliver_mst_mirror(bot, uid, updates)
+    except Exception as exc:
+        STATE.pop(uid, None)
+        await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+        log.exception("Tatkal MST queue activation failed for %s", uid)
+        try:
+            await bot.send_message(uid, "⚠️ Services session start nahi ho paya. Queue se hata diya gaya; thodi der baad try karein.")
+        except Exception:
+            pass
+        await notify_admins(bot, f"⚠️ Tatkal queue: customer {uid} ka session start fail hua ({type(exc).__name__}).")
+        await mirror_queue_promote(bot)
+
+
+async def mirror_queue_promote(bot):
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(773501)")
+            active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+            if active is not None:
+                return
+            nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
+            if not nxt:
+                return
+            uid = int(nxt["user_id"])
+            await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", uid)
+    await mirror_queue_start(bot, uid)
+
+
+async def mirror_queue_finish(bot, uid, status="completed"):
+    uid = int(uid)
+    cleanup_ok = True
+    try:
+        await mst.mirror_close(str(uid))
+    except Exception:
+        cleanup_ok = False
+        log.exception("MST session cleanup failed for customer %s; provider client quarantined", uid)
+        await notify_admins(bot, f"🚨 MST session cleanup failed for customer {uid}. Session client quarantined; queue will not reuse it.")
+    STATE.pop(uid, None)
+    await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
+    await mirror_queue_promote(bot)
+    return cleanup_ok
+
+
+async def mirror_queue_watchdog(bot):
+    """Recover the queue if the userbot's 40-second idle closer ends a session."""
+    alerted = set()
+    while True:
+        try:
+            row = await db.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
+            if row:
+                uid = int(row["user_id"])
+                if str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}):
+                    STATE.pop(uid, None)
+                    await db.execute("UPDATE dm_mirror_queue SET status='completed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+                    if uid not in alerted and len(getattr(mst, "_MIRROR_QUARANTINED", [])):
+                        alerted.add(uid)
+                        await notify_admins(bot, f"⚠️ Customer {uid} ka MST session inactivity/cleanup ke baad close hua. Queue next customer ko promote kar rahi hai.")
+                    await mirror_queue_promote(bot)
+        except Exception:
+            log.exception("Tatkal queue watchdog failed")
+        await asyncio.sleep(3)
+
+
 async def menu_action(update, ctx, act):
     m = update.message
     uid = m.from_user.id
@@ -308,16 +418,17 @@ async def menu_action(update, ctx, act):
     if act == "mst_mirror":
         if old.get("s") == "mst_mirror" and old.get("busy"):
             return await m.reply_text("⏳ Menu load ho raha hai, ek pal ruk jaiye.")
-        STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
-        try:
-            updates = await mst.mirror_start(str(uid))
-            STATE[uid]["busy"] = False
-            await m.reply_text("🍽️ Services ready hain. Neeche keyboard se option chunein.", reply_markup=await menu_keyboard())
-            return await deliver_mst_mirror(ctx.bot, uid, updates)
-        except Exception:
-            STATE.pop(uid, None)
-            log.exception("Customer services menu could not start")
-            return await m.reply_text("⚠️ Services abhi available nahi hain. Thodi der baad try karein.", reply_markup=await menu_keyboard())
+        status, position = await mirror_queue_join(uid, m.from_user.full_name)
+        if status == "active":
+            await mirror_queue_start(ctx.bot, uid)
+            return
+        STATE[uid] = {"s": "mst_waiting"}
+        return await m.reply_text(
+            f"🕒 Tatkal Waiting List mein aapki position: {position}\n"
+            "Ek customer ka session ek waqt mein active rahega. Turn aate hi notify karenge.\n"
+            "🔄 Refresh Queue ya 🔴 ❌ Cancel use kar sakte hain.",
+            reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
+        )
     if act in ("mine", "hist"):
         sts = ("new", "processing", "awaiting_payment", "active") if act == "mine" else ("completed", "rejected")
         rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND status=ANY($2) ORDER BY id DESC LIMIT 10", uid, list(sts))
