@@ -295,7 +295,28 @@ async def menu_action(update, ctx, act):
     if act == "contact":
         return await m.reply_text("📞 " + await setting("contact", "Admin se support option se baat karo."))
     if act == "help":
-        return await m.reply_text(await setting("help", "ℹ️ New Order dabao, cart link + address link bhejo. Admin accept karega, phir QR milega, pay karke Paid dabao."))
+        help_text = await setting(
+            "help",
+            "🛒 ORDER PROCESS\n"
+            "1. Share your Swiggy Group Cart link.\n"
+            "2. Share your delivery address.\n"
+            "3. Get your final price and payment instructions.\n"
+            "4. After payment verification, your order will be processed.\n"
+            "5. Tracking updates will be shared when available."
+        )
+        customer_guidance = (
+            "\n\n⚠️ IMPORTANT\n"
+            "• Avoid unnecessary cancellations and duplicate orders.\n"
+            "• Verify your cart and address before confirming.\n"
+            "• Avoid repeated failed payment attempts.\n\n"
+            "💛 TEMPORARY RESTRICTIONS\n"
+            "Repeated cancellations or unsuccessful attempts may temporarily affect new requests. "
+            "If this happens, contact our support team. We will review your concern and guide you "
+            "through the available options.\n\n"
+            "❤️ We value every customer and want you to keep enjoying our service.\n"
+            "Thank you for choosing SWIGGY PALACE!"
+        )
+        return await m.reply_text((help_text + customer_guidance)[:4000])
     if act == "admin":
         if not await is_admin(m.from_user.id):
             return await m.reply_text("Sirf admin ke liye.")
