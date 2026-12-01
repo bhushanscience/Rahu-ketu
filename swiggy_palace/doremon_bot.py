@@ -95,6 +95,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_qr_requested_at TIMESTAMP
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_number TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_verified BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS tracking_shared_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_reminder_sent_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS interaction_type TEXT NOT NULL DEFAULT 'food_order';
 CREATE TABLE IF NOT EXISTS dm_mirror_queue(user_id BIGINT PRIMARY KEY, order_id INT, customer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','active','cancelled','completed','failed')), position BIGINT, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), activated_at TIMESTAMPTZ, last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ);
 CREATE INDEX IF NOT EXISTS dm_mirror_queue_order_idx ON dm_mirror_queue(status,joined_at);
@@ -1990,6 +1991,19 @@ async def autodeliver(bot):
             log.exception("autodeliver error")
 
 
+async def rider_reminder_worker(bot):
+    while True:
+        await asyncio.sleep(60)
+        try:
+            rows = await db.fetch("""UPDATE dm_orders SET rider_reminder_sent_at=now()
+                WHERE status='active' AND activated_at<=now()-interval '5 minutes'
+                  AND rider_number IS NULL AND rider_reminder_sent_at IS NULL
+                RETURNING id,user_id,customer_name""")
+            for row in rows:
+                await notify_admins(bot, f"🛵 Rider details reminder | Order #{row['id']} | {row['customer_name'] or row['user_id']} | 5 minutes since order activation. Add verified rider number/tracking in Rider Manager when available.")
+        except Exception:
+            log.exception("Rider reminder worker failed")
+
 async def telegram_schedule_worker():
     """Send only admin-confirmed, explicitly targeted scheduled messages via MST's shared pool."""
     while True:
@@ -2221,6 +2235,7 @@ async def main():
         if legacy:
             await notify_admins(app.bot, f"⚠️ {len(legacy)} purane MST queue order manual review mein wapas aaye hain. Admin panel se order dobara Accept karein; koi payment request nahi bheji gayi.")
         spawn(autodeliver(app.bot))
+        spawn(rider_reminder_worker(app.bot))
         # Direct processing mode: no serialized order queue or worker.
         orphaned = await db.fetch(
             """UPDATE dm_mst_tasks t SET status='orphaned_payment',
