@@ -13,6 +13,8 @@ Tables ke naam dm_ se shuru hote hain, purani tables se takraoge nahi.
 """
 import asyncio
 import csv
+import hashlib
+import hmac
 import io
 import logging
 import os
@@ -1617,6 +1619,28 @@ async def health(_):
     return web.Response(text="ok")
 
 
+async def telegram_webhook(request):
+    """Accept Telegram updates and enqueue them for python-telegram-bot."""
+    expected = request.app["webhook_secret"]
+    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not hmac.compare_digest(supplied, expected):
+        return web.Response(status=403, text="forbidden")
+    try:
+        payload = await request.json()
+        update = Update.de_json(payload, request.app["telegram_app"].bot)
+        if update is None:
+            return web.Response(status=400, text="invalid update")
+        request.app["telegram_app"].update_queue.put_nowait(update)
+        return web.Response(text="ok")
+    except Exception:
+        log.exception("Telegram webhook update could not be queued")
+        return web.Response(status=400, text="invalid update")
+
+
+async def telegram_error_handler(update, context):
+    log.error("Telegram update handler failed", exc_info=context.error)
+
+
 async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
@@ -1641,8 +1665,18 @@ async def main():
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
+    # Render Free sleeps while idle. Telegram webhook requests can wake the
+    # service; Telegram retries delivery if the instance is still starting.
+    public_url = os.environ.get("RENDER_EXTERNAL_URL", "https://rahu-ketu-1.onrender.com").rstrip("/")
+    webhook_secret = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:48]
+    webhook_url = public_url + "/telegram-webhook"
+
     web_app = web.Application()
+    web_app["telegram_app"] = app
+    web_app["webhook_secret"] = webhook_secret
     web_app.router.add_get("/", health)
+    web_app.router.add_get("/health", health)
+    web_app.router.add_post("/telegram-webhook", telegram_webhook)
     runner = web.AppRunner(web_app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
@@ -1652,14 +1686,24 @@ async def main():
     except Exception as e:
         log.warning("MST userbot init nahi hua: %s", e)
 
+    app.add_error_handler(telegram_error_handler)
     async with app:
         await app.start()
-        await app.updater.start_polling(drop_pending_updates=True)
+        try:
+            await app.bot.set_webhook(
+                url=webhook_url,
+                secret_token=webhook_secret,
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+            )
+        except Exception:
+            log.exception("Telegram webhook registration failed")
+            raise
+        log.info("Doremon bot webhook mode started at %s", public_url)
         spawn(autodeliver(app.bot))
         spawn(zoner_auto_reply_worker())
         spawn(telegram_schedule_worker())
         spawn(tgai_maintenance_worker())
-        log.info("Doremon bot chal raha hai")
         await asyncio.Event().wait()
 
 
