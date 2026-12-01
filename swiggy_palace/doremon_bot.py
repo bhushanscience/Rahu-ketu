@@ -92,7 +92,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
 UPDATE dm_orders o SET customer_name=u.name FROM dm_users u WHERE o.user_id=u.id AND o.customer_name IS NULL;
-CREATE INDEX IF NOT EXISTS dm_mst_queue_idx ON dm_mst_tasks(status,updated_at);
+CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at);
 """
 
 MENU = [
@@ -1183,15 +1183,14 @@ async def user_cb(q, ctx, p):
         if not o or o["user_id"] != uid:
             return await q.message.reply_text("Order nahi mila.")
         rows = await db.fetch("SELECT ts,text FROM dm_events WHERE order_id=$1 ORDER BY id DESC LIMIT 12", oid)
-        history = "\\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(rows)) or "Abhi koi update nahi hai."
-        pos = await db.fetchval("SELECT COUNT(*) FROM dm_mst_tasks WHERE status='queued' AND order_id<=$1", oid) if o["status"] in ("new", "processing") else 0
-        extra = f"\\n📍 Tracking: {o['track']}" if o["track"] else ""
-        if pos:
-            extra += f"\\n🧾 Queue position: {int(pos)}"
+        history = "\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(rows)) or "Abhi koi update nahi hai."
+        extra = f"\n📍 Tracking: {o['track']}" if o["track"] else ""
+        cart = f"\n🛒 Cart link: {o['cart_link']}" if o["cart_link"] else ""
+        address = f"\n📍 Address link: {o['addr_link']}" if o["addr_link"] else ""
         return await q.message.reply_text(
-            f"📦 Order #{oid}\\n👤 {customer_name(o)}\\n📌 {STATUS.get(o['status'], o['status'])}\\n"
-            f"💰 Swiggy amount: ₹{num(o['price'])}\\n💝 Palace charge: ₹{num(o['charge'])}{extra}\\n\\n"
-            f"📜 Updates\\n{history}",
+            f"📦 ORDER #{oid}\n👤 Customer: {customer_name(o)}\n📌 Status: {STATUS.get(o['status'], o['status'])}\n"
+            f"🔢 Quantity: {o['qty']}\n💰 Swiggy amount: ₹{num(o['price'])}\n💝 Palace charge: ₹{num(o['charge'])}"
+            f"{extra}{cart}{address}\n\n📜 ORDER UPDATES\n{history}",
             reply_markup=Mk([[Btn("🔄 Refresh", callback_data=f"u:detail:{oid}")]]),
             disable_web_page_preview=True,
         )
@@ -1232,7 +1231,7 @@ async def user_cb(q, ctx, p):
         if o["status"] != "awaiting_payment" or oid in VERIFYING:
             return await q.message.reply_text("Verify chal raha hai ya order payment stage me nahi hai.")
         VERIFYING.add(oid)
-        await q.message.reply_text("⏳ Payment verify ho raha hai (5 min tak lag sakta hai)...")
+        await q.message.reply_text("⏳ Payment verify ho raha hai. Kripya thoda wait karein...")
         spawn(run_verify(bot, oid, verify_timeout=20))
     elif act == "newqr":
         if o["status"] != "awaiting_payment":
@@ -1243,7 +1242,8 @@ async def user_cb(q, ctx, p):
             log.exception("New QR generation failed for order %s",oid)
             await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
             return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
-        await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}", reply_markup=pay_kb(oid))
+        await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ Payment 2 minutes ke andar complete karein.", reply_markup=pay_kb(oid))
+        await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
         spawn(qr_expiry_watch(bot, oid))
 
 
@@ -1427,7 +1427,7 @@ async def panel_cb(q, ctx, p):
             text += "\nSession status: " + status["error"]
         return await q.message.reply_text(text, reply_markup=Mk([
             [Btn("💬 Ask AI Manager", callback_data="p:mstaiask"), Btn("🔄 Refresh", callback_data="p:mstai")],
-            [Btn("📋 MST Tasks", callback_data="p:mst")],
+            [Btn("📋 MST Activity", callback_data="p:mst")],
             [Btn("⬅️ Main Panel", callback_data="p:back")],
         ]))
     if act == "mstaiask":
@@ -1457,7 +1457,7 @@ async def panel_cb(q, ctx, p):
             buttons.append([Btn(f"#{r['order_id']} · {r['status']} · try {r['attempts']}", callback_data=f"p:mstopen:{r['order_id']}")])
         buttons.append([Btn("🧠 AI Manager", callback_data="p:mstai")])
         buttons.append([Btn("⬅️ Main Panel", callback_data="p:back")])
-        return await q.message.reply_text(msg + "Recent tasks:", reply_markup=Mk(buttons))
+        return await q.message.reply_text(msg + "Recent MST activity:", reply_markup=Mk(buttons))
     if act == "mstopen":
         oid = int(p[2])
         t = await db.fetchrow("SELECT * FROM dm_mst_tasks WHERE order_id=$1", oid)
