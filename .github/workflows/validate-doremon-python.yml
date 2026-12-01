@@ -1,0 +1,19 @@
+name: Validate Doremon Python
+
+on:
+  pull_request:
+    branches:
+      - feature/doremon-mst-integration-2026-11-30
+    paths:
+      - "swiggy_palace/**/*.py"
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile Doremon bot
+        run: python -m py_compile swiggy_palace/doremon_bot.py
