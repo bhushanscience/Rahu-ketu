@@ -246,8 +246,8 @@ Shape:
 {"action":"bulk_send_message","args":{"targets":[{"target":"exact title or username","category":"users|groups|channels"}],"text":"exact message to send"}}
 {"action":"mute_dialog","args":{"target":"exact title, username or numeric ID","category":"groups|channels"}}
 {"action":"unmute_dialog","args":{"target":"exact title, username or numeric ID","category":"groups|channels"}}
-{"action":"auto_reply_enable","args":{"target":"exact private chat title, username or numeric ID","category":"users","style":"natural Hinglish"}}
-{"action":"auto_reply_disable","args":{"target":"exact private chat title, username or numeric ID","category":"users"}}
+{"action":"auto_reply_enable","args":{"target":"exact private chat title, username or numeric ID","category":"users|bots","style":"natural Hinglish"}}
+{"action":"auto_reply_disable","args":{"target":"exact private chat title, username or numeric ID","category":"users|bots"}}
 {"action":"auto_reply_status","args":{}}
 {"action":"accept_order","args":{"order_id":123}}
 {"action":"reject_order","args":{"order_id":123,"reason":"optional short reason"}}
@@ -272,9 +272,18 @@ async def plan(prompt, *, context=""):
     try:
         data = json.loads(candidate)
     except (TypeError, ValueError):
-        return {"action": "answer", "text": raw[:1800]}
+        # Some provider responses wrap the JSON in a short explanation despite the
+        # strict schema. Recover a single JSON object without guessing an action.
+        first, last = candidate.find("{"), candidate.rfind("}")
+        if first >= 0 and last > first:
+            try:
+                data = json.loads(candidate[first:last + 1])
+            except (TypeError, ValueError):
+                return {"action": "answer", "text": "AI ka action format clear nahi aaya. Ek baar command ko exact chat/order ID ke saath dobara likho."}
+        else:
+            return {"action": "answer", "text": raw[:900] or "Request ko action mein convert nahi kar paya. Thoda specific command bhejo."}
     if not isinstance(data, dict):
-        return {"action": "answer", "text": raw[:1800]}
+        return {"action": "answer", "text": "AI response format invalid tha. Command ko ek baar dobara bhejo."}
     action = data.get("action")
     allowed = {
         "answer", "list_orders", "order_status", "telegram_dialogs", "read_messages", "send_message",
