@@ -1255,29 +1255,26 @@ async def panel_cb(q, ctx, p):
     if act == "ordermode":
         if not await is_owner(aid):
             return await q.message.reply_text("Order receive mode sirf owner change kar sakta hai.")
+        if len(p) > 3 and p[2] == "set":
+            selected = p[3]
+            if selected not in ("manual", "auto"):
+                return await q.message.reply_text("Invalid receive mode.")
+            await put_setting("order_receive_mode", selected)
+            await q.message.reply_text(f"Order receive mode {selected.upper()} set ho gaya.")
+            return await q.message.reply_text("ZONER OWNER PANEL", reply_markup=await panel_kb())
         mode = (await setting("order_receive_mode", "manual") or "manual").lower()
-        mode = "auto" if mode not in ("manual", "auto") else mode
+        if mode not in ("manual", "auto"):
+            mode = "manual"
         return await q.message.reply_text(
-            f"📥 ORDER RECEIVE MODE: {mode.upper()}\\n\\n"
+            f"ORDER RECEIVE MODE: {mode.upper()}\\n\\n"
             "MANUAL: order aayega, admin Accept/Reject karega.\\n"
-            "AUTO: order aate hi accept hoga aur MST workflow start hoga. "
-            "Charge negotiation pending hone par order manual review mein rahega.",
+            "AUTO: order aate hi accept hoga aur MST workflow start hoga. Charge negotiation pending hone par order manual review mein rahega.",
             reply_markup=Mk([
-                [Btn(("✅ " if mode == "manual" else "") + "Manual Receive", callback_data="p:ordermode:set:manual")],
-                [Btn(("✅ " if mode == "auto" else "") + "Auto Receive", callback_data="p:ordermode:set:auto")],
-                [Btn("⬅️ Main Panel", callback_data="p:back")],
+                [Btn(("ACTIVE " if mode == "manual" else "") + "Manual Receive", callback_data="p:ordermode:set:manual")],
+                [Btn(("ACTIVE " if mode == "auto" else "") + "Auto Receive", callback_data="p:ordermode:set:auto")],
+                [Btn("Main Panel", callback_data="p:back")],
             ]),
         )
-    if act == "ordermode_set":
-        if not await is_owner(aid):
-            return await q.message.reply_text("Order receive mode sirf owner change kar sakta hai.")
-        selected = p[2] if len(p) > 2 else ""
-        if selected not in ("manual", "auto"):
-            return await q.message.reply_text("Invalid receive mode.")
-        await put_setting("order_receive_mode", selected)
-        await event(0, f"Order receive mode changed to {selected} by {aid}") if False else None
-        await q.message.reply_text(f"✅ Order receive mode {selected.upper()} set ho gaya.")
-        return await q.message.reply_text("🌑 ZONER OWNER PANEL", reply_markup=await panel_kb())
     if act == "back":
         return await q.message.reply_text("🌑 ZONER OWNER PANEL", reply_markup=await panel_kb())
     if act == "central":
