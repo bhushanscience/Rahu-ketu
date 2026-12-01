@@ -105,6 +105,7 @@ ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS public_stage TEXT NOT NULL 
 CREATE TABLE IF NOT EXISTS dm_order_interactions(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, user_id BIGINT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('customer','provider','system','admin')), kind TEXT NOT NULL DEFAULT 'text', body TEXT, file_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS dm_order_interactions_order_idx ON dm_order_interactions(order_id,created_at);
 CREATE TABLE IF NOT EXISTS dm_order_rider_history(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, rider_number TEXT, tracking_url TEXT, verified BOOLEAN NOT NULL DEFAULT FALSE, updated_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_late_payment_proofs(id BIGSERIAL PRIMARY KEY,order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE,user_id BIGINT NOT NULL,file_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','verified','rejected')),submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),reviewed_by BIGINT,reviewed_at TIMESTAMPTZ,note TEXT);
 UPDATE dm_orders o SET customer_name=u.name FROM dm_users u WHERE o.user_id=u.id AND o.customer_name IS NULL;
 CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at);
 """
