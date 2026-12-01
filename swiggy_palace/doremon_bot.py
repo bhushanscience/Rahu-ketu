@@ -1711,7 +1711,7 @@ async def panel_cb(q, ctx, p):
         )
     if act == "queueunlockconfirm":
         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','0') ON CONFLICT(key) DO UPDATE SET value='0'")
-        await event(0, "Admin manually verified MST provider session and unlocked Tatkal queue") if False else None
+        await db.execute("INSERT INTO dm_events(order_id,text) VALUES(NULL,$1)", f"Admin {aid} manually verified MST provider session and unlocked Tatkal queue")
         await q.message.reply_text("🔓 Queue safety lock removed by admin confirmation.")
         await mirror_queue_promote(ctx.bot)
         return await q.message.reply_text("Admin Panel", reply_markup=await panel_kb())
