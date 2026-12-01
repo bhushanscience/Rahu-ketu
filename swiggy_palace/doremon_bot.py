@@ -52,6 +52,7 @@ STATE = {}           # customer ka chalu step
 ADMIN_PENDING = {}   # admin ka agla text kis kaam ke liye hai
 TASKS = set()
 VERIFYING = set()
+QUEUE_LOCK = asyncio.Lock()
 AI_PENDING = {}  # admin_id -> action awaiting explicit confirmation
 CUSTOMER_AI_LAST = {}  # user_id -> monotonic timestamp for customer AI rate limiting
 
@@ -87,6 +88,9 @@ CREATE TABLE IF NOT EXISTS dm_telegram_schedules(
 CREATE INDEX IF NOT EXISTS dm_telegram_schedules_due_idx ON dm_telegram_schedules(status,send_at);
 CREATE TABLE IF NOT EXISTS dm_admins(user_id BIGINT PRIMARY KEY, added_by BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled BOOLEAN NOT NULL DEFAULT TRUE,row_no INT NOT NULL,position INT NOT NULL);
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
+CREATE INDEX IF NOT EXISTS dm_mst_queue_idx ON dm_mst_tasks(status,updated_at);
 """
 
 MENU = [
@@ -136,12 +140,18 @@ def spawn(coro):
     t.add_done_callback(TASKS.discard)
 
 
+def customer_name(o):
+    name = o["customer_name"] if "customer_name" in o else None
+    username = o["customer_username"] if "customer_username" in o else None
+    return str(name or ("@" + username if username else "Name not provided"))[:80]
+
+
 def card(o):
     head = "🆕 New order" if o["status"] == "new" else "📋 Order"
     return (
         f"{head}\n"
         f"📦 Order #{o['id']}  {STATUS.get(o['status'], o['status'])}\n"
-        f"👤 {o['user_id']}\n"
+        f"👤 {customer_name(o)} · {o['user_id']}\n"
         f"📍 {o['addr_link']}\n"
         f"🛒 {o['cart_link']}\n"
         f"🔢 Qty: {o['qty']}   ⭐ Priority: {o['priority']}\n"
@@ -170,6 +180,10 @@ def admin_kb(o):
         [b("🗑 Delete", "del")],
     ]
     return Mk(rows)
+
+
+def oid_from_callback(parts):
+    return int(parts[2])
 
 
 def pay_kb(oid):
@@ -245,7 +259,7 @@ async def refresh(q, oid):
 # ---------------- customer: start + menu ----------------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
-    await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT DO NOTHING", u.id, u.full_name)
+    await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name", u.id, u.full_name)
     avg, n = await rating()
     welcome = await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","welcome")
     welcome = welcome or "👋 *SWIGGY PALACE*\n━━━━━━━━━━━━━━━━\n⭐ {rating:.1f}/5 · {reviews} reviews\n\nNiche se option chuno 👇"
@@ -271,8 +285,8 @@ async def menu_action(update, ctx, act):
         rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND status=ANY($2) ORDER BY id DESC LIMIT 10", uid, list(sts))
         if not rows:
             return await m.reply_text("Koi order nahi mila.")
-        out = [f"#{o['id']}  {STATUS[o['status']]}  ₹{num(o['price'])}" + (f"\n🚚 {o['track']}" if o["track"] else "") for o in rows]
-        return await m.reply_text("\n\n".join(out), disable_web_page_preview=True)
+        buttons = [[Btn(f"#{o['id']} · {customer_name(o)[:22]} · {STATUS[o['status']]}", callback_data=f"u:detail:{o['id']}")] for o in rows]
+        return await m.reply_text("📦 Aapke orders — detail dekhne ke liye order select karo:", reply_markup=Mk(buttons), disable_web_page_preview=True)
     if act == "offer":
         return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
                                   reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
@@ -530,7 +544,7 @@ async def zoner_execute_confirmed(bot, admin_id, action, args):
                ON CONFLICT(order_id) DO UPDATE SET status='queued',last_error=NULL,updated_at=now()""",
             oid,
         )
-        spawn(run_accept(bot, oid))
+        log.info("Order queued for serialized MST processing")
         return f"✅ Order #{oid} accept ho gaya. MST workflow start kiya; QR result aane par update milega."
     if action == "reject_order":
         if o["status"] in ("completed", "rejected"):
@@ -777,8 +791,8 @@ async def user_input(update, ctx, uid, t):
                                 uid, st["cart"])
         if dup:
             return await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
-        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty) VALUES($1,$2,$3,$4) RETURNING *",
-                              uid, st["cart"], st["addr"], int(t))
+        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",
+                              uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username)
         await event(o["id"], "Order bana")
         receive_mode = (await setting("order_receive_mode", "manual") or "manual").lower()
         if receive_mode == "auto" and o["quote_state"] not in ("quoted", "negotiating"):
@@ -793,7 +807,7 @@ async def user_input(update, ctx, uid, t):
                        ON CONFLICT(order_id) DO UPDATE SET status='queued',last_error=NULL,updated_at=now()""",
                     o["id"],
                 )
-                spawn(run_accept(ctx.bot, o["id"]))
+                log.info("Order queued for serialized MST processing")
                 o = await order(o["id"])
                 await notify_admins(ctx.bot, "🤖 AUTO-ACCEPTED ORDER\\n" + card(o), admin_kb(o))
                 return await m.reply_text(
@@ -983,7 +997,7 @@ async def admin_cb(q, ctx, p):
         await db.execute("""INSERT INTO dm_mst_tasks(order_id,status,updated_at)
             VALUES($1,'queued',now()) ON CONFLICT(order_id) DO UPDATE
             SET status='queued', last_error=NULL, updated_at=now()""", oid)
-        spawn(run_accept(bot, oid))
+        log.info("Order queued for serialized MST processing")
     elif act == "rej":
         await finish_reject(bot, oid, "Admin ne reject kiya")
         await refresh(q, oid)
@@ -1057,11 +1071,30 @@ async def finish_reject(bot, oid, reason):
     except Exception:
         pass
     await db.execute("UPDATE dm_orders SET status='rejected', done_at=now() WHERE id=$1", oid)
+    await db.execute("UPDATE dm_mst_tasks SET status='cancelled',updated_at=now() WHERE order_id=$1 AND status IN ('queued','dispatching','running','waiting_payment')", oid)
     await event(oid, reason)
     try:
         await bot.send_message(o["user_id"], f"❌ Order #{oid} reject/cancel ho gaya.")
     except Exception:
         pass
+
+
+async def order_queue_worker(bot):
+    """Dispatch one MST order at a time; waiting payment holds the global slot."""
+    while True:
+        try:
+            async with QUEUE_LOCK:
+                active=await db.fetchval("SELECT EXISTS(SELECT 1 FROM dm_mst_tasks WHERE status IN ('dispatching','running','waiting_payment'))")
+                if not active:
+                    row=await db.fetchrow("""WITH candidate AS (
+                        SELECT t.order_id FROM dm_mst_tasks t JOIN dm_orders o ON o.id=t.order_id
+                        WHERE t.status='queued' AND o.status='processing'
+                        ORDER BY t.updated_at,t.order_id FOR UPDATE OF t SKIP LOCKED LIMIT 1)
+                        UPDATE dm_mst_tasks t SET status='dispatching',updated_at=now()
+                        FROM candidate c WHERE t.order_id=c.order_id RETURNING t.order_id""")
+                    if row: spawn(run_accept(bot,int(row["order_id"])))
+        except Exception: log.exception("MST order queue worker failed")
+        await asyncio.sleep(3)
 
 
 async def run_accept(bot, oid):
@@ -1077,8 +1110,10 @@ async def run_accept(bot, oid):
     except Exception as e:
         await db.execute("UPDATE dm_mst_tasks SET status='failed', last_error=$2, updated_at=now() WHERE order_id=$1", oid, str(e)[:1000])
         await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1", oid)
-        await event(oid, f"MST error: {e}")
-        return await notify_admins(bot, f"⚠️ Order #{oid} MST error:\n{e}\n\nOrder wapas 'new' me hai, dubara Accept karo.")
+        await event(oid, f"MST error: {type(e).__name__}")
+        await notify_admins(bot, f"⚠️ Order #{oid} MST processing fail hua ({type(e).__name__}). Technical details server log me hain. Order dobara Accept kiya ja sakta hai.")
+        log.exception("MST order %s failed", oid)
+        return
     price = None
     if info.get("amount"):
         try:
@@ -1130,6 +1165,16 @@ async def user_cb(q, ctx, p):
     act = p[1]
     bot = ctx.bot
     uid = q.from_user.id
+    if act == "detail":
+        oid=oid_from_callback(p)
+        o=await order(oid)
+        if not o or o["user_id"] != uid: return await q.message.reply_text("Order nahi mila.")
+        rows=await db.fetch("SELECT ts,text FROM dm_events WHERE order_id=$1 ORDER BY id DESC LIMIT 12",oid)
+        history="\\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(rows)) or "Abhi koi update nahi hai."
+        pos=await db.fetchval("SELECT COUNT(*) FROM dm_mst_tasks WHERE status='queued' AND order_id<=$1",oid) if o["status"] in ("new","processing") else 0
+        extra=f"\\n📍 Tracking: {o['track']}" if o["track"] else ""
+        if pos: extra+=f"\\n🧾 Queue position: {int(pos)}"
+        return await q.message.reply_text(f"📦 Order #{oid}\\n👤 {customer_name(o)}\\n📌 {STATUS.get(o['status'],o['status'])}\\n💰 Swiggy amount: ₹{num(o['price'])}\\n💝 Palace charge: ₹{num(o['charge'])}{extra}\\n\\n📜 Updates\\n{history}",reply_markup=Mk([[Btn("🔄 Refresh",callback_data=f"u:detail:{oid}")]]),disable_web_page_preview=True)
     if act == "offer":
         try:
             await q.edit_message_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
@@ -1175,7 +1220,9 @@ async def user_cb(q, ctx, p):
         try:
             info = await mst.regenerate_qr(str(oid))
         except Exception as e:
-            return await q.message.reply_text(f"⚠️ New QR nahi bana: {e}")
+            log.exception("New QR generation failed for order %s",oid)
+            await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
+            return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
         await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Naya QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}", reply_markup=pay_kb(oid))
 
 
@@ -1410,7 +1457,7 @@ async def panel_cb(q, ctx, p):
             return await q.message.reply_text("Order retry ke liye 'new' status me nahi hai.")
         await db.execute("UPDATE dm_mst_tasks SET status='queued',last_error=NULL,updated_at=now() WHERE order_id=$1", oid)
         await event(oid, f"MST retry requested by admin {aid}")
-        spawn(run_accept(ctx.bot, oid))
+        log.info("Order queued for serialized MST processing")
         return await q.message.reply_text(f"🔁 Order #{oid} MST retry queue me daal diya.")
     if act == "list":
         sts = ["awaiting_payment", "processing"] if p[2] == "awaiting_payment" else [p[2]]
@@ -1701,6 +1748,8 @@ async def main():
             raise
         log.info("Doremon bot webhook mode started at %s", public_url)
         spawn(autodeliver(app.bot))
+        await db.execute("UPDATE dm_mst_tasks SET status='queued',updated_at=now() WHERE status='dispatching'")
+        spawn(order_queue_worker(app.bot))
         spawn(zoner_auto_reply_worker())
         spawn(telegram_schedule_worker())
         spawn(tgai_maintenance_worker())
