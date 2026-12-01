@@ -112,16 +112,16 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🟢 🛒 New Order", "🔵 📦 My Orders"],
-    ["🔵 🎁 Today's Offer", "🔵 📜 Service History"],
-    ["🔴 💬 Support", "🟢 ⭐ Rate Us"],
-    ["🟢 💝 Tip", "🔵 📞 Contact"],
-    ["🔵 ℹ️ Help", "🍽️ Order Services"],
+    ["🔵 🎁 Today's Offer", "🔴 💬 Support"],
+    ["🟢 ⭐ Rate Us", "🟢 💝 Tip"],
+    ["🔵 📞 Contact", "🔵 ℹ️ Help"],
+    ["🍽️ Order Services"],
     ["🔴 ❌ Cancel"],
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
     "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
-    "🔵 📜 Service History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
+    "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
     "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror",
     "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
@@ -384,7 +384,8 @@ async def mirror_queue_broadcast(bot):
     rows = await db.fetch("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
     for index, row in enumerate(rows, 1):
         try:
-            await bot.send_message(int(row["user_id"]), f"Tatkal Waiting List position: {index} | Current public status: {stage}")
+            template = await setting("copy_waiting_update", "🕒 Aap Waiting List mein hain.\nAapki position: {position}\nCurrent status: {stage}\nAapki baari aate hi yahin update milega.")
+        await bot.send_message(int(row["user_id"]), template.format(position=index, stage=stage))
         except Exception:
             log.debug("Could not refresh queue position for %s", row["user_id"])
 
@@ -417,7 +418,7 @@ async def mirror_queue_finish(bot, uid, status="completed"):
         cleanup_ok = False
         log.exception("service session cleanup failed for customer %s; provider client quarantined", uid)
         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-        await notify_admins(bot, f"🚨 service session cleanup failed for customer {uid}. Session client quarantined; Tatkal queue SAFETY LOCKED. Admin must verify provider session cleanup before unlocking.")
+        await notify_admins(bot, f"🚨 Customer {uid} ki service safely close confirm nahi ho saki. Nayi requests filhaal pause hain. Admin: connection close verify karke hi waiting list resume karein.")
     await mirror_log(uid, "system", "session", "service session " + (status if cleanup_ok else "failed; cleanup unconfirmed"))
     STATE.pop(uid, None)
     await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
@@ -486,10 +487,9 @@ async def menu_action(update, ctx, act):
             return
         STATE[uid] = {"s": "mst_waiting"}
         await mirror_queue_broadcast(ctx.bot)
+        waiting_copy = await setting("copy_waiting_join", "🕒 Aap Waiting List mein add ho gaye hain.\n\nAapki position: {position}\n\nRequests ko order ke hisaab se handle kiya ja raha hai. Aapki baari aate hi yahin update milega.")
         return await m.reply_text(
-            f"🕒 Tatkal Waiting List mein aapki position: {position}\n"
-            "Ek customer ka session ek waqt mein active rahega. Turn aate hi notify karenge.\n"
-            "🔄 Refresh Queue ya 🔴 ❌ Cancel use kar sakte hain.",
+            waiting_copy.format(position=position),
             reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
         )
     if act == "mine":
@@ -512,8 +512,9 @@ async def menu_action(update, ctx, act):
         if tk:
             return await m.reply_text("🎫 Aapka ticket already open hai. Seedha yahin message likho, admin reply karega.")
         tid = await db.fetchval("INSERT INTO dm_tickets(user_id) VALUES($1) RETURNING id", uid)
-        await notify_admins(ctx.bot, f"🎫 Naya ticket #{tid} from {uid}")
-        return await m.reply_text("🎫 Ticket khul gaya. Apni problem yahin likho.",
+        await notify_admins(ctx.bot, f"🎫 Naya support request #{tid} from {uid}")
+        ticket_open_copy = await setting("copy_ticket_open", "🎫 Aapka support request #{ticket_id} create ho gaya hai. Apni problem ka detail yahin message karein. Hamari team reply karegi.")
+        return await m.reply_text(ticket_open_copy.format(ticket_id=tid),
                                   reply_markup=Mk([[Btn("🔒 Ticket band karo", callback_data=f"u:tclose:{tid}")]]))
     if act == "rate":
         avg, n = await rating()
@@ -965,6 +966,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     menu_key = await db.fetchval("SELECT key FROM dm_menu_items WHERE label=$1 AND enabled=TRUE", t)
     if menu_key:
         return await menu_action(update, ctx, menu_key)
+    open_ticket = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open' ORDER BY id DESC LIMIT 1", uid)
+    if open_ticket and not await is_admin(uid):
+        await notify_admins(ctx.bot, f"🎫 Support #{open_ticket['id']} | Customer {uid}:\n{t}", Mk([[Btn("↩️ Reply", callback_data=f"a:tre:{uid}"), Btn("🔒 Close", callback_data=f"a:tcl:{open_ticket['id']}")]]))
+        return await m.reply_text(await setting("copy_ticket_received", "✅ Aapka message support team ko mil gaya hai. Reply isi chat mein aayega."))
     if uid in STATE:
         return await user_input(update, ctx, uid, t)
     if await is_admin(uid):
@@ -1176,6 +1181,18 @@ async def admin_input(update, ctx, pend, t):
         await event(oid, "Rider details updated; awaiting verification")
         await bot.send_message(o["user_id"], f"🛵 Order #{oid}: rider details received, verification pending.")
         return await m.reply_text(f"✅ Rider details saved for Order #{oid}. Verify from Rider Manager.", reply_markup=await panel_kb())
+    if kind == "copy_edit":
+        key = pend[1]
+        allowed = {"copy_waiting_join","copy_waiting_update","copy_ticket_open","copy_ticket_received"}
+        if key not in allowed: return await m.reply_text("Invalid message option.")
+        if not 1 <= len(t) <= 1200: return await m.reply_text("Text 1–1200 characters ka hona chahiye.")
+        try:
+            t.format(position=1, stage="Service available", ticket_id=1)
+        except (KeyError, ValueError, IndexError):
+            ADMIN_PENDING[m.from_user.id] = pend
+            return await m.reply_text("Placeholder galat hai. Sirf {position}, {stage}, {ticket_id} use karein.")
+        await put_setting(key, t)
+        return await m.reply_text("✅ Customer message save ho gaya.", reply_markup=await panel_kb())
     if kind == "menu_label":
         if not 1 <= len(t) <= 40:
             return await m.reply_text("Label 1–40 characters ka hona chahiye.")
@@ -1716,6 +1733,7 @@ async def panel_kb():
         [B("🛵 Rider Manager", "p:riders")],
         [B("🕒 Queue Monitor", "p:queuestatus"), B(queue_text, "p:queueunlock")],
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
+        [B("📝 Customer Texts", "p:copyedit")],
         [B("🧠 Central System", "p:central:all")],
         [B("🍽️ Service Manager", "p:mst"), B("📢 Broadcast", "p:bcast")],
         [B("🎛 TG AI Control", "p:tgai:home")],
@@ -1799,10 +1817,22 @@ async def panel_cb(q, ctx, p):
             return await q.message.reply_text("Ye option sirf owner ke liye hai.")
         ADMIN_PENDING[aid] = (act,)
         return await q.message.reply_text("Telegram user ki numeric ID bhejo:")
-    if act in ("menulist", "menutoggle", "menurename") and not await is_owner(aid):
+    if act in ("menulist", "menutoggle", "menurename", "copyedit", "copyset") and not await is_owner(aid):
         return await q.message.reply_text("Menu editor sirf owner manage kar sakta hai.")
+    if act == "copyedit":
+        keys = [("copy_waiting_join","Waiting List – first message"),("copy_waiting_update","Waiting List – position update"),("copy_ticket_open","Support – ticket opened"),("copy_ticket_received","Support – message received")]
+        buttons = [[Btn(label, callback_data=f"p:copyset:{key}")] for key,label in keys]
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text("📝 CUSTOMER MESSAGE EDITOR\nPlaceholders: {position}, {stage}, {ticket_id}.", reply_markup=Mk(buttons))
+    if act == "copyset":
+        allowed = {"copy_waiting_join","copy_waiting_update","copy_ticket_open","copy_ticket_received"}
+        key = p[2] if len(p)>2 else ""
+        if key not in allowed: return await q.message.reply_text("Invalid message option.")
+        ADMIN_PENDING[aid] = ("copy_edit", key)
+        current = await setting(key, "")
+        return await q.message.reply_text("Current text:\n" + current + "\n\nNaya text bhejein. Placeholders: {position}, {stage}, {ticket_id}.")
     if act == "menulist":
-        rows = await db.fetch("SELECT key,label,enabled FROM dm_menu_items ORDER BY row_no,position")
+        rows = await db.fetch("SELECT key,label,enabled FROM dm_menu_items WHERE key<>'hist' ORDER BY row_no,position")
         buttons = [[Btn(("🟢 " if r["enabled"] else "⚫ ") + r["label"][:28], callback_data="p:menutoggle:" + r["key"]), Btn("✏️ Rename", callback_data="p:menurename:" + r["key"])] for r in rows]
         buttons.append([Btn("⬅️ Back", callback_data="p:back")])
         return await q.message.reply_text("🧩 MENU EDITOR\n━━━━━━━━━━━━━━━━\nGreen = visible · Grey = hidden\nTap button to show/hide; Rename to edit label.", reply_markup=Mk(buttons))
@@ -2204,7 +2234,7 @@ async def main():
         for position, label in enumerate(row):
             await db.execute("INSERT INTO dm_menu_items(key,label,row_no,position) VALUES($1,$2,$3,$4) ON CONFLICT(key) DO NOTHING", ACTION[label], label, row_no, position)
     await db.execute("UPDATE dm_menu_items SET label='🍽️ Order Services' WHERE key='mst_mirror'")
-    await db.execute("UPDATE dm_menu_items SET label='🔵 📜 Service History' WHERE key='hist'")
+    await db.execute("UPDATE dm_menu_items SET enabled=FALSE WHERE key='hist'")
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("o", cmd_order))
