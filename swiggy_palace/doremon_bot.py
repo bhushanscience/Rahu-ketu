@@ -1477,7 +1477,10 @@ async def panel_cb(q, ctx, p):
         buttons = []
         for r in rows:
             label = f"#{r['id']} · {str(r['customer_name'] or r['user_id'])[:16]} · {'Verified' if r['rider_verified'] else 'Awaiting'}"
-            buttons.append([Btn(label[:60], callback_data=f"p:rideredit:{r['id']}")])
+            row = [Btn(label[:45], callback_data=f"p:rideredit:{r['id']}")]
+            if r["rider_number"] and not r["rider_verified"]:
+                row.append(Btn("✅ Verify", callback_data=f"p:riderverify:{r['id']}"))
+            buttons.append(row)
         buttons.append([Btn("⬅️ Back", callback_data="p:back")])
         return await q.message.reply_text("🛵 RIDER NUMBER MANAGER\nOrder select karke rider number / tracking update karein.", reply_markup=Mk(buttons))
     if act == "rideredit":
@@ -1495,7 +1498,7 @@ async def panel_cb(q, ctx, p):
         await db.execute("UPDATE dm_orders SET rider_verified=TRUE WHERE id=$1", oid)
         await db.execute("UPDATE dm_order_rider_history SET verified=TRUE WHERE order_id=$1 AND id=(SELECT id FROM dm_order_rider_history WHERE order_id=$1 ORDER BY id DESC LIMIT 1)", oid)
         await event(oid, "Rider details verified by admin")
-        await q.get_bot().send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['track'] or 'Awaiting'}", disable_web_page_preview=True)
+        await ctx.bot.send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['track'] or 'Awaiting'}", disable_web_page_preview=True)
         return await q.message.reply_text(f"Order #{oid} rider details verified.", reply_markup=await panel_kb())
     if act == "admins":
         if not await is_owner(aid):
