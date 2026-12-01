@@ -488,8 +488,10 @@ async def input_text(update, text, db, mst, admin_pending):
         PENDING[aid]={"step":"sc_message","target":found[0]}
         return await update.message.reply_text("Scheduled message text bhejo.")
     if step=="bc_message":
-        if not t or len(t)>3500: return await update.message.reply_text("Message 1–3500 characters.")
-        PENDING[aid]={"step":"bc_confirm","targets":st["targets"],"message":t}
+        footer=await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","broadcast_footer")
+        message=(t+"\\n\\n"+footer) if footer else t
+        if not message or len(message)>3500: return await update.message.reply_text("Message plus footer 1–3500 characters.")
+        PENDING[aid]={"step":"bc_confirm","targets":st["targets"],"message":message}
         names="\n".join("• "+x["name"] for x in st["targets"])
         admin_pending.pop(aid,None)
         return await update.message.reply_text(f"⚠️ PREVIEW ({len(st['targets'])} targets)\n{names}\n\n{t[:1000]}",
