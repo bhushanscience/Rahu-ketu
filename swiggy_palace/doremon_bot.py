@@ -427,7 +427,7 @@ async def mirror_queue_watchdog(bot):
             row = await db.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             if row:
                 uid = int(row["user_id"])
-                if str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}):
+                if str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
                     STATE.pop(uid, None)
                     await db.execute("UPDATE dm_mirror_queue SET status='completed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
                     quarantined = bool(getattr(mst, "_MIRROR_QUARANTINED", []))
