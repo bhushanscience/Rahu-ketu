@@ -97,6 +97,8 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS tracking_shared_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS interaction_type TEXT NOT NULL DEFAULT 'food_order';
 CREATE TABLE IF NOT EXISTS dm_mirror_queue(user_id BIGINT PRIMARY KEY, order_id INT, customer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','active','cancelled','completed','failed')), position BIGINT, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), activated_at TIMESTAMPTZ, last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ);
 CREATE INDEX IF NOT EXISTS dm_mirror_queue_order_idx ON dm_mirror_queue(status,joined_at);
+CREATE UNIQUE INDEX IF NOT EXISTS dm_mirror_queue_single_active_idx ON dm_mirror_queue((status)) WHERE status='active';
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS public_stage TEXT NOT NULL DEFAULT 'MST Agent Menu session active';
 CREATE TABLE IF NOT EXISTS dm_order_interactions(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, user_id BIGINT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('customer','provider','system','admin')), kind TEXT NOT NULL DEFAULT 'text', body TEXT, file_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS dm_order_interactions_order_idx ON dm_order_interactions(order_id,created_at);
 CREATE TABLE IF NOT EXISTS dm_order_rider_history(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, rider_number TEXT, tracking_url TEXT, verified BOOLEAN NOT NULL DEFAULT FALSE, updated_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
@@ -2032,6 +2034,7 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5, statement_cache_size=0)
     await db.execute(SCHEMA)
+    await db.execute("UPDATE dm_mirror_queue SET status='waiting',activated_at=NULL WHERE status='active'")
     await tg_ai_control.init(db)
     for owner_id in OWNER_IDS:
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
@@ -2119,6 +2122,8 @@ async def main():
             oid = int(item["order_id"])
             log.error("Order %s has a pre-restart MST payment session; manual payment reconciliation required", oid)
             await notify_admins(app.bot, f"⚠️ Order #{oid}: service restart ke baad MST session recover nahi hua. Customer ko purane QR par dobara payment na karne dein; pehle payment verify karein, phir admin se fresh QR workflow karayein.")
+        spawn(mirror_queue_promote(app.bot))
+        spawn(mirror_queue_watchdog(app.bot))
         spawn(zoner_auto_reply_worker())
         spawn(telegram_schedule_worker())
         spawn(tgai_maintenance_worker())
