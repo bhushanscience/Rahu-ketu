@@ -8,12 +8,22 @@ import json
 import random
 import io
 import os
+import time
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K
 
 TZ = ZoneInfo("Asia/Kolkata")
-PENDING = {}
+class PendingStore(dict):
+    def __setitem__(self, key, value):
+        if isinstance(value, dict): value.setdefault("_created", time.monotonic())
+        super().__setitem__(key, value)
+
+    def setdefault(self, key, default=None):
+        if key not in self: self[key] = {} if default is None else default
+        return self[key]
+
+PENDING = PendingStore()
 DEFAULTS = {
     "paused": False, "feat_broadcast": True, "feat_autoreply": True,
     "feat_schedule": True, "feat_ai": True, "gap_min": 5, "gap_max": 10,
@@ -447,6 +457,9 @@ async def callback(q, ctx, p, db, mst, admin_pending):
 async def input_text(update, text, db, mst, admin_pending):
     aid=update.effective_user.id; st=PENDING.get(aid,{})
     step=st.get("step"); t=(text or "").strip()
+    if step and time.monotonic()-float(st.get("_created",time.monotonic())) > max(1,int(await get(db,"state_ttl_min")))*60:
+        PENDING.pop(aid,None); admin_pending.pop(aid,None)
+        return await update.message.reply_text("TG AI Control input expired. Panel se dobara shuru karo.")
     if step:
         admin_pending[aid]=("tgai",)
     if t.lower() in ("cancel","/cancel"):
