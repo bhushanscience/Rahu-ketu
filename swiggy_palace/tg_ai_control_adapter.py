@@ -49,6 +49,9 @@ async def init(db):
         created_at TIMESTAMPTZ NOT NULL DEFAULT now());
       ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS last_reply_at TIMESTAMPTZ;
       ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS takeover_until TIMESTAMPTZ;
+      ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS last_bot_message_id BIGINT NOT NULL DEFAULT 0;
+      CREATE TABLE IF NOT EXISTS dm_zoner_reply_log(peer_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+      CREATE INDEX IF NOT EXISTS dm_zoner_reply_log_peer_time_idx ON dm_zoner_reply_log(peer_id,created_at);
     """)
     for key, value in DEFAULTS.items():
         await db.execute("INSERT INTO dm_tgai_config(key,value) VALUES($1,$2::jsonb) ON CONFLICT(key) DO NOTHING",
