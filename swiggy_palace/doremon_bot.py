@@ -311,6 +311,9 @@ async def mirror_queue_join(uid, name):
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
             row = await conn.fetchrow("SELECT status,last_activity_at FROM dm_mirror_queue WHERE user_id=$1", uid)
+            locked = await conn.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+            if locked == "1":
+                return "blocked", 0
             # A stale waiter must not retain a slot merely because the watchdog
             # has not reached its next polling tick yet.
             if row and row["status"] == "waiting":
@@ -340,7 +343,6 @@ async def mirror_queue_join(uid, name):
                 )
                 await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'Order Services session started')", session_oid)
                 await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'system','session','Joined Tatkal Waiting List')", session_oid, uid)
-            locked = await conn.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
             active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             if active is None and locked != "1":
                 nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
@@ -404,10 +406,12 @@ async def mirror_queue_start(bot, uid):
     except Exception as exc:
         STATE.pop(uid, None)
         await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+        await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+        await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
         log.exception("Tatkal service activation failed for %s", uid)
         try:
-            await bot.send_message(uid, "⚠️ Services session start nahi ho paya. Queue se hata diya gaya; thodi der baad try karein.")
+            await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch. Aap baad mein dobara try kar sakte hain.", reply_markup=await menu_keyboard())
         except Exception:
             pass
         await notify_admins(bot, f"⚠️ Tatkal queue: customer {uid} ka session start fail hua ({type(exc).__name__}).")
@@ -495,9 +499,20 @@ async def mirror_queue_watchdog(bot):
                 ))
                 # Never count time spent waiting for a provider response as customer inactivity.
                 if inactive and not state.get("busy"):
-                    await mirror_queue_finish(bot, uid, "rejected")
+                    await db.execute(
+                        "UPDATE dm_orders SET status='rejected',note='Customer inactive for 45 seconds' "
+                        "WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1 AND status='active')",
+                        uid,
+                    )
+                    await db.execute(
+                        "INSERT INTO dm_events(order_id,text) "
+                        "SELECT order_id,'Session released: customer inactive for 45 seconds' "
+                        "FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL",
+                        uid,
+                    )
+                    await mirror_queue_finish(bot, uid, "failed")
                     try:
-                        await bot.send_message(uid, "❌ Order Services request reject ho gayi: 45 seconds tak aapki taraf se koi activity nahi mili.", reply_markup=await menu_keyboard())
+                        await bot.send_message(uid, "⌛ 45 seconds tak aapki taraf se activity nahi mili. Aapka Order Services slot release kar diya gaya hai aur next customer ko turn mil gayi.", reply_markup=await menu_keyboard())
                     except Exception:
                         pass
                 elif str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
@@ -548,6 +563,13 @@ async def menu_action(update, ctx, act):
         if old.get("s") == "mst_mirror" and old.get("busy"):
             return await m.reply_text("⏳ Menu load ho raha hai, ek pal ruk jaiye.")
         status, position = await mirror_queue_join(uid, m.from_user.full_name)
+        if status == "blocked":
+            await db.execute("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type,note) VALUES($1,$2,'rejected','service_session','Due to technical glitch')", uid, m.from_user.full_name[:80])
+            await notify_admins(ctx.bot, f"⚠️ Order Services blocked for customer {uid}: provider safety lock is active.")
+            return await m.reply_text(
+                "❌ Order Services request reject ho gayi. Reason: Due to technical glitch. Support se contact kar sakte hain.",
+                reply_markup=await menu_keyboard(),
+            )
         if status == "active":
             await mirror_queue_start(ctx.bot, uid)
             return
@@ -570,15 +592,19 @@ async def menu_action(update, ctx, act):
         return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
                                   reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
     if act == "support":
-        tk = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open'", uid)
-        if tk:
-            return await m.reply_text("🎫 Aapka ticket already open hai. Seedha yahin message likho, admin reply karega.")
         tid = await db.fetchval("INSERT INTO dm_tickets(user_id) VALUES($1) RETURNING id", uid)
         await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'system','Support ticket opened')", tid, uid)
         await notify_admins(ctx.bot, f"🎫 Naya support request #{tid} from {uid}")
-        ticket_open_copy = await setting("copy_ticket_open", "🎫 Aapka support request #{ticket_id} create ho gaya hai. Apni problem ka detail yahin message karein. Hamari team reply karegi.")
-        return await m.reply_text(ticket_open_copy.format(ticket_id=tid),
-                                  reply_markup=Mk([[Btn("🔒 Ticket band karo", callback_data=f"u:tclose:{tid}")]]))
+        STATE[uid] = {"s": "support_ticket", "ticket_id": int(tid)}
+        ticket_open_copy = await setting("copy_ticket_open", "🎫 Aapka support ticket #{ticket_id} create ho gaya. Apna message yahin bhejein.")
+        return await m.reply_text(
+            ticket_open_copy.format(ticket_id=tid),
+            reply_markup=Mk([
+                [Btn("🔒 Close this ticket", callback_data=f"u:tclose:{tid}")],
+                [Btn("📚 My ticket history", callback_data="u:tickets")],
+                [Btn("➕ New ticket", callback_data="u:tnew")],
+            ]),
+        )
     if act == "rate":
         avg, n = await rating()
         return await m.reply_text(f"⭐ Abhi rating: {avg:.1f}/5 ({n} reviews)\nApni rating do:",
@@ -917,6 +943,33 @@ async def zoner_confirm_pending(update: Update, bot, text: str):
     return True
 
 
+async def cmd_resume_services(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owner-only recovery after checking that no provider mirror session remains active."""
+    uid = update.effective_user.id
+    if not await is_owner(uid):
+        return await update.effective_message.reply_text("Sirf owner Order Services resume kar sakta hai.")
+    try:
+        status = await mst.userbot_status()
+    except Exception as exc:
+        log.exception("Order Services recovery status check failed")
+        return await update.effective_message.reply_text(
+            "❌ MST account check nahi ho paya. Order Services safety lock abhi ON rahega. Reason: Due to technical glitch."
+        )
+    if status.get("active_mirror_sessions", 0) or status.get("quarantined_mirror_sessions", 0):
+        return await update.effective_message.reply_text(
+            "⚠️ Abhi provider session active ya quarantine mein hai. Safety lock clear nahi kiya gaya."
+        )
+    if status.get("idle_sessions", 0) < 1:
+        return await update.effective_message.reply_text(
+            "❌ Koi free MST account available nahi hai. SESSION_STRINGS/account connection check karna hoga."
+        )
+    await put_setting("mirror_safety_lock", "0")
+    await update.effective_message.reply_text(
+        "✅ Order Services safety lock clear ho gaya. Ab next request MST Agent bot ko start karne ki koshish karegi."
+    )
+    await mirror_queue_promote(ctx.bot)
+
+
 async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update.effective_user.id):
         return await update.message.reply_text("ZoNer AI admin-only hai.")
@@ -1055,15 +1108,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     normalized_menu = re.sub(r"[^a-z0-9]+", "", t.casefold())
     if normalized_menu in {"adminpanel", "ownerpanel", "zonerownerpanel"}:
         return await menu_action(update, ctx, "admin")
-    menu_key = await db.fetchval("SELECT key FROM dm_menu_items WHERE label=$1 AND enabled=TRUE", t)
-    # Fall back to stable built-in labels if the DB menu has stale emoji/spacing.
-    if not menu_key:
-        menu_key = ACTION.get(t)
-    if not menu_key:
-        if normalized_menu in {"orderservices", "orderservice"}:
-            menu_key = "mst_mirror"
-        elif normalized_menu in {"support", "supportticket", "customersupport"}:
-            menu_key = "support"
+    # Canonical customer actions take priority over stale/custom DB labels.
+    # This prevents an old "Support" menu mapping from hijacking Order Services.
+    if normalized_menu in {"orderservices", "orderservice"}:
+        menu_key = "mst_mirror"
+    elif normalized_menu in {"support", "supportticket", "customersupport"}:
+        menu_key = "support"
+    else:
+        menu_key = await db.fetchval("SELECT key FROM dm_menu_items WHERE label=$1 AND enabled=TRUE", t)
+        if not menu_key:
+            menu_key = ACTION.get(t)
     if menu_key:
         return await menu_action(update, ctx, menu_key)
 
@@ -1072,15 +1126,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid in STATE and not await is_admin(uid):
         return await user_input(update, ctx, uid, t)
 
-    open_ticket = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open' ORDER BY id DESC LIMIT 1", uid)
-    if open_ticket and not await is_admin(uid):
-        await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'customer',$3)", open_ticket["id"], uid, t[:3500])
-        await db.execute("UPDATE dm_tickets SET updated_at=now() WHERE id=$1", open_ticket["id"])
-        await notify_admins(ctx.bot, f"🎫 Support #{open_ticket['id']} | Customer {uid}:\n{t}", Mk([[Btn("↩️ Open Chat", callback_data=f"p:ticket:{open_ticket['id']}"), Btn("🔒 Close", callback_data=f"a:tcl:{open_ticket['id']}")]]))
-        await m.reply_text(await setting("copy_ticket_received", "✅ Aapka message support team ko mil gaya hai. Reply isi chat mein aayega."))
-        if await support_ai_reply(ctx.bot, int(open_ticket["id"]), uid, t):
-            return
-        return
     if uid in STATE:
         return await user_input(update, ctx, uid, t)
     if await is_admin(uid):
@@ -1099,6 +1144,18 @@ async def user_input(update, ctx, uid, t):
     m = update.message
     st = STATE[uid]
     s = st["s"]
+    if s == "support_ticket":
+        tid = int(st.get("ticket_id") or 0)
+        ticket = await db.fetchrow("SELECT id,status FROM dm_tickets WHERE id=$1 AND user_id=$2", tid, uid)
+        if not ticket or ticket["status"] != "open":
+            STATE.pop(uid, None)
+            return await m.reply_text("Ye ticket closed hai. Support se naya ticket open karein.", reply_markup=await menu_keyboard())
+        await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'customer',$3)", tid, uid, t[:3500])
+        await db.execute("UPDATE dm_tickets SET updated_at=now() WHERE id=$1", tid)
+        await notify_admins(ctx.bot, f"🎫 Support #{tid} | Customer {uid}:\n{t}", Mk([[Btn("↩️ Open Chat", callback_data=f"p:ticket:{tid}"), Btn("🔒 Close", callback_data=f"a:tcl:{tid}")]]))
+        await m.reply_text(await setting("copy_ticket_received", "✅ Aapka message support team ko mil gaya hai. Reply isi chat mein aayega."))
+        await support_ai_reply(ctx.bot, tid, uid, t)
+        return
     if s == "mst_mirror" and not st.get("busy"):
         await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
     if s == "mst_waiting":
@@ -1144,7 +1201,10 @@ async def user_input(update, ctx, uid, t):
         except Exception:
             st["busy"] = False
             log.exception("Customer services menu action failed")
-            return await m.reply_text("⚠️ Request abhi complete nahi hui. Latest keyboard se dobara try karein.")
+            await mirror_queue_finish(ctx.bot, uid, "failed")
+            await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+            await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
+            return await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
     if s == "cart":
         u = link(t, "swig.gy", "/gc/")
         if not u:
@@ -1380,7 +1440,10 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         st["busy"] = False
         log.exception("Customer service media relay failed")
-        return await m.reply_text("⚠️ File forward nahi ho payi. File chhoti karke dobara try karein.")
+        await mirror_queue_finish(ctx.bot, uid, "failed")
+        await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+        await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
+        return await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
 
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
@@ -1406,7 +1469,10 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             st["busy"] = False
             log.exception("Customer services menu photo relay failed")
-            await m.reply_text("⚠️ Photo forward nahi ho payi. Dobara try karein.")
+            await mirror_queue_finish(ctx.bot, uid, "failed")
+            await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+            await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
+            await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
     elif not await is_admin(uid):
         expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND payment_qr_requested_at IS NOT NULL AND payment_deadline_at < now() ORDER BY id DESC LIMIT 1", uid)
         if expired:
@@ -1416,13 +1482,36 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 
+def brand_mst_reply(message):
+    """Add Swiggy Palace branding while preserving the provider's original wording and facts."""
+    body = str(message or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not body:
+        return "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━"
+    if body.startswith("✨ SWIGGY PALACE UPDATE"):
+        return body
+    return "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━\n\n" + body + "\n\n— Swiggy Palace"
+
+
+async def send_branded_mst_text(bot, uid, message):
+    """Send the full branded response in Telegram-safe chunks without dropping details."""
+    formatted = brand_mst_reply(message)
+    while len(formatted) > 3900:
+        cut = formatted.rfind("\n", 0, 3900)
+        if cut < 1200:
+            cut = 3900
+        await bot.send_message(uid, formatted[:cut], disable_web_page_preview=False)
+        formatted = formatted[cut:].lstrip("\n")
+    if formatted:
+        await bot.send_message(uid, formatted, disable_web_page_preview=False)
+
+
 async def deliver_mst_mirror(bot, uid, updates):
-    """Show provider content in chat, but keep all choices on the persistent reply keyboard."""
+    """Brand every MST response while keeping provider choices on the persistent reply keyboard."""
     st = STATE.get(uid)
     if not st or st.get("s") != "mst_mirror":
         return
     if not updates:
-        return await bot.send_message(uid, "ℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.")
+        return await bot.send_message(uid, "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━\nℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.")
     latest_buttons = []
     latest_button_message_id = None
     for item in updates[:8]:
@@ -1443,12 +1532,20 @@ async def deliver_mst_mirror(bot, uid, updates):
         elif media:
             await mirror_log(uid, "provider", item.get("media_kind") or "media", "[provider media]")
         if media:
-            if item.get("media_kind") == "photo":
-                await bot.send_photo(uid, media, caption=text[:900] or None)
+            caption = brand_mst_reply(text) if text else "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━"
+            if len(caption) <= 900:
+                if item.get("media_kind") == "photo":
+                    await bot.send_photo(uid, media, caption=caption)
+                else:
+                    await bot.send_document(uid, media, caption=caption)
             else:
-                await bot.send_document(uid, media, caption=text[:900] or None)
+                if item.get("media_kind") == "photo":
+                    await bot.send_photo(uid, media)
+                else:
+                    await bot.send_document(uid, media)
+                await send_branded_mst_text(bot, uid, text)
         elif text:
-            await bot.send_message(uid, text[:3900], disable_web_page_preview=False)
+            await send_branded_mst_text(bot, uid, text)
         if item.get("buttons"):
             latest_buttons = item["buttons"]
             latest_button_message_id = int(item["message_id"])
@@ -1472,7 +1569,7 @@ async def deliver_mst_mirror(bot, uid, updates):
         keyboard.append(["⬅️ Main Menu"])
         st["mirror_map"] = mapping
         await bot.send_message(
-            uid, "👇 Options keyboard mein hain.",
+            uid, "✨ SWIGGY PALACE • OPTIONS\n👇 Neeche se option chunein.",
             reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
         )
 
@@ -1769,13 +1866,42 @@ async def user_cb(q, ctx, p):
         await db.execute("INSERT INTO dm_reviews(user_id,stars) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET stars=$2, ts=now()", uid, int(p[2]))
         avg, n = await rating()
         return await q.message.reply_text(f"🙏 Thanks! Rating: ⭐ {avg:.1f}/5 ({n} reviews)")
+    if act == "tickets":
+        rows = await db.fetch("SELECT id,status,created_at,updated_at FROM dm_tickets WHERE user_id=$1 ORDER BY id DESC LIMIT 20", uid)
+        if not rows:
+            return await q.message.reply_text("📚 Abhi koi support ticket history nahi hai.", reply_markup=Mk([[Btn("➕ New ticket", callback_data="u:tnew")]]))
+        buttons = [[Btn(f"#{r['id']} · {'🟢 Open' if r['status']=='open' else '🔒 Closed'}", callback_data=f"u:ticket:{r['id']}")] for r in rows]
+        buttons += [[Btn("➕ New ticket", callback_data="u:tnew")]]
+        return await q.message.reply_text("📚 Aapki Support Ticket History:", reply_markup=Mk(buttons))
+    if act == "tnew":
+        tid = await db.fetchval("INSERT INTO dm_tickets(user_id) VALUES($1) RETURNING id", uid)
+        await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'system','Support ticket opened')", tid, uid)
+        STATE[uid] = {"s": "support_ticket", "ticket_id": int(tid)}
+        await notify_admins(bot, f"🎫 Naya support request #{tid} from {uid}")
+        return await q.message.reply_text(f"🎫 Naya ticket #{tid} open hai. Apna message bhejein.", reply_markup=Mk([[Btn("🔒 Close this ticket", callback_data=f"u:tclose:{tid}")],[Btn("📚 My ticket history", callback_data="u:tickets")]]))
+    if act == "ticket":
+        tid = int(p[2])
+        ticket = await db.fetchrow("SELECT id,status FROM dm_tickets WHERE id=$1 AND user_id=$2", tid, uid)
+        if not ticket:
+            return await q.message.reply_text("Ticket nahi mila.")
+        msgs = await db.fetch("SELECT sender_type,body,created_at FROM dm_support_messages WHERE ticket_id=$1 ORDER BY id DESC LIMIT 15", tid)
+        history = "\n\n".join(f"{r['sender_type'].upper()}: {r['body'][:700]}" for r in reversed(msgs)) or "Abhi koi message nahi."
+        if ticket["status"] == "open":
+            STATE[uid] = {"s": "support_ticket", "ticket_id": tid}
+            controls = [[Btn("🔒 Close this ticket", callback_data=f"u:tclose:{tid}")]]
+        else:
+            controls = []
+        controls.append([Btn("📚 All tickets", callback_data="u:tickets"), Btn("➕ New ticket", callback_data="u:tnew")])
+        return await q.message.reply_text(f"🎫 Ticket #{tid} · {'OPEN' if ticket['status']=='open' else 'CLOSED'}\n\n{history}\n\n" + ("Reply bhejne ke liye isi chat mein message likhein." if ticket["status"]=="open" else "Ye ticket closed hai; history read-only hai."), reply_markup=Mk(controls))
     if act == "tclose":
         tid = int(p[2])
         r = await db.fetchrow("UPDATE dm_tickets SET status='closed',closed_at=now(),updated_at=now(),ai_enabled=FALSE WHERE id=$1 AND user_id=$2 RETURNING id", tid, uid)
         if r:
             await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'system','Ticket closed by customer')", tid, uid)
             await notify_admins(bot, f"🔒 Customer ne Support #{tid} close kiya.")
-        return await q.message.reply_text("🔒 Ticket band ho gaya.")
+            if STATE.get(uid, {}).get("ticket_id") == tid:
+                STATE.pop(uid, None)
+        return await q.message.reply_text("🔒 Ticket band ho gaya.", reply_markup=Mk([[Btn("📚 My ticket history", callback_data="u:tickets")],[Btn("➕ New ticket", callback_data="u:tnew")]]))
     oid = int(p[2])
     o = await order(oid)
     if not o or o["user_id"] != uid:
@@ -2427,6 +2553,7 @@ async def main():
     app.add_handler(CommandHandler("channels", central_command))
     app.add_handler(CommandHandler("bots", central_command))
     app.add_handler(CommandHandler("ai", cmd_ai))
+    app.add_handler(CommandHandler("resume_services", cmd_resume_services))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_mirror_media))
