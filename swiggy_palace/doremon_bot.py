@@ -1231,7 +1231,7 @@ async def run_accept(bot, oid):
         caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ Payment 2 minutes ke andar complete karo.",
         reply_markup=pay_kb(oid),
     )
-    await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
+    await db.execute("UPDATE dm_orders SET payment_qr_requested_at=now(),payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
     spawn(qr_expiry_watch(bot, oid))
     fid = await setting("palace_qr")
     if charge > 0:
@@ -1381,7 +1381,7 @@ async def user_cb(q, ctx, p):
             await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
             return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
         await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Updated payment QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ Payment 2 minutes ke andar complete karein.", reply_markup=pay_kb(oid))
-        await db.execute("UPDATE dm_orders SET payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
+        await db.execute("UPDATE dm_orders SET payment_qr_requested_at=now(),payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
         spawn(qr_expiry_watch(bot, oid))
 
 
