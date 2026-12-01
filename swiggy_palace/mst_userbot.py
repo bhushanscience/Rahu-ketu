@@ -645,3 +645,24 @@ async def leave_dialog(peer_id):
         return True
     finally:
         _pool.put_nowait(client)
+
+
+async def delete_dialog_message_ids(peer_id, message_ids):
+    """Delete only explicitly recorded owner-authored message IDs in one dialog."""
+    ids = sorted({int(x) for x in (message_ids or []) if int(x) > 0})
+    if not ids or len(ids) > 100:
+        raise ValueError("1–100 explicit message IDs required.")
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await _resolve_dialog_entity(client, peer_id)
+        owned = []
+        for msg_id in ids:
+            msg = await client.get_messages(entity, ids=msg_id)
+            if msg and getattr(msg, "out", False):
+                owned.append(msg_id)
+        if owned:
+            await client.delete_messages(entity, owned)
+        return len(owned)
+    finally:
+        _pool.put_nowait(client)
