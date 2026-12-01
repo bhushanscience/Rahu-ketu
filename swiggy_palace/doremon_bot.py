@@ -101,7 +101,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS interaction_type TEXT NOT NULL DE
 CREATE TABLE IF NOT EXISTS dm_mirror_queue(user_id BIGINT PRIMARY KEY, order_id INT, customer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','active','cancelled','completed','failed')), position BIGINT, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), activated_at TIMESTAMPTZ, last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ);
 CREATE INDEX IF NOT EXISTS dm_mirror_queue_order_idx ON dm_mirror_queue(status,joined_at);
 CREATE UNIQUE INDEX IF NOT EXISTS dm_mirror_queue_single_active_idx ON dm_mirror_queue((status)) WHERE status='active';
-ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS public_stage TEXT NOT NULL DEFAULT 'MST Agent Menu session active';
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS public_stage TEXT NOT NULL DEFAULT 'Order Services session active';
 CREATE TABLE IF NOT EXISTS dm_order_interactions(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, user_id BIGINT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('customer','provider','system','admin')), kind TEXT NOT NULL DEFAULT 'text', body TEXT, file_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS dm_order_interactions_order_idx ON dm_order_interactions(order_id,created_at);
 CREATE TABLE IF NOT EXISTS dm_order_rider_history(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, rider_number TEXT, tracking_url TEXT, verified BOOLEAN NOT NULL DEFAULT FALSE, updated_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
@@ -112,7 +112,7 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🟢 🛒 New Order", "🔵 📦 My Orders"],
-    ["🔵 🎁 Today's Offer", "🔵 📜 Userbot History"],
+    ["🔵 🎁 Today's Offer", "🔵 📜 Service History"],
     ["🔴 💬 Support", "🟢 ⭐ Rate Us"],
     ["🟢 💝 Tip", "🔵 📞 Contact"],
     ["🔵 ℹ️ Help", "🍽️ Order Services"],
@@ -121,8 +121,8 @@ MENU = [
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
     "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
-    "🔵 📜 Userbot History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
-    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🧩 MST Agent Menu": "mst_mirror",
+    "🔵 📜 Service History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
+    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🧩 Order Services": "mst_mirror",
     "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
@@ -313,7 +313,7 @@ async def mirror_queue_join(uid, name):
                     "INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status,joined_at,last_activity_at) VALUES($1,$2,$3,'waiting',now(),now()) ON CONFLICT(user_id) DO UPDATE SET order_id=EXCLUDED.order_id,customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),ended_at=NULL",
                     uid, session_oid, (name or "Customer")[:80],
                 )
-                await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'MST Agent Menu session started')", session_oid)
+                await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'Order Services session started')", session_oid)
                 await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'system','session','Joined Tatkal Waiting List')", session_oid, uid)
             locked = await conn.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
             active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
@@ -415,10 +415,10 @@ async def mirror_queue_finish(bot, uid, status="completed"):
         await mst.mirror_close(str(uid))
     except Exception:
         cleanup_ok = False
-        log.exception("MST session cleanup failed for customer %s; provider client quarantined", uid)
+        log.exception("service session cleanup failed for customer %s; provider client quarantined", uid)
         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-        await notify_admins(bot, f"🚨 MST session cleanup failed for customer {uid}. Session client quarantined; Tatkal queue SAFETY LOCKED. Admin must verify provider session cleanup before unlocking.")
-    await mirror_log(uid, "system", "session", "MST session " + (status if cleanup_ok else "failed; cleanup unconfirmed"))
+        await notify_admins(bot, f"🚨 service session cleanup failed for customer {uid}. Session client quarantined; Tatkal queue SAFETY LOCKED. Admin must verify provider session cleanup before unlocking.")
+    await mirror_log(uid, "system", "session", "service session " + (status if cleanup_ok else "failed; cleanup unconfirmed"))
     STATE.pop(uid, None)
     await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
     await mirror_queue_promote(bot)
@@ -466,7 +466,7 @@ async def menu_action(update, ctx, act):
         return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=await menu_keyboard())
     old = STATE.get(uid, {})
     if old.get("s") == "mst_mirror" and act == "mst_mirror":
-        return await m.reply_text("🍽️ Aapka MST Agent Menu session already active hai.")
+        return await m.reply_text("🍽️ Aapka Order Services session already active hai.")
     if old.get("s") == "mst_mirror" and act != "mst_mirror":
         await mirror_queue_finish(ctx.bot, uid, "completed")
     elif old.get("s") == "mst_waiting" and act != "mst_mirror":
@@ -501,9 +501,9 @@ async def menu_action(update, ctx, act):
     if act == "hist":
         rows = await db.fetch("SELECT i.order_id,i.direction,i.kind,i.body,i.created_at FROM dm_order_interactions i JOIN dm_orders o ON o.id=i.order_id WHERE i.user_id=$1 AND o.interaction_type=$2 ORDER BY i.id DESC LIMIT 20", uid, "service_session")
         if not rows:
-            return await m.reply_text("Userbot History abhi khali hai.")
+            return await m.reply_text("Service History abhi khali hai.")
         lines = [f"#{r['order_id']} · {when(r['created_at'])} · {r['direction']} / {r['kind']} - {(r['body'] or '[media]')[:180]}" for r in rows]
-        return await m.reply_text("📜 USERBOT HISTORY\n━━━━━━━━━━━━━━━━\n" + "\n\n".join(lines), disable_web_page_preview=True)
+        return await m.reply_text("📜 SERVICE HISTORY\n━━━━━━━━━━━━━━━━\n" + "\n\n".join(lines), disable_web_page_preview=True)
     if act == "offer":
         return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
                                   reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
@@ -564,8 +564,8 @@ async def zoner_context():
     tickets = await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'")
     tasks = await db.fetch("SELECT status, COUNT(*) AS n FROM dm_mst_tasks GROUP BY status")
     order_summary = ", ".join(f"{r['status']}={r['n']}" for r in counts) or "no orders"
-    task_summary = ", ".join(f"{r['status']}={r['n']}" for r in tasks) or "no MST tasks"
-    return f"Orders by status: {order_summary}. Open support tickets: {tickets}. MST tasks: {task_summary}."
+    task_summary = ", ".join(f"{r['status']}={r['n']}" for r in tasks) or "no service tasks"
+    return f"Orders by status: {order_summary}. Open support tickets: {tickets}. service tasks: {task_summary}."
 
 
 
@@ -1048,7 +1048,7 @@ async def user_input(update, ctx, uid, t):
                 o["id"],
             )
             if accepted:
-                await event(o["id"], "Auto accepted; MST workflow started directly")
+                await event(o["id"], "Auto accepted; order workflow started directly")
                 spawn(run_accept(ctx.bot, int(o["id"])))
                 o = await order(o["id"])
                 await notify_admins(ctx.bot, "🤖 AUTO-ACCEPTED ORDER\\n" + card(o), admin_kb(o))
@@ -1475,13 +1475,13 @@ async def run_accept(bot, oid):
             oid, str(e)[:1000]
         )
         await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1 AND status='processing'", oid)
-        await event(oid, f"MST direct dispatch failed ({type(e).__name__})")
+        await event(oid, f"service processing dispatch failed ({type(e).__name__})")
         try:
             await bot.send_message(o["user_id"], f"⚠️ Order #{oid} abhi start nahi ho paya. Please Support se contact karein. Payment na karein jab tak nayi payment details na milen.")
         except Exception:
             log.warning("Could not notify customer about MST failure for order %s", oid)
-        await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) MST direct dispatch failed: {type(e).__name__}: {str(e)[:500]}")
-        log.exception("MST direct dispatch failed for order %s", oid)
+        await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) service processing dispatch failed: {type(e).__name__}: {str(e)[:500]}")
+        log.exception("service processing dispatch failed for order %s", oid)
         return
     price = None
     if info.get("amount"):
@@ -1717,7 +1717,7 @@ async def panel_kb():
         [B("🕒 Queue Monitor", "p:queuestatus"), B(queue_text, "p:queueunlock")],
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("🧠 Central System", "p:central:all")],
-        [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
+        [B("🤖 Service Manager", "p:mst"), B("📢 Broadcast", "p:bcast")],
         [B("🎛 TG AI Control", "p:tgai:home")],
         [B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
@@ -1751,7 +1751,7 @@ async def panel_cb(q, ctx, p):
         )
     if act == "queueunlockconfirm":
         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','0') ON CONFLICT(key) DO UPDATE SET value='0'")
-        await db.execute("INSERT INTO dm_events(order_id,text) VALUES(NULL,$1)", f"Admin {aid} manually verified MST provider session and unlocked Tatkal queue")
+        await db.execute("INSERT INTO dm_events(order_id,text) VALUES(NULL,$1)", f"Admin {aid} manually verified service connection and unlocked Tatkal queue")
         await q.message.reply_text("🔓 Queue safety lock removed by admin confirmation.")
         await mirror_queue_promote(ctx.bot)
         return await q.message.reply_text("Admin Panel", reply_markup=await panel_kb())
@@ -1830,7 +1830,7 @@ async def panel_cb(q, ctx, p):
         return await q.message.reply_text(
             f"ORDER RECEIVE MODE: {mode.upper()}\\n\\n"
             "MANUAL: order aayega, admin Accept/Reject karega.\\n"
-            "AUTO: order aate hi accept hoga aur MST workflow start hoga. Charge negotiation pending hone par order manual review mein rahega.",
+            "AUTO: order aate hi accept hoga aur order workflow start hoga. Charge negotiation pending hone par order manual review mein rahega.",
             reply_markup=Mk([
                 [Btn(("ACTIVE " if mode == "manual" else "") + "Manual Receive", callback_data="p:ordermode:set:manual")],
                 [Btn(("ACTIVE " if mode == "auto" else "") + "Auto Receive", callback_data="p:ordermode:set:auto")],
@@ -1891,19 +1891,19 @@ async def panel_cb(q, ctx, p):
             f"MST activity: running {summary.get('running',0)} · waiting payment {summary.get('waiting_payment',0)} · failed {summary.get('failed',0)}\n\n"
             "Commands: chats scan/search/read, selected chat ko message/forward, mark read, own messages delete, group/channel leave, mute/unmute, scheduled message, private chat auto-reply with custom instruction, order status.\n"
             "Har write/destructive action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\n"
-            "Parallel capacity configured MST sessions par depend karti hai (maximum target 15)."
+            "Parallel capacity configured service sessions par depend karti hai (maximum target 15)."
         )
         if status.get("error"):
             text += "\nSession status: " + status["error"]
         return await q.message.reply_text(text, reply_markup=Mk([
             [Btn("💬 Ask AI Manager", callback_data="p:mstaiask"), Btn("🔄 Refresh", callback_data="p:mstai")],
-            [Btn("📋 MST Activity", callback_data="p:mst")],
+            [Btn("📋 Service Activity", callback_data="p:mst")],
             [Btn("⬅️ Main Panel", callback_data="p:back")],
         ]))
     if act == "mstaiask":
         ADMIN_PENDING[aid] = ("mst_ai",)
         return await q.message.reply_text(
-            "🧠 MST AI Manager ready. Apna command text mein bhejo ya voice note bhejo.\n"
+            "🧠 Service AI Manager ready. Apna command text mein bhejo ya voice note bhejo.\n"
             "Example: 'MST chats scan karo', 'recent messages read karo from @username', 'Order 25 ka status batao'.\n"
             "Message send/mute/auto-reply jaise changes preview + confirmation ke baad hi honge."
         )
@@ -1913,12 +1913,12 @@ async def panel_cb(q, ctx, p):
             ORDER BY t.updated_at DESC LIMIT 15""")
         counts = await db.fetch("SELECT status,COUNT(*) n FROM dm_mst_tasks GROUP BY status")
         summary = {r["status"]: r["n"] for r in counts}
-        msg = ("🤖 MST USERBOT CONTROL\n"
+        msg = ("🤖 SERVICE CONTROL PANEL\n"
                f"⚙️ Running: {summary.get('running',0)} | ❌ Failed: {summary.get('failed',0)}\n"
                f"💳 Waiting payment: {summary.get('waiting_payment',0)}\n"
                f"✅ Completed: {summary.get('completed',0)} | ❌ Failed: {summary.get('failed',0)}\n\n")
         if not rows:
-            return await q.message.reply_text(msg + "Abhi koi MST task record nahi hai.", reply_markup=Mk([
+            return await q.message.reply_text(msg + "Abhi koi service task record nahi hai.", reply_markup=Mk([
                 [Btn("🧠 AI Manager", callback_data="p:mstai")],
                 [Btn("⬅️ Main Panel", callback_data="p:back")],
             ]))
@@ -1934,22 +1934,22 @@ async def panel_cb(q, ctx, p):
         o = await order(oid)
         if not t or not o:
             return await q.message.reply_text("Task/order record nahi mila.")
-        out = (f"🤖 MST Task · Order #{oid}\nStatus: {t['status']}\nAttempts: {t['attempts']}\n"
+        out = (f"🤖 Service Task · Order #{oid}\nStatus: {t['status']}\nAttempts: {t['attempts']}\n"
                f"Updated: {when(t['updated_at'])}\nLast error: {(t['last_error'] or '-')[:700]}\n\n" + card(o))
-        kb = Mk([[Btn("🔁 Retry MST", callback_data=f"p:mretry:{oid}")]]) if t["status"] == "failed" and o["status"] == "new" else None
+        kb = Mk([[Btn("🔁 Retry Service", callback_data=f"p:mretry:{oid}")]]) if t["status"] == "failed" and o["status"] == "new" else None
         return await q.message.reply_text(out, reply_markup=kb, disable_web_page_preview=True)
     if act == "mretry":
         oid = int(p[2])
         t = await db.fetchrow("SELECT status FROM dm_mst_tasks WHERE order_id=$1", oid)
         if not t or t["status"] != "failed":
-            return await q.message.reply_text("Sirf failed MST task retry ho sakta hai.")
+            return await q.message.reply_text("Sirf failed service task retry ho sakta hai.")
         r = await db.fetchrow("UPDATE dm_orders SET status='processing' WHERE id=$1 AND status='new' RETURNING id", oid)
         if not r:
             return await q.message.reply_text("Order retry ke liye 'new' status me nahi hai.")
         await db.execute("UPDATE dm_mst_tasks SET status='running',last_error=NULL,updated_at=now() WHERE order_id=$1", oid)
-        await event(oid, f"MST direct retry requested by admin {aid}")
+        await event(oid, f"service processing retry requested by admin {aid}")
         spawn(run_accept(ctx.bot, oid))
-        return await q.message.reply_text(f"🔁 Order #{oid} MST direct retry start kar diya.")
+        return await q.message.reply_text(f"🔁 Order #{oid} service processing retry start kar diya.")
     if act == "list":
         sts = ["awaiting_payment", "processing"] if p[2] == "awaiting_payment" else [p[2]]
         rows = await db.fetch("SELECT o.id,o.user_id,o.priority,COALESCE(o.customer_name,o.customer_username,u.name,'Name not provided') AS customer_name FROM dm_orders o LEFT JOIN dm_users u ON u.id=o.user_id WHERE o.status=ANY($1) ORDER BY o.priority DESC,o.id DESC LIMIT 20", sts)
@@ -2079,7 +2079,7 @@ async def telegram_schedule_worker():
 
 
 async def zoner_auto_reply_worker():
-    """Poll only explicitly enabled private chats, using the existing pooled MST session."""
+    """Poll only explicitly enabled private chats, using the existing pooled service session."""
     while True:
         await asyncio.sleep(20)
         try:
@@ -2204,7 +2204,7 @@ async def main():
         for position, label in enumerate(row):
             await db.execute("INSERT INTO dm_menu_items(key,label,row_no,position) VALUES($1,$2,$3,$4) ON CONFLICT(key) DO NOTHING", ACTION[label], label, row_no, position)
     await db.execute("UPDATE dm_menu_items SET label='🍽️ Order Services' WHERE key='mst_mirror'")
-    await db.execute("UPDATE dm_menu_items SET label='🔵 📜 Userbot History' WHERE key='hist'")
+    await db.execute("UPDATE dm_menu_items SET label='🔵 📜 Service History' WHERE key='hist'")
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("o", cmd_order))
@@ -2268,7 +2268,7 @@ async def main():
         for item in legacy:
             oid = int(item["order_id"])
             await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1 AND status='processing'", oid)
-            await event(oid, "Old queued MST task moved to manual review; direct accept required")
+            await event(oid, "Old queued service task moved to manual review; direct accept required")
         if legacy:
             await notify_admins(app.bot, f"⚠️ {len(legacy)} purane MST queue order manual review mein wapas aaye hain. Admin panel se order dobara Accept karein; koi payment request nahi bheji gayi.")
         spawn(autodeliver(app.bot))
@@ -2276,7 +2276,7 @@ async def main():
         # Direct processing mode: no serialized order queue or worker.
         orphaned = await db.fetch(
             """UPDATE dm_mst_tasks t SET status='orphaned_payment',
-               last_error='Service restarted; previous in-memory MST session is unavailable',
+               last_error='Service restarted; previous in-memory service session is unavailable',
                updated_at=now()
                FROM dm_orders o
                WHERE o.id=t.order_id AND o.status='awaiting_payment'
@@ -2286,7 +2286,7 @@ async def main():
         for item in orphaned:
             oid = int(item["order_id"])
             log.error("Order %s has a pre-restart MST payment session; manual payment reconciliation required", oid)
-            await notify_admins(app.bot, f"⚠️ Order #{oid}: service restart ke baad MST session recover nahi hua. Customer ko purane QR par dobara payment na karne dein; pehle payment verify karein, phir admin se fresh QR workflow karayein.")
+            await notify_admins(app.bot, f"⚠️ Order #{oid}: service restart ke baad service session recover nahi hua. Customer ko purane QR par dobara payment na karne dein; pehle payment verify karein, phir admin se fresh QR workflow karayein.")
         spawn(mirror_queue_promote(app.bot))
         spawn(mirror_queue_watchdog(app.bot))
         spawn(zoner_auto_reply_worker())
