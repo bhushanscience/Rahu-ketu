@@ -42,7 +42,9 @@ async def init(db):
 
 async def get(db, key):
     v = await db.fetchval("SELECT value FROM dm_tgai_config WHERE key=$1", key)
-    return DEFAULTS[key] if v is None else v
+    if v is None:
+        return DEFAULTS[key]
+    return json.loads(v) if isinstance(v, str) else v
 
 async def put(db, key, value, aid):
     await db.execute("""INSERT INTO dm_tgai_config(key,value,updated_by,updated_at)
@@ -210,6 +212,8 @@ async def callback(q, ctx, p, db, mst, admin_pending):
 async def input_text(update, text, db, mst, admin_pending):
     aid=update.effective_user.id; st=PENDING.get(aid,{})
     step=st.get("step"); t=(text or "").strip()
+    if step:
+        admin_pending[aid]=("tgai",)
     if t.lower() in ("cancel","/cancel"):
         PENDING.pop(aid,None); return await update.message.reply_text("Cancelled.")
     if step in ("bc_targets","ar_target","sc_target"):
@@ -238,6 +242,7 @@ async def input_text(update, text, db, mst, admin_pending):
         if not t or len(t)>3500: return await update.message.reply_text("Message 1–3500 characters.")
         PENDING[aid]={"step":"bc_confirm","targets":st["targets"],"message":t}
         names="\n".join("• "+x["name"] for x in st["targets"])
+        admin_pending.pop(aid,None)
         return await update.message.reply_text(f"⚠️ PREVIEW ({len(st['targets'])} targets)\n{names}\n\n{t[:1000]}",
           reply_markup=K([[btn("✅ Confirm Send","bc_send"),btn("❌ Cancel","home")]]))
     if step=="ar_instruction":
@@ -246,7 +251,7 @@ async def input_text(update, text, db, mst, admin_pending):
           VALUES($1,$2,$3,'natural Hinglish',$4,TRUE,0,$5) ON CONFLICT(peer_id) DO UPDATE SET
           target_name=EXCLUDED.target_name,peer_type=EXCLUDED.peer_type,instruction=EXCLUDED.instruction,enabled=TRUE,updated_at=now()""",
           x["id"],x["name"],x["kind"],t[:500],aid)
-        PENDING.pop(aid,None); await log(db,aid,"autoreply_add",x["name"])
+        PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"autoreply_add",x["name"])
         return await update.message.reply_text("✅ Auto-reply saved.",reply_markup=K([[btn("⬅️ Auto-Reply","autoreply")]]))
     if step=="sc_message":
         if not t or len(t)>3500: return await update.message.reply_text("Message 1–3500 characters.")
@@ -257,7 +262,7 @@ async def input_text(update, text, db, mst, admin_pending):
         x=st["target"]
         await db.execute("INSERT INTO dm_telegram_schedules(peer_id,target_name,message,send_at,created_by) VALUES($1,$2,$3,now()+($4*interval '1 minute'),$5)",
                          x["id"],x["name"],st["message"],int(t),aid)
-        PENDING.pop(aid,None); await log(db,aid,"schedule_add",x["name"])
+        PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"schedule_add",x["name"])
         return await update.message.reply_text("✅ Schedule saved.",reply_markup=K([[btn("⬅️ Schedules","schedules")]]))
     if step=="setting_value":
         key=st["key"]
@@ -269,11 +274,11 @@ async def input_text(update, text, db, mst, admin_pending):
             return await update.message.reply_text("Min gap max gap se bada nahi ho sakta.")
         if key=="gap_max" and value<int(await get(db,"gap_min")):
             return await update.message.reply_text("Max gap min gap se chhota nahi ho sakta.")
-        await put(db,key,value,aid); PENDING.pop(aid,None)
+        await put(db,key,value,aid); PENDING.pop(aid,None); admin_pending.pop(aid,None)
         return await update.message.reply_text("✅ Setting saved.",reply_markup=K([[btn("⬅️ Settings","settings")]]))
     if step=="list_add":
         key=st["key"]; vals=await get(db,key); val=t.lstrip("@")
         if val and val not in vals: vals.append(val); await put(db,key,vals,aid)
-        PENDING.pop(aid,None)
+        PENDING.pop(aid,None); admin_pending.pop(aid,None)
         return await update.message.reply_text("✅ List updated.",reply_markup=K([[btn("⬅️ Control Center","control")]]))
     return await update.message.reply_text("TG AI Control input expired. Panel se dobara shuru karo.")
