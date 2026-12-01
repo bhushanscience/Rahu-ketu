@@ -186,10 +186,10 @@ class MstSession:
         self.quote_msg_id = int(m.id)
         self.quote_text = m.message or ""
         amount = re.search(
-            r"(?:Final Payable Amount|Amount)\\s*:\\s*[₹Rs.\\s]*([\\d,]+(?:\\.\\d{1,2})?)",
+            r"(?:Final Payable Amount|Amount)\s*:\s*[₹Rs.\s]*([\d,]+(?:\.\d{1,2})?)",
             self.quote_text, re.IGNORECASE,
         )
-        order_id = re.search(r"Order ID:\\s*(\\d+)", self.quote_text, re.IGNORECASE)
+        order_id = re.search(r"Order ID:\s*(\d+)", self.quote_text, re.IGNORECASE)
         return {
             "amount": amount.group(1) if amount else None,
             "bill_text": self.quote_text,
@@ -197,6 +197,8 @@ class MstSession:
         }
 
     async def generate_qr(self):
+        if self.qr_msg_id:
+            return await self.regenerate()
         if not self.quote_msg_id:
             raise MstError("MST quotation session nahi mila")
         quote_message = await self.c.get_messages(MST_BOT, ids=self.quote_msg_id)
@@ -207,7 +209,7 @@ class MstSession:
         )
         info = self._qr_info(m, self.quote_text)
         if not info["amount"]:
-            fp = re.search(r"Final Payable Amount:\\s*[₹Rs.\\s]*([\\d.,]+)", self.quote_text, re.IGNORECASE)
+            fp = re.search(r"Final Payable Amount:\s*[₹Rs.\s]*([\d.,]+)", self.quote_text, re.IGNORECASE)
             info["amount"] = fp.group(1) if fp else None
         info["qr_bytes"] = await m.download_media(bytes)
         return info
