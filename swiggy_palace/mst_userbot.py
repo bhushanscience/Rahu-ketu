@@ -48,7 +48,9 @@ SESSION_STRINGS = [
     for s in os.environ.get("SESSION_STRINGS", os.environ.get("SESSION_STRING", "")).split(",")
     if s.strip()
 ]
-MST_BOT = os.environ.get("MST_BOT", "mstfoodagent")
+MST_BOT = os.environ.get("MST_BOT", "mstagentbot").strip().lstrip("@")
+if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", MST_BOT):
+    raise RuntimeError("MST_BOT must be a Telegram bot username, with or without @")
 
 # MST bot ke button names (text ka hissa kaafi hai)
 BTN_ORDER_DIRECT = "Order Directly"
@@ -437,6 +439,7 @@ _MIRROR_IDLE_SECONDS = 60
 class MstMirrorSession:
     def __init__(self, client):
         self.c = client
+        self.peer = None
         self.seen = {}
         self.lock = asyncio.Lock()
         self.timer = None
@@ -492,7 +495,7 @@ class MstMirrorSession:
         quiet_until = None
         updates = []
         while time.monotonic() < end:
-            messages = await self.c.get_messages(MST_BOT, limit=20)
+            messages = await self.c.get_messages(self.peer or MST_BOT, limit=20)
             for msg in reversed(messages):
                 if msg.out or getattr(msg, "action", None):
                     continue
@@ -539,7 +542,7 @@ class MstMirrorSession:
         return updates
 
     async def start(self):
-        base = await self.c.get_messages(MST_BOT, limit=20)
+        base = await self.c.get_messages(self.peer or MST_BOT, limit=20)
         for msg in base:
             buttons = []
             for row in msg.buttons or []:
@@ -557,15 +560,27 @@ class MstMirrorSession:
                 repr([[x["text"] + (x["url"] or "") for x in row] for row in buttons]),
             )
             self.seen[int(msg.id)] = fingerprint
-        await self.c.send_message(MST_BOT, "/start")
-        return await self._collect(timeout=15)
+        # Resolve the configured username before sending so a typo, missing
+        # access, or invalid peer fails explicitly instead of silently creating
+        # an empty "active" mirror session.
+        self.peer = await self.c.get_entity(MST_BOT)
+        if not getattr(self.peer, "bot", False):
+            raise MstError(f"Configured MST target @{MST_BOT} is not a Telegram bot")
+        await self.c.send_message(self.peer, "/start")
+        updates = await self._collect(timeout=15)
+        if not updates:
+            raise MstError(
+                f"@{MST_BOT} ko /start bheja gaya, lekin 15 seconds mein koi reply nahi aaya. "
+                "Provider offline/unresponsive ho sakta hai."
+            )
+        return updates
 
     async def send_text(self, text):
         value = str(text or "").strip()
         if not value or len(value) > 3500:
             raise MstError("Message 1–3500 characters ka hona chahiye")
         async with self.lock:
-            await self.c.send_message(MST_BOT, value)
+            await self.c.send_message(self.peer or MST_BOT, value)
             return await self._collect(timeout=10)
 
     async def send_media(self, data, caption="", filename="upload.jpg"):
@@ -574,12 +589,12 @@ class MstMirrorSession:
         async with self.lock:
             stream = io.BytesIO(data)
             stream.name = filename[:100]
-            await self.c.send_file(MST_BOT, stream, caption=str(caption or "")[:900])
+            await self.c.send_file(self.peer or MST_BOT, stream, caption=str(caption or "")[:900])
             return await self._collect(timeout=12)
 
     async def click(self, message_id, row, col):
         async with self.lock:
-            msg = await self.c.get_messages(MST_BOT, ids=int(message_id))
+            msg = await self.c.get_messages(self.peer or MST_BOT, ids=int(message_id))
             rows = getattr(msg, "buttons", None) if msg else None
             if not rows or int(row) < 0 or int(row) >= len(rows):
                 raise MstError("Menu option ab available nahi hai; latest menu use karein")
@@ -624,7 +639,11 @@ async def mirror_start(user_key):
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
             _MIRROR_QUARANTINED.append(client)
-            raise MstError("MST startup failed and provider cleanup is unconfirmed; client quarantined") from cleanup_exc
+            raise MstError(
+                f"MST @{MST_BOT} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
+                f"cleanup also failed: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:240]}. "
+                "Client quarantined for safety."
+            ) from cleanup_exc
         raise start_exc
 
 
@@ -831,6 +850,7 @@ async def userbot_status():
     """Safe runtime capacity snapshot for the MST AI Manager; never exposes session data."""
     await init()
     return {
+        "provider_bot": "@" + MST_BOT,
         "configured_sessions": len(SESSION_STRINGS),
         "idle_sessions": _pool.qsize() if _pool is not None else 0,
         "active_orders": len(_active),
