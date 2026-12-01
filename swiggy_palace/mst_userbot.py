@@ -48,7 +48,7 @@ SESSION_STRINGS = [
     for s in os.environ.get("SESSION_STRINGS", os.environ.get("SESSION_STRING", "")).split(",")
     if s.strip()
 ]
-MST_BOT = os.environ.get("MST_BOT", "mstagentbot").strip().lstrip("@")
+MST_BOT = os.environ.get("MST_BOT", "mstfoodagent").strip().lstrip("@")
 if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", MST_BOT):
     raise RuntimeError("MST_BOT must be a Telegram bot username, with or without @")
 
