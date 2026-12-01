@@ -199,13 +199,13 @@ class MstSession:
         info["qr_bytes"] = await m.download_media(bytes)
         return info
 
-    async def verify(self):
+    async def verify(self, timeout=None):
         if not self.qr_msg_id:
             raise MstError("QR bana hi nahi")
         base = await self._base()
         since = _now()
         last_click = 0
-        end = time.time() + VERIFY_TIMEOUT
+        end = time.time() + (VERIFY_TIMEOUT if timeout is None else max(5, int(timeout)))
         while time.time() < end:
             if time.time() - last_click >= VERIFY_RETRY:
                 qm = await self.c.get_messages(MST_BOT, ids=self.qr_msg_id)
@@ -309,11 +309,11 @@ async def start_order(order_key, group_link, address_link, wait_free=MST_QUEUE_W
     return info
 
 
-async def confirm_payment(order_key):
+async def confirm_payment(order_key, timeout=None):
     s = _active.get(order_key)
     if not s:
         raise MstError("Is order ka active MST session nahi mila")
-    res = await s.verify()
+    res = await s.verify(timeout=timeout)
     if res.get("ok"):
         _release(order_key)
     elif res.get("error") == "expired":
