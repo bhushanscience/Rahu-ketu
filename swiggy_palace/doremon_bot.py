@@ -1570,6 +1570,11 @@ async def user_cb(q, ctx, p):
         public_rows = [r for r in rows if not any(term in str(r["text"]).casefold() for term in internal_terms)]
         history = "\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(public_rows[:12])) or "Abhi koi update nahi hai."
         extra = f"\n📍 Tracking: {o['track']}" if o["track"] else ""
+        if o["rider_verified"]:
+            if o["rider_number"]:
+                extra += f"\n🛵 Rider: {o['rider_number']}"
+            if o["rider_tracking_url"]:
+                extra += f"\n🚚 Rider tracking: {o['rider_tracking_url']}"
         cart = f"\n🛒 Cart link: {o['cart_link']}" if o["cart_link"] else ""
         address = f"\n📍 Address link: {o['addr_link']}" if o["addr_link"] else ""
         return await q.message.reply_text(
@@ -1757,7 +1762,7 @@ async def panel_cb(q, ctx, p):
         await db.execute("UPDATE dm_orders SET rider_verified=TRUE,tracking_shared_at=COALESCE(tracking_shared_at,now()) WHERE id=$1", oid)
         await db.execute("UPDATE dm_order_rider_history SET verified=TRUE WHERE order_id=$1 AND id=(SELECT id FROM dm_order_rider_history WHERE order_id=$1 ORDER BY id DESC LIMIT 1)", oid)
         await event(oid, "Rider details verified by admin")
-        await ctx.bot.send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['track'] or 'Awaiting'}", disable_web_page_preview=True)
+        await ctx.bot.send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['rider_tracking_url'] or o['track'] or 'Awaiting'}", disable_web_page_preview=True)
         return await q.message.reply_text(f"Order #{oid} rider details verified.", reply_markup=await panel_kb())
     if act == "admins":
         if not await is_owner(aid):
