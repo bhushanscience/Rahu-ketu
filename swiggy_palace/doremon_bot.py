@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS dm_tickets(id SERIAL PRIMARY KEY, user_id BIGINT, sta
 CREATE TABLE IF NOT EXISTS dm_reviews(user_id BIGINT PRIMARY KEY, stars INT, ts TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS dm_mst_tasks(
- order_id INT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'queued', attempts INT NOT NULL DEFAULT 0,
+ order_id INT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'running', attempts INT NOT NULL DEFAULT 0,
  last_error TEXT, started_at TIMESTAMPTZ, updated_at TIMESTAMPTZ DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS dm_zoner_auto_replies(
@@ -1767,6 +1767,22 @@ async def main():
             log.exception("Telegram webhook registration failed")
             raise
         log.info("Doremon bot webhook mode started at %s", public_url)
+        # Orders left inside the old serialized queue are returned to manual review.
+        legacy = await db.fetch(
+            """UPDATE dm_mst_tasks t SET status='failed',
+               last_error=COALESCE(t.last_error,'Serialized order queue disabled; manual direct retry required'),
+               updated_at=now()
+               FROM dm_orders o
+               WHERE o.id=t.order_id AND o.status='processing'
+                 AND t.status IN ('queued','dispatching')
+               RETURNING t.order_id"""
+        )
+        for item in legacy:
+            oid = int(item["order_id"])
+            await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1 AND status='processing'", oid)
+            await event(oid, "Old queued MST task moved to manual review; direct accept required")
+        if legacy:
+            await notify_admins(app.bot, f"⚠️ {len(legacy)} purane MST queue order manual review mein wapas aaye hain. Admin panel se order dobara Accept karein; koi payment request nahi bheji gayi.")
         spawn(autodeliver(app.bot))
         # Direct processing mode: no serialized order queue or worker.
         orphaned = await db.fetch(
