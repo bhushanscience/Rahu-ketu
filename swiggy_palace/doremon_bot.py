@@ -118,13 +118,13 @@ MENU = [
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
     "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
-    "🔵 📜 History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
+    "🔵 📜 Userbot History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
     "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🧩 MST Agent Menu": "mst_mirror",
     "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
     "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
-    "active": "🟢 Active", "completed": "✅ Completed", "rejected": "❌ Rejected",
+    "active": "🟢 Active", "completed": "✅ Completed", "rejected": "❌ Rejected", "cancelled": "⚪ Cancelled",
 }
 
 
