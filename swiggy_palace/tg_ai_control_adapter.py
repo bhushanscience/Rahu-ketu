@@ -526,7 +526,7 @@ async def input_text(update, text, db, mst, admin_pending):
             value=int(t)
         elif key in ("quiet_start","quiet_end"):
             import re
-            if not re.fullmatch(r"(?:[01]\\d|2[0-3]):[0-5]\\d",t): return await update.message.reply_text("HH:MM format bhejo, jaise 22:00.")
+            if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",t): return await update.message.reply_text("HH:MM format bhejo, jaise 22:00.")
             value=t
         elif key=="brain":
             value=t.lower()
