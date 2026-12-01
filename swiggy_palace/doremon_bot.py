@@ -38,6 +38,7 @@ log = logging.getLogger("doremon")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+OWNER_IDS = set(ADMIN_IDS)
 PORT = int(os.environ.get("PORT", "10000"))
 IST = ZoneInfo("Asia/Kolkata")
 MAX_NEGOTIATIONS = 3
@@ -71,6 +72,8 @@ CREATE TABLE IF NOT EXISTS dm_zoner_auto_replies(
  enabled_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS dm_admins(user_id BIGINT PRIMARY KEY, added_by BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled BOOLEAN NOT NULL DEFAULT TRUE,row_no INT NOT NULL,position INT NOT NULL);
 """
 
 MENU = [
@@ -183,8 +186,32 @@ async def rating():
     return float(r["a"]), r["n"]
 
 
+async def is_owner(user_id):
+    return int(user_id) in OWNER_IDS
+
+
+async def is_admin(user_id):
+    uid = int(user_id)
+    if uid in OWNER_IDS:
+        return True
+    return bool(await db.fetchval("SELECT EXISTS(SELECT 1 FROM dm_admins WHERE user_id=$1)", uid))
+
+
+async def all_admin_ids():
+    rows = await db.fetch("SELECT user_id FROM dm_admins")
+    return set(OWNER_IDS) | {int(r["user_id"]) for r in rows}
+
+
+async def menu_keyboard():
+    rows = await db.fetch("SELECT label,row_no FROM dm_menu_items WHERE enabled=TRUE ORDER BY row_no,position")
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(int(row["row_no"]), []).append(row["label"])
+    return ReplyKeyboardMarkup([grouped[k] for k in sorted(grouped)], resize_keyboard=True, is_persistent=True)
+
+
 async def notify_admins(bot, text, kb=None):
-    for a in ADMIN_IDS:
+    for a in await all_admin_ids():
         try:
             await bot.send_message(a, text, reply_markup=kb, disable_web_page_preview=True)
         except Exception:
@@ -207,7 +234,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT DO NOTHING", u.id, u.full_name)
     avg, n = await rating()
     await update.message.reply_text(
-        f"👋 Swiggy Palace me swagat hai!\n⭐ {avg:.1f}/5  ({n} reviews)\n\nNiche se option chuno 👇", reply_markup=KB)
+        f"👋 *SWIGGY PALACE*\n━━━━━━━━━━━━━━━━\n⭐ {avg:.1f}/5 · {n} reviews\n\nNiche se option chuno 👇", reply_markup=await menu_keyboard(), parse_mode="Markdown")
 
 
 async def menu_action(update, ctx, act):
@@ -216,7 +243,7 @@ async def menu_action(update, ctx, act):
     if act == "cancel":
         STATE.pop(uid, None)
         ADMIN_PENDING.pop(uid, None)
-        return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=KB)
+        return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=await menu_keyboard())
     STATE.pop(uid, None)
     ADMIN_PENDING.pop(uid, None)
     if act == "new":
@@ -255,9 +282,9 @@ async def menu_action(update, ctx, act):
     if act == "help":
         return await m.reply_text(await setting("help", "ℹ️ New Order dabao, cart link + address link bhejo. Admin accept karega, phir QR milega, pay karke Paid dabao."))
     if act == "admin":
-        if m.from_user.id not in ADMIN_IDS:
+        if not await is_admin(m.from_user.id):
             return await m.reply_text("Sirf admin ke liye.")
-        return await m.reply_text("🛠 Admin Panel", reply_markup=await panel_kb())
+        return await m.reply_text("🌑 *ZONER OWNER PANEL*\n━━━━━━━━━━━━━━━━\n_Manage orders, admins, menus and settings_", reply_markup=await panel_kb(), parse_mode="Markdown")
 
 
 # ---------------- text router ----------------
@@ -474,7 +501,7 @@ async def zoner_confirm_pending(update: Update, bot, text: str):
 
 
 async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id not in ADMIN_IDS:
+    if not await is_admin(update.effective_user.id):
         return await update.message.reply_text("ZoNer AI admin-only hai.")
     prompt = " ".join(ctx.args).strip()
     if not prompt:
@@ -517,7 +544,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
     t = (m.text or "").strip()
-    if uid in ADMIN_IDS and uid not in ADMIN_PENDING and uid not in STATE:
+    if await is_admin(uid) and uid not in ADMIN_PENDING and uid not in STATE:
         low = t.lower()
         if low in ("central", "central system", "summary", "all summary", "sabhi bots ka status batao", "sabhi ka summary"):
             return await central_command(update, type("Ctx", (), {"args": ["all"]})())
@@ -529,14 +556,15 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await central_command(update, type("Ctx", (), {"args": ["bots"]})())
         if low.startswith("mute ") or low.startswith("unmute "):
             return await zoner_handle(update, t)
-    act = ACTION.get(t)
+    menu_key = await db.fetchval("SELECT key FROM dm_menu_items WHERE label=$1 AND enabled=TRUE", t)
+    act = menu_key or ACTION.get(t)
     if act:
         return await menu_action(update, ctx, act)
     if uid in ADMIN_PENDING:
         return await admin_input(update, ctx, ADMIN_PENDING.pop(uid), t)
     if uid in STATE:
         return await user_input(update, ctx, uid, t)
-    if uid in ADMIN_IDS:
+    if await is_admin(uid):
         if await zoner_confirm_pending(update, ctx.bot, t):
             return
         return await zoner_handle(update, t)
@@ -545,7 +573,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await notify_admins(ctx.bot, f"🎫 #{tk['id']} | {uid}:\n{t}",
                             Mk([[Btn("↩️ Reply", callback_data=f"a:tre:{uid}"), Btn("🔒 Close", callback_data=f"a:tcl:{tk['id']}")]]))
         return await m.reply_text("✅ Admin ko bhej diya.")
-    await m.reply_text("Menu se option chuno 👇", reply_markup=KB)
+    await m.reply_text("Menu se option chuno 👇", reply_markup=await menu_keyboard())
 
 
 async def user_input(update, ctx, uid, t):
@@ -651,6 +679,31 @@ async def admin_input(update, ctx, pend, t):
             await event(oid, f"Edit {f}")
         o = await order(oid)
         return await m.reply_text(card(o), reply_markup=admin_kb(o), disable_web_page_preview=True)
+    if kind == "adminadd":
+        if not await is_owner(m.from_user.id):
+            return await m.reply_text("Sirf owner admin add kar sakta hai.")
+        if not t.isdigit() or int(t) <= 0:
+            return await m.reply_text("Valid numeric Telegram ID bhejo.")
+        target = int(t)
+        if target in OWNER_IDS:
+            return await m.reply_text("Ye user already owner hai.")
+        await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING", target, m.from_user.id)
+        return await m.reply_text("✅ Admin add ho gaya: " + str(target), reply_markup=await panel_kb())
+    if kind == "adminremove":
+        if not await is_owner(m.from_user.id):
+            return await m.reply_text("Sirf owner admin remove kar sakta hai.")
+        if not t.isdigit() or int(t) <= 0:
+            return await m.reply_text("Valid numeric Telegram ID bhejo.")
+        target = int(t)
+        if target in OWNER_IDS:
+            return await m.reply_text("Owner ko remove nahi kiya ja sakta.")
+        result = await db.execute("DELETE FROM dm_admins WHERE user_id=$1", target)
+        return await m.reply_text("✅ Admin remove ho gaya." if result.endswith("1") else "Ye ID additional admin list me nahi mili.", reply_markup=await panel_kb())
+    if kind == "menu_label":
+        if not 1 <= len(t) <= 40:
+            return await m.reply_text("Label 1–40 characters ka hona chahiye.")
+        await db.execute("UPDATE dm_menu_items SET label=$2 WHERE key=$1", pend[1], t)
+        return await m.reply_text("✅ Menu label update ho gaya.", reply_markup=await menu_keyboard())
     if kind == "treply":
         await bot.send_message(pend[1], f"👨‍💼 Admin:\n{t}")
         return await m.reply_text("✅ Bhej diya.")
@@ -676,7 +729,7 @@ async def admin_input(update, ctx, pend, t):
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
-    if uid in ADMIN_IDS and ADMIN_PENDING.get(uid, ("",))[0] == "qr":
+    if await is_admin(uid) and ADMIN_PENDING.get(uid, ("",))[0] == "qr":
         ADMIN_PENDING.pop(uid)
         await put_setting("palace_qr", m.photo[-1].file_id)
         await m.reply_text("✅ Palace QR save ho gaya.")
@@ -688,7 +741,7 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     p = q.data.split(":")
     if p[0] in ("a", "p"):
-        if q.from_user.id not in ADMIN_IDS:
+        if not await is_admin(q.from_user.id):
             return await q.message.reply_text("Sirf admin ke liye.")
         return await (admin_cb if p[0] == "a" else panel_cb)(q, ctx, p)
     return await user_cb(q, ctx, p)
@@ -968,6 +1021,7 @@ async def panel_kb():
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
+        [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("🧠 Central System", "p:central:all")],
         [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
         [B("🎁 Offer", "p:setting:offer")],
@@ -979,6 +1033,33 @@ async def panel_kb():
 async def panel_cb(q, ctx, p):
     act = p[1]
     aid = q.from_user.id
+    if act == "admins":
+        if not await is_owner(aid):
+            return await q.message.reply_text("Admin list sirf owner manage kar sakta hai.")
+        admins = await db.fetch("SELECT user_id FROM dm_admins ORDER BY created_at DESC")
+        lines = ["🛡 ADMIN MANAGER", "━━━━━━━━━━━━━━━━", "Owner IDs: " + (", ".join(map(str, sorted(OWNER_IDS))) or "-"), "", "Added admins:"]
+        lines.extend("• " + str(r["user_id"]) for r in admins if int(r["user_id"]) not in OWNER_IDS)
+        if len(lines) == 5:
+            lines.append("• Koi additional admin nahi hai.")
+        return await q.message.reply_text("\n".join(lines), reply_markup=Mk([[Btn("➕ Add Admin", callback_data="p:adminadd"), Btn("➖ Remove Admin", callback_data="p:adminremove")], [Btn("⬅️ Back", callback_data="p:back")]]))
+    if act in ("adminadd", "adminremove"):
+        if not await is_owner(aid):
+            return await q.message.reply_text("Ye option sirf owner ke liye hai.")
+        ADMIN_PENDING[aid] = (act,)
+        return await q.message.reply_text("Telegram user ki numeric ID bhejo:")
+    if act == "menulist":
+        rows = await db.fetch("SELECT key,label,enabled FROM dm_menu_items ORDER BY row_no,position")
+        buttons = [[Btn(("🟢 " if r["enabled"] else "⚫ ") + r["label"][:28], callback_data="p:menutoggle:" + r["key"]), Btn("✏️ Rename", callback_data="p:menurename:" + r["key"])] for r in rows]
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text("🧩 MENU EDITOR\n━━━━━━━━━━━━━━━━\nGreen = visible · Grey = hidden\nTap button to show/hide; Rename to edit label.", reply_markup=Mk(buttons))
+    if act == "menutoggle":
+        await db.execute("UPDATE dm_menu_items SET enabled=NOT enabled WHERE key=$1", p[2])
+        return await q.message.reply_text("✅ Menu visibility updated.", reply_markup=Mk([[Btn("🔄 Refresh editor", callback_data="p:menulist")], [Btn("⬅️ Back", callback_data="p:back")]]))
+    if act == "menurename":
+        ADMIN_PENDING[aid] = ("menu_label", p[2])
+        return await q.message.reply_text("Naya menu label bhejo (1–40 characters):")
+    if act == "back":
+        return await q.message.reply_text("🌑 ZONER OWNER PANEL", reply_markup=await panel_kb())
     if act == "central":
         kind = p[2] if len(p) > 2 and p[2] in ("all", "groups", "channels", "bots") else "all"
         try:
@@ -1183,6 +1264,11 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5)
     await db.execute(SCHEMA)
+    for owner_id in OWNER_IDS:
+        await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
+    for row_no, row in enumerate(MENU):
+        for position, label in enumerate(row):
+            await db.execute("INSERT INTO dm_menu_items(key,label,row_no,position) VALUES($1,$2,$3,$4) ON CONFLICT(key) DO NOTHING", ACTION[label], label, row_no, position)
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("o", cmd_order))
