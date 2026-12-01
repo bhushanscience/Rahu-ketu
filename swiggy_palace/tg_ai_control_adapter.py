@@ -334,6 +334,8 @@ async def callback(q, ctx, p, db, mst, admin_pending):
             st={"configured_sessions":0,"idle_sessions":0,"active_orders":0,"error":str(exc)[:180]}
         logs=await db.fetch("SELECT action,details,created_at FROM dm_tgai_logs ORDER BY id DESC LIMIT 8")
         lines=["📊 STATUS",f"Paused: {await is_paused(db)}",
+               f"AI providers: Gemini {'ON' if os.environ.get('GEMINI_API_KEY') else 'OFF'} · Groq {'ON' if os.environ.get('GROQ_API_KEY') else 'OFF'}",
+               f"AI brain: {await get(db,'brain')} · Gemini model: {os.environ.get('GEMINI_MODEL','default')} · Groq model: {os.environ.get('GROQ_MODEL','default')}",
                f"MST sessions: {st.get('configured_sessions',0)}",
                f"Idle sessions: {st.get('idle_sessions',0)} · Active orders: {st.get('active_orders',0)}"]
         if st.get("error"):
