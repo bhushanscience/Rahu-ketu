@@ -122,7 +122,7 @@ KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
     "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
     "🔵 📜 Service History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
-    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🧩 Order Services": "mst_mirror",
+    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror",
     "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
@@ -368,7 +368,7 @@ async def mirror_queue_start(bot, uid):
         STATE.pop(uid, None)
         await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
         await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
-        log.exception("Tatkal MST queue activation failed for %s", uid)
+        log.exception("Tatkal service activation failed for %s", uid)
         try:
             await bot.send_message(uid, "⚠️ Services session start nahi ho paya. Queue se hata diya gaya; thodi der baad try karein.")
         except Exception:
@@ -1229,7 +1229,7 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await deliver_mst_mirror(ctx.bot, uid, updates)
     except Exception:
         st["busy"] = False
-        log.exception("Customer MST mirror media relay failed")
+        log.exception("Customer service media relay failed")
         return await m.reply_text("⚠️ File forward nahi ho payi. File chhoti karke dobara try karein.")
 
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1479,7 +1479,7 @@ async def run_accept(bot, oid):
         try:
             await bot.send_message(o["user_id"], f"⚠️ Order #{oid} abhi start nahi ho paya. Please Support se contact karein. Payment na karein jab tak nayi payment details na milen.")
         except Exception:
-            log.warning("Could not notify customer about MST failure for order %s", oid)
+            log.warning("Could not notify customer about service failure for order %s", oid)
         await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) service processing dispatch failed: {type(e).__name__}: {str(e)[:500]}")
         log.exception("service processing dispatch failed for order %s", oid)
         return
@@ -1717,7 +1717,7 @@ async def panel_kb():
         [B("🕒 Queue Monitor", "p:queuestatus"), B(queue_text, "p:queueunlock")],
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("🧠 Central System", "p:central:all")],
-        [B("🤖 Service Manager", "p:mst"), B("📢 Broadcast", "p:bcast")],
+        [B("🍽️ Service Manager", "p:mst"), B("📢 Broadcast", "p:bcast")],
         [B("🎛 TG AI Control", "p:tgai:home")],
         [B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
@@ -1883,12 +1883,12 @@ async def panel_cb(q, ctx, p):
         counts = await db.fetch("SELECT status,COUNT(*) n FROM dm_mst_tasks GROUP BY status")
         summary = {r["status"]: int(r["n"]) for r in counts}
         text = (
-            "🧠 MST AI MANAGER\n━━━━━━━━━━━━━━━━\n"
+            "🧠 SERVICE AI MANAGER\n━━━━━━━━━━━━━━━━\n"
             f"AI providers: Gemini {'ON' if providers['gemini'] else 'OFF'} · Groq {'ON' if providers['groq'] else 'OFF'} · Refuseless {'ON' if providers['refuseless'] else 'OFF'}\n"
             f"Telegram sessions configured: {status.get('configured_sessions', 0)}\n"
             f"Idle sessions: {status.get('idle_sessions', 0)} · Active orders: {status.get('active_orders', 0)}\n"
             f"Parallel account capacity: {status.get('parallel_order_capacity', 0)}/15\n"
-            f"MST activity: running {summary.get('running',0)} · waiting payment {summary.get('waiting_payment',0)} · failed {summary.get('failed',0)}\n\n"
+            f"Service activity: running {summary.get('running',0)} · waiting for payment {summary.get('waiting_payment',0)} · failed {summary.get('failed',0)}\n\n"
             "Commands: chats scan/search/read, selected chat ko message/forward, mark read, own messages delete, group/channel leave, mute/unmute, scheduled message, private chat auto-reply with custom instruction, order status.\n"
             "Har write/destructive action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\n"
             "Parallel capacity configured service sessions par depend karti hai (maximum target 15)."
@@ -1904,7 +1904,7 @@ async def panel_cb(q, ctx, p):
         ADMIN_PENDING[aid] = ("mst_ai",)
         return await q.message.reply_text(
             "🧠 Service AI Manager ready. Apna command text mein bhejo ya voice note bhejo.\n"
-            "Example: 'MST chats scan karo', 'recent messages read karo from @username', 'Order 25 ka status batao'.\n"
+            "Example: 'chats scan karo', '@username ke recent messages dikhao', 'Order 25 ka status batao'.\n"
             "Message send/mute/auto-reply jaise changes preview + confirmation ke baad hi honge."
         )
     if act == "mst":
@@ -1927,7 +1927,7 @@ async def panel_cb(q, ctx, p):
             buttons.append([Btn(f"#{r['order_id']} · {r['status']} · try {r['attempts']}", callback_data=f"p:mstopen:{r['order_id']}")])
         buttons.append([Btn("🧠 AI Manager", callback_data="p:mstai")])
         buttons.append([Btn("⬅️ Main Panel", callback_data="p:back")])
-        return await q.message.reply_text(msg + "Recent MST activity:", reply_markup=Mk(buttons))
+        return await q.message.reply_text(msg + "Recent service activity:", reply_markup=Mk(buttons))
     if act == "mstopen":
         oid = int(p[2])
         t = await db.fetchrow("SELECT * FROM dm_mst_tasks WHERE order_id=$1", oid)
@@ -2270,7 +2270,7 @@ async def main():
             await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1 AND status='processing'", oid)
             await event(oid, "Old queued service task moved to manual review; direct accept required")
         if legacy:
-            await notify_admins(app.bot, f"⚠️ {len(legacy)} purane MST queue order manual review mein wapas aaye hain. Admin panel se order dobara Accept karein; koi payment request nahi bheji gayi.")
+            await notify_admins(app.bot, f"⚠️ {len(legacy)} purane orders manual review mein wapas aaye hain. Admin Panel se order dobara Accept karein; koi payment request nahi bheji gayi.")
         spawn(autodeliver(app.bot))
         spawn(rider_reminder_worker(app.bot))
         # Direct processing mode: no serialized order queue or worker.
