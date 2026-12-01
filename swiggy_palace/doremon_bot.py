@@ -1341,6 +1341,20 @@ async def admin_cb(q, ctx, p):
     act = p[1]
     bot = ctx.bot
     aid = q.from_user.id
+    if act == "latepay":
+        proof_id = int(p[2])
+        decision = p[3] if len(p) > 3 else "reject"
+        proof = await db.fetchrow("SELECT * FROM dm_late_payment_proofs WHERE id=$1", proof_id)
+        if not proof or proof["status"] != "pending":
+            return await q.message.reply_text("Late payment proof already reviewed or missing.")
+        status = "verified" if decision == "verify" else "rejected"
+        await db.execute("UPDATE dm_late_payment_proofs SET status=$2,reviewed_by=$3,reviewed_at=now() WHERE id=$1", proof_id, status, aid)
+        await event(proof["order_id"], "Late payment proof {} by admin {}; order remains rejected pending manual reconciliation".format(status, aid))
+        if status == "verified":
+            await ctx.bot.send_message(proof["user_id"], "Order #{}: late payment proof manually verified. Admin is reconciling the order; please do not pay again.".format(proof["order_id"]))
+        else:
+            await ctx.bot.send_message(proof["user_id"], "Order #{}: submitted late payment proof could not be verified. Please contact Support.".format(proof["order_id"]))
+        return await q.message.reply_text("Proof #{} {}. Order status has not been auto-reopened.".format(proof_id, status))
     if act == "tre":
         ADMIN_PENDING[aid] = ("treply", int(p[2]))
         return await q.message.reply_text("Reply likho:")
