@@ -5,6 +5,7 @@ and mst_userbot's shared Telethon pool. Never starts its own poller/client/sessi
 """
 import asyncio
 import json
+import random
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K
@@ -178,17 +179,20 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         if st.get("step")!="bc_confirm": return await q.message.reply_text("Preview expire. Dobara start karo.")
         if await is_paused(db): return await q.message.reply_text("Global pause enabled.")
         targets=st["targets"]; msg=st["message"]
+        today_sent = await db.fetchval("SELECT COALESCE(SUM(sent_count),0) FROM dm_tgai_broadcasts WHERE created_at::date=(now() AT TIME ZONE 'Asia/Kolkata')::date")
+        if int(today_sent or 0) + len(targets) > int(await get(db,"daily_limit")):
+            return await q.message.reply_text(f"Daily broadcast limit {await get(db,'daily_limit')} hai; aaj already {today_sent} sent.")
         if len(targets)>20: return await q.message.reply_text("Recipient cap 20 hai.")
         bid=await db.fetchval("INSERT INTO dm_tgai_broadcasts(admin_id,message,targets,status) VALUES($1,$2,$3::jsonb,'running') RETURNING id",aid,msg,json.dumps(targets))
         PENDING.pop(aid,None); admin_pending.pop(aid,None); sent=failed=0
-        gap=max(3,min(30,int(await get(db,"gap_min"))))
+        gap_min=max(3,min(30,int(await get(db,"gap_min")))); gap_max=max(gap_min,min(60,int(await get(db,"gap_max"))))
         for x in targets:
             if await is_paused(db): break
             try:
                 if await blocked(db,x["id"],x["name"]): failed+=1
                 else: await mst.send_dialog_message(int(x["id"]),msg.replace("{name}",x["name"])); sent+=1
             except Exception: failed+=1
-            await asyncio.sleep(gap)
+            await asyncio.sleep(random.uniform(gap_min,gap_max))
         status="paused" if await is_paused(db) else "done"
         await db.execute("UPDATE dm_tgai_broadcasts SET status=$2,sent_count=$3,failed_count=$4,finished_at=now() WHERE id=$1",bid,status,sent,failed)
         await log(db,aid,"broadcast_complete",f"#{bid}: sent={sent},failed={failed}")
