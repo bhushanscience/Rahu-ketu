@@ -138,7 +138,8 @@ async def home(q, db):
       reply_markup=home_kb(paused))
 
 async def dialogs(mst):
-    d=await mst.central_snapshot(limit=500)
+    # Broad paginated scan; the MST cache now guarantees requested coverage.
+    d=await mst.central_snapshot(limit=5000)
     return d if isinstance(d,dict) else {}
 
 async def run_broadcast(q,db,mst,aid,bid):
