@@ -1,4 +1,4 @@
-"""ZoNer AI: Gemini primary + Groq fallback.
+"""ZoNer AI: Gemini/Groq with Refuseless third-provider fallback.
 
 Admin-only intent planner. It returns allowlisted action plans; the application validates and executes them.
 """
@@ -12,6 +12,7 @@ import aiohttp
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+REFUSELESS_CHAT_URL = "https://api.refuseless.com/v1/chat/completions"
 GROQ_AUDIO_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 MAX_AUDIO_BYTES = 15 * 1024 * 1024
 MAX_PROMPT_CHARS = 12000
@@ -55,10 +56,11 @@ async def _provider_order():
             first = "gemini" if _PROVIDER_TURN % 2 == 0 else "groq"
             _PROVIDER_TURN += 1
         second = "groq" if first == "gemini" else "gemini"
-        return (first, second)
-    primary = strategy if strategy in ("gemini_first", "groq_first") else os.environ.get("AI_PRIMARY_PROVIDER", "gemini").strip().lower()
-    first = "groq" if primary in ("groq", "groq_first") else "gemini"
-    return (first, "gemini" if first == "groq" else "groq")
+        return (first, second, "refuseless")
+    primary = strategy if strategy in ("gemini_first", "groq_first", "refuseless_first") else os.environ.get("AI_PRIMARY_PROVIDER", "gemini").strip().lower()
+    first = "groq" if primary in ("groq", "groq_first") else ("refuseless" if primary in ("refuseless", "refuseless_first") else "gemini")
+    remaining = [name for name in ("gemini", "groq", "refuseless") if name != first]
+    return (first, *remaining)
 
 
 class ZonerAIError(RuntimeError):
@@ -69,6 +71,7 @@ def configured():
     return bool(
         os.environ.get("GEMINI_API_KEY", "").strip()
         or os.environ.get("GROQ_API_KEY", "").strip()
+        or os.environ.get("REFUSELESS_API_KEY", "").strip()
     )
 
 
@@ -77,6 +80,7 @@ def provider_status():
     return {
         "gemini": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
         "groq": bool(os.environ.get("GROQ_API_KEY", "").strip()),
+        "refuseless": bool(os.environ.get("REFUSELESS_API_KEY", "").strip()),
     }
 
 
@@ -201,6 +205,33 @@ async def _groq(session, prompt, context, audio, mime_type, system_instruction=S
     return answer[:3800]
 
 
+async def _refuseless(session, prompt, context, audio, mime_type, system_instruction=SYSTEM_INSTRUCTION):
+    """OpenAI-compatible Refuseless chat completion provider."""
+    key = os.environ.get("REFUSELESS_API_KEY", "").strip()
+    if not key:
+        raise ZonerAIError("Refuseless key not configured")
+    if audio is not None:
+        if not os.environ.get("GROQ_API_KEY", "").strip():
+            raise ZonerAIError("Refuseless text model cannot transcribe audio; configure Groq audio transcription")
+        transcript = await _groq_transcribe(session, audio, mime_type)
+        prompt = (prompt + "\\n\\nAdmin voice note transcript:\\n" + transcript).strip()
+    content = _user_content(prompt, context)
+    if not content:
+        raise ZonerAIError("AI request is empty")
+    payload = {
+        "model": os.environ.get("REFUSELESS_MODEL", "glm-5.3-abliterated").strip(),
+        "messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": content}],
+        "temperature": 0.2,
+        "max_tokens": 900,
+    }
+    body = await _request_json(session, "POST", REFUSELESS_CHAT_URL,
+        headers={"Authorization": f"Bearer {key}", "content-type": "application/json"}, json=payload)
+    choices = body.get("choices") or []
+    answer = (choices[0].get("message", {}).get("content") or "").strip() if choices else ""
+    if not answer:
+        raise ZonerAIError("Refuseless returned an empty answer")
+    return answer[:3800]
+
 async def ask(prompt="", *, context="", audio=None, mime_type="audio/ogg", system_instruction=SYSTEM_INSTRUCTION):
     if audio is not None and len(audio) > MAX_AUDIO_BYTES:
         raise ZonerAIError("Voice note 15 MB se badi hai; chhoti voice note bhejo.")
@@ -218,13 +249,15 @@ async def ask(prompt="", *, context="", audio=None, mime_type="audio/ogg", syste
             try:
                 if name == "gemini":
                     return await _gemini(session, prompt, context, audio, mime_type, system_instruction)
-                return await _groq(session, prompt, context, audio, mime_type, system_instruction)
+                if name == "groq":
+                    return await _groq(session, prompt, context, audio, mime_type, system_instruction)
+                return await _refuseless(session, prompt, context, audio, mime_type, system_instruction)
             except Exception as exc:
                 # Keep the fallback alive; logs/caller see no credential values.
                 failures.append(f"{name}: {type(exc).__name__}: {str(exc)[:180]}")
     if not failures:
-        raise ZonerAIError("AI keys configure nahi hain. Render me GEMINI_API_KEY aur/or GROQ_API_KEY add karo.")
-    raise ZonerAIError("Dono AI providers se response nahi mila. " + " | ".join(failures))
+        raise ZonerAIError("AI keys configure nahi hain. Render me GEMINI_API_KEY, GROQ_API_KEY ya REFUSELESS_API_KEY add karo.")
+    raise ZonerAIError("Kisi bhi configured AI provider se response nahi mila. " + " | ".join(failures))
 
 
 async def ask_customer(prompt, *, context=""):
