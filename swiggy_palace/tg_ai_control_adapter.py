@@ -6,6 +6,7 @@ and mst_userbot's shared Telethon pool. Never starts its own poller/client/sessi
 import asyncio
 import json
 import random
+import io
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K
@@ -16,7 +17,7 @@ DEFAULTS = {
     "paused": False, "feat_broadcast": True, "feat_autoreply": True,
     "feat_schedule": True, "feat_ai": True, "gap_min": 5, "gap_max": 10,
     "daily_limit": 200, "protected": ["mstfoodagent", "Doramoon_swagbot"],
-    "blacklist": [],
+    "blacklist": [], "quiet_start": "22:00", "quiet_end": "07:00", "reply_delay": 2, "reply_hour_limit": 8, "takeover_min": 30, "loop_limit": 5, "retention_days": 30, "state_ttl_min": 30, "brain": "both_equal", "gemini_model": "gemini-2.5-flash", "groq_model": "llama-3.3-70b-versatile", "typing": True,
 }
 
 def btn(text, data):
