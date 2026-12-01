@@ -100,6 +100,8 @@ class MstSession:
     def __init__(self, client):
         self.c = client
         self.qr_msg_id = None
+        self.quote_msg_id = None
+        self.quote_text = ""
         self.timer = None
 
     async def _base(self):
@@ -170,7 +172,7 @@ class MstSession:
             "upi_intent": upi.group(0) if upi else None,
         }
 
-    async def create(self, group_link, address_link):
+    async def create_quote(self, group_link, address_link):
         base = await self._base()
         since = _now()
         await self.c.send_message(MST_BOT, "/start")
@@ -178,18 +180,43 @@ class MstSession:
         m = await self._click_and_wait(m, BTN_ORDER_DIRECT, button=BTN_OFFER)
         m = await self._click_and_wait(m, BTN_OFFER, button=BTN_START)
         m = await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
-        # session sirf 60 sec ka hai, isliye turant bhejo
         await self._send_and_wait(group_link, text_has=["Address Link"], timeout=40)
         m = await self._send_and_wait(address_link, button=BTN_SYNC, timeout=40)
         m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=60)
-        bill_text = m.message or ""
-        m = await self._click_and_wait(m, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=60)
-        info = self._qr_info(m, bill_text)
+        self.quote_msg_id = int(m.id)
+        self.quote_text = m.message or ""
+        amount = re.search(
+            r"(?:Final Payable Amount|Amount)\s*:\s*[₹Rs.\s]*([\d,]+(?:\.\d{1,2})?)",
+            self.quote_text, re.IGNORECASE,
+        )
+        order_id = re.search(r"Order ID:\s*(\d+)", self.quote_text, re.IGNORECASE)
+        return {
+            "amount": amount.group(1) if amount else None,
+            "bill_text": self.quote_text,
+            "order_id": order_id.group(1) if order_id else None,
+        }
+
+    async def generate_qr(self):
+        if self.qr_msg_id:
+            return await self.regenerate()
+        if not self.quote_msg_id:
+            raise MstError("MST quotation session nahi mila")
+        quote_message = await self.c.get_messages(MST_BOT, ids=self.quote_msg_id)
+        if not quote_message or not _find_button(quote_message, BTN_GEN_QR):
+            raise MstError("MST quotation expired or Generate QR option unavailable")
+        m = await self._click_and_wait(
+            quote_message, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=60
+        )
+        info = self._qr_info(m, self.quote_text)
         if not info["amount"]:
-            fp = re.search(r"Final Payable Amount:\s*[₹Rs.\s]*([\d.,]+)", bill_text)
+            fp = re.search(r"Final Payable Amount:\s*[₹Rs.\s]*([\d.,]+)", self.quote_text, re.IGNORECASE)
             info["amount"] = fp.group(1) if fp else None
         info["qr_bytes"] = await m.download_media(bytes)
         return info
+
+    async def create(self, group_link, address_link):
+        await self.create_quote(group_link, address_link)
+        return await self.generate_qr()
 
     async def regenerate(self):
         msgs = await self.c.get_messages(MST_BOT, limit=12)
@@ -287,6 +314,37 @@ def _release(key):
         if s.timer:
             s.timer.cancel()
         _pool.put_nowait(s.c)
+
+
+async def quote_order(order_key, group_link, address_link, wait_free=MST_QUEUE_WAIT_SECONDS):
+    """Reserve one provider client and stop at the confirmed quotation, before QR generation."""
+    await init()
+    if order_key in _active:
+        raise MstError("Is order ka MST session pehle se chal raha hai")
+    try:
+        client = await asyncio.wait_for(_pool.get(), wait_free)
+    except asyncio.TimeoutError as exc:
+        raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo") from exc
+    session = MstSession(client)
+    try:
+        info = await session.create_quote(group_link, address_link)
+    except Exception:
+        await session.cancel()
+        _pool.put_nowait(client)
+        raise
+    _active[order_key] = session
+    session.timer = asyncio.get_event_loop().call_later(
+        HOLD_MAX, lambda: asyncio.ensure_future(cancel_order(order_key))
+    )
+    return info
+
+
+async def generate_qr(order_key):
+    """Generate the provider QR only after the customer explicitly chooses Pay Now."""
+    session = _active.get(order_key)
+    if not session:
+        raise MstError("Is order ka active quotation session nahi mila")
+    return await session.generate_qr()
 
 
 async def start_order(order_key, group_link, address_link, wait_free=MST_QUEUE_WAIT_SECONDS):
