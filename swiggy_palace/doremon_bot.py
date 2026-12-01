@@ -369,6 +369,7 @@ async def mirror_queue_start(bot, uid):
             return
         STATE[uid]["busy"] = False
         STATE[uid]["last_activity"] = asyncio.get_running_loop().time()
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
         await bot.send_message(uid, "🍽️ Aapki turn aa gayi. Services menu ready hai.", reply_markup=await menu_keyboard())
         await deliver_mst_mirror(bot, uid, updates)
     except Exception as exc:
