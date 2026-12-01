@@ -1270,8 +1270,8 @@ async def deliver_mst_mirror(bot, uid, updates):
             stage = ("Sharing cart link" if "cart" in low and "link" in low else
                      "Sharing address link" if "address" in low and "link" in low else
                      "Applying coupon" if "coupon" in low else
-                     "Waiting for payment" if any(x in low for x in ("payment", "pay now", "qr")) else
                      "Payment received / verification" if any(x in low for x in ("payment received", "verified", "verification")) else
+                     "Waiting for payment" if any(x in low for x in ("payment", "pay now", "qr")) else
                      "Order processing" if any(x in low for x in ("processing", "placing order", "order placed")) else
                      "Order completed" if any(x in low for x in ("completed", "delivered", "successfully placed")) else None)
             if stage:
