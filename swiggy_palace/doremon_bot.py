@@ -372,6 +372,9 @@ async def mirror_queue_start(bot, uid):
 
 
 async def mirror_queue_promote(bot):
+    locked = await db.fetchval("SELECT value FROM dm_settings WHERE key='mirror_safety_lock'")
+    if locked == "1":
+        return
     async with db.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
@@ -394,7 +397,8 @@ async def mirror_queue_finish(bot, uid, status="completed"):
     except Exception:
         cleanup_ok = False
         log.exception("MST session cleanup failed for customer %s; provider client quarantined", uid)
-        await notify_admins(bot, f"🚨 MST session cleanup failed for customer {uid}. Session client quarantined; queue will not reuse it.")
+        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+        await notify_admins(bot, f"🚨 MST session cleanup failed for customer {uid}. Session client quarantined; Tatkal queue SAFETY LOCKED. Admin must verify provider session cleanup before unlocking.")
     STATE.pop(uid, None)
     await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
     await mirror_queue_promote(bot)
@@ -412,6 +416,8 @@ async def mirror_queue_watchdog(bot):
                 if str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}):
                     STATE.pop(uid, None)
                     await db.execute("UPDATE dm_mirror_queue SET status='completed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+                    if len(getattr(mst, "_MIRROR_QUARANTINED", [])):
+                        await db.execute("INSERT INTO dm_settings(key,value) VALUES('mirror_safety_lock','1') ON CONFLICT(key) DO UPDATE SET value='1'")
                     if uid not in alerted and len(getattr(mst, "_MIRROR_QUARANTINED", [])):
                         alerted.add(uid)
                         await notify_admins(bot, f"⚠️ Customer {uid} ka MST session inactivity/cleanup ke baad close hua. Queue next customer ko promote kar rahi hai.")
@@ -1215,6 +1221,16 @@ async def deliver_mst_mirror(bot, uid, updates):
         media = item.get("media")
         if text:
             await mirror_log(uid, "provider", "text", text)
+            low = text.casefold()
+            stage = ("Sharing cart link" if "cart" in low and "link" in low else
+                     "Sharing address link" if "address" in low and "link" in low else
+                     "Applying coupon" if "coupon" in low else
+                     "Waiting for payment" if any(x in low for x in ("payment", "pay now", "qr")) else
+                     "Payment received / verification" if any(x in low for x in ("payment received", "verified", "verification")) else
+                     "Order processing" if any(x in low for x in ("processing", "placing order", "order placed")) else
+                     "Order completed" if any(x in low for x in ("completed", "delivered", "successfully placed")) else None)
+            if stage:
+                await db.execute("UPDATE dm_mirror_queue SET public_stage=$2 WHERE user_id=$1 AND status='active'", uid, stage)
         elif media:
             await mirror_log(uid, "provider", item.get("media_kind") or "media", "[provider media]")
         if media:
