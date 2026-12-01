@@ -65,6 +65,13 @@ CREATE TABLE IF NOT EXISTS dm_orders(
  assigned TEXT, mst_order_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), activated_at TIMESTAMPTZ, done_at TIMESTAMPTZ);
 CREATE TABLE IF NOT EXISTS dm_events(id SERIAL PRIMARY KEY, order_id INT, ts TIMESTAMPTZ DEFAULT now(), text TEXT);
 CREATE TABLE IF NOT EXISTS dm_tickets(id SERIAL PRIMARY KEY, user_id BIGINT, status TEXT DEFAULT 'open', created_at TIMESTAMPTZ DEFAULT now());
+ALTER TABLE dm_tickets ADD COLUMN IF NOT EXISTS ai_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE dm_tickets ADD COLUMN IF NOT EXISTS takeover_by BIGINT;
+ALTER TABLE dm_tickets ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'normal';
+ALTER TABLE dm_tickets ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE dm_tickets ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS dm_support_messages(id BIGSERIAL PRIMARY KEY,ticket_id INT NOT NULL REFERENCES dm_tickets(id) ON DELETE CASCADE,sender_id BIGINT NOT NULL,sender_type TEXT NOT NULL CHECK(sender_type IN ('customer','admin','ai','system')),body TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS dm_support_messages_ticket_idx ON dm_support_messages(ticket_id,created_at);
 CREATE TABLE IF NOT EXISTS dm_reviews(user_id BIGINT PRIMARY KEY, stars INT, ts TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS dm_mst_tasks(
@@ -508,6 +515,7 @@ async def menu_action(update, ctx, act):
         if tk:
             return await m.reply_text("🎫 Aapka ticket already open hai. Seedha yahin message likho, admin reply karega.")
         tid = await db.fetchval("INSERT INTO dm_tickets(user_id) VALUES($1) RETURNING id", uid)
+        await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'system','Support ticket opened')", tid, uid)
         await notify_admins(ctx.bot, f"🎫 Naya support request #{tid} from {uid}")
         ticket_open_copy = await setting("copy_ticket_open", "🎫 Aapka support request #{ticket_id} create ho gaya hai. Apni problem ka detail yahin message karein. Hamari team reply karegi.")
         return await m.reply_text(ticket_open_copy.format(ticket_id=tid),
@@ -936,6 +944,35 @@ async def zoner_customer_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, t
         )
 
 
+async def support_ai_reply(bot, ticket_id: int, user_id: int, customer_text: str):
+    """Read-only AI support. Never changes order or payment state."""
+    if (await setting("support_ai_enabled", "1")) != "1":
+        return False
+    ticket = await db.fetchrow("SELECT ai_enabled,takeover_by,status FROM dm_tickets WHERE id=$1 AND user_id=$2", ticket_id, user_id)
+    if not ticket or ticket["status"] != "open" or not ticket["ai_enabled"] or ticket["takeover_by"]:
+        return False
+    history = await db.fetch("SELECT sender_type,body FROM dm_support_messages WHERE ticket_id=$1 ORDER BY id DESC LIMIT 12", ticket_id)
+    conversation = "\n".join(f"{r['sender_type']}: {r['body']}" for r in reversed(history))[-5000:]
+    orders = await db.fetch("SELECT id,status,price,charge,track FROM dm_orders WHERE user_id=$1 AND interaction_type='food_order' ORDER BY id DESC LIMIT 3", user_id)
+    facts = ["You are the customer support assistant for Swiggy Palace. Reply naturally in the customer's language.",
+             "Use only read-only facts below. Never claim payment is verified, change order status, ask for OTP/password/card details, or promise ETA. Escalate payment verification, refunds, complaints, and uncertain cases to a human."]
+    for o in orders:
+        facts.append(f"Order #{o['id']}: status={o['status']}, bill={num(o['price'])}, service charge={num(o['charge'])}, tracking={o['track'] or 'not available'}")
+    try:
+        answer = (await zoner_ai.ask_customer("Reply to the latest customer message. Be concise and honest.\nConversation:\n" + conversation + "\nLatest message: " + customer_text[:2500], context="\n".join(facts)) or "").strip()[:3000]
+        if not answer:
+            return False
+        current = await db.fetchrow("SELECT status,ai_enabled,takeover_by FROM dm_tickets WHERE id=$1", ticket_id)
+        if not current or current["status"] != "open" or not current["ai_enabled"] or current["takeover_by"]:
+            return False
+        await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,0,'ai',$2)", ticket_id, answer)
+        await bot.send_message(user_id, "🤖 Support Assistant\n" + answer)
+        return True
+    except Exception as exc:
+        log.warning("Support AI failed for ticket %s: %s", ticket_id, type(exc).__name__)
+        return False
+
+
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
@@ -964,8 +1001,13 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await menu_action(update, ctx, menu_key)
     open_ticket = await db.fetchrow("SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open' ORDER BY id DESC LIMIT 1", uid)
     if open_ticket and not await is_admin(uid):
-        await notify_admins(ctx.bot, f"🎫 Support #{open_ticket['id']} | Customer {uid}:\n{t}", Mk([[Btn("↩️ Reply", callback_data=f"a:tre:{uid}"), Btn("🔒 Close", callback_data=f"a:tcl:{open_ticket['id']}")]]))
-        return await m.reply_text(await setting("copy_ticket_received", "✅ Aapka message support team ko mil gaya hai. Reply isi chat mein aayega."))
+        await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'customer',$3)", open_ticket["id"], uid, t[:3500])
+        await db.execute("UPDATE dm_tickets SET updated_at=now() WHERE id=$1", open_ticket["id"])
+        await notify_admins(ctx.bot, f"🎫 Support #{open_ticket['id']} | Customer {uid}:\n{t}", Mk([[Btn("↩️ Open Chat", callback_data=f"p:ticket:{open_ticket['id']}"), Btn("🔒 Close", callback_data=f"a:tcl:{open_ticket['id']}")]]))
+        await m.reply_text(await setting("copy_ticket_received", "✅ Aapka message support team ko mil gaya hai. Reply isi chat mein aayega."))
+        if await support_ai_reply(ctx.bot, int(open_ticket["id"]), uid, t):
+            return
+        return
     if uid in STATE:
         return await user_input(update, ctx, uid, t)
     if await is_admin(uid):
@@ -1194,6 +1236,15 @@ async def admin_input(update, ctx, pend, t):
             return await m.reply_text("Ye label pehle se use ho raha hai. Dusra naam bhejo.")
         await db.execute("UPDATE dm_menu_items SET label=$2 WHERE key=$1", pend[1], t)
         return await m.reply_text("✅ Menu label update ho gaya.", reply_markup=await menu_keyboard())
+    if kind == "support_reply":
+        ticket_id = int(pend[1])
+        ticket = await db.fetchrow("SELECT user_id,status FROM dm_tickets WHERE id=$1", ticket_id)
+        if not ticket or ticket["status"] != "open":
+            return await m.reply_text("Ticket open nahi hai.")
+        await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'admin',$3)", ticket_id, m.from_user.id, t[:3500])
+        await db.execute("UPDATE dm_tickets SET takeover_by=$2,ai_enabled=FALSE,updated_at=now() WHERE id=$1", ticket_id, m.from_user.id)
+        await bot.send_message(ticket["user_id"], f"👨‍💼 Support Team\n{t}")
+        return await m.reply_text("✅ Reply bhej diya. Human takeover active; AI pause hai.")
     if kind == "treply":
         await bot.send_message(pend[1], f"👨‍💼 Admin:\n{t}")
         return await m.reply_text("✅ Bhej diya.")
@@ -1370,10 +1421,11 @@ async def admin_cb(q, ctx, p):
         return await q.message.reply_text("Reply likho:")
     if act == "tcl":
         tid = int(p[2])
-        r = await db.fetchrow("UPDATE dm_tickets SET status='closed' WHERE id=$1 RETURNING user_id", tid)
+        r = await db.fetchrow("UPDATE dm_tickets SET status='closed',closed_at=now(),updated_at=now(),ai_enabled=FALSE WHERE id=$1 RETURNING user_id", tid)
         if r:
-            await bot.send_message(r["user_id"], "🔒 Aapka ticket band kar diya gaya.")
-        return await q.message.reply_text(f"Ticket #{tid} band.")
+            await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'system','Ticket closed by support team')", tid, aid)
+            await bot.send_message(r["user_id"], "🔒 Aapka support ticket close kar diya gaya hai. Nayi help ke liye naya ticket kholein.")
+        return await q.message.reply_text(f"Ticket #{tid} band.", reply_markup=Mk([[Btn("🎧 Support Control", callback_data="p:support")]]))
     oid = int(p[2])
     o = await order(oid)
     if not o:
@@ -1627,7 +1679,11 @@ async def user_cb(q, ctx, p):
         avg, n = await rating()
         return await q.message.reply_text(f"🙏 Thanks! Rating: ⭐ {avg:.1f}/5 ({n} reviews)")
     if act == "tclose":
-        await db.execute("UPDATE dm_tickets SET status='closed' WHERE id=$1 AND user_id=$2", int(p[2]), uid)
+        tid = int(p[2])
+        r = await db.fetchrow("UPDATE dm_tickets SET status='closed',closed_at=now(),updated_at=now(),ai_enabled=FALSE WHERE id=$1 AND user_id=$2 RETURNING id", tid, uid)
+        if r:
+            await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'system','Ticket closed by customer')", tid, uid)
+            await notify_admins(bot, f"🔒 Customer ne Support #{tid} close kiya.")
         return await q.message.reply_text("🔒 Ticket band ho gaya.")
     oid = int(p[2])
     o = await order(oid)
@@ -1723,6 +1779,7 @@ async def panel_kb():
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
+        [B("🎧 Support Control", "p:support")],
         [B("🛵 Rider Manager", "p:riders")],
         [B("🕒 Queue Monitor", "p:queuestatus"), B(queue_text, "p:queueunlock")],
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
@@ -1862,6 +1919,49 @@ async def panel_cb(q, ctx, p):
         )
     if act == "back":
         return await q.message.reply_text("🌑 ZONER OWNER PANEL", reply_markup=await panel_kb())
+    if act == "support":
+        enabled = (await setting("support_ai_enabled", "1")) == "1"
+        count = await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'")
+        return await q.message.reply_text(f"🎧 SUPPORT CONTROL\nOpen tickets: {count}\nAI auto-reply: {'ON' if enabled else 'OFF'}\n\nAI uses read-only order facts. Payment verification and order changes always require a human.", reply_markup=Mk([
+            [Btn("🤖 AI: " + ("ON" if enabled else "OFF"), callback_data="p:supportaitoggle")],
+            [Btn("🎫 Open Tickets", callback_data="p:tickets")],
+            [Btn("⬅️ Main Panel", callback_data="p:back")]]))
+    if act == "supportaitoggle":
+        if not await is_owner(aid):
+            return await q.message.reply_text("Support AI setting sirf owner change kar sakta hai.")
+        enabled = (await setting("support_ai_enabled", "1")) == "1"
+        await put_setting("support_ai_enabled", "0" if enabled else "1")
+        return await q.message.reply_text("Support AI OFF ho gaya." if enabled else "Support AI ON ho gaya.", reply_markup=Mk([[Btn("🎧 Support Control", callback_data="p:support")]]))
+    if act == "ticket":
+        tid = int(p[2])
+        ticket = await db.fetchrow("SELECT * FROM dm_tickets WHERE id=$1", tid)
+        if not ticket:
+            return await q.message.reply_text("Ticket nahi mila.")
+        msgs = await db.fetch("SELECT sender_type,body FROM dm_support_messages WHERE ticket_id=$1 ORDER BY id DESC LIMIT 15", tid)
+        history = "\n\n".join(f"{r['sender_type'].upper()}: {r['body'][:800]}" for r in reversed(msgs)) or "Abhi koi message nahi."
+        return await q.message.reply_text(f"🎫 Ticket #{tid}\nCustomer: {ticket['user_id']}\nStatus: {ticket['status']}\nAI: {'ON' if ticket['ai_enabled'] else 'OFF'}\nHuman takeover: {ticket['takeover_by'] or 'No'}\nPriority: {ticket['priority']}\n\n{history}", reply_markup=Mk([
+            [Btn("↩️ Reply", callback_data=f"p:ticketreply:{tid}")],
+            [Btn("🤖 Toggle AI", callback_data=f"p:ticketai:{tid}"), Btn("🧑 Takeover/Release", callback_data=f"p:tickettake:{tid}")],
+            [Btn("🔒 Close Ticket", callback_data=f"a:tcl:{tid}")],
+            [Btn("⬅️ Tickets", callback_data="p:tickets")]]))
+    if act == "ticketreply":
+        tid = int(p[2])
+        ADMIN_PENDING[aid] = ("support_reply", tid)
+        return await q.message.reply_text(f"Ticket #{tid} ke liye reply bhejein:")
+    if act == "ticketai":
+        tid = int(p[2])
+        await db.execute("UPDATE dm_tickets SET ai_enabled=NOT ai_enabled,updated_at=now() WHERE id=$1 AND status='open'", tid)
+        return await q.message.reply_text("Ticket AI setting update ho gayi.", reply_markup=Mk([[Btn("Open Ticket", callback_data=f"p:ticket:{tid}")]]))
+    if act == "tickettake":
+        tid = int(p[2])
+        row = await db.fetchrow("SELECT takeover_by FROM dm_tickets WHERE id=$1 AND status='open'", tid)
+        if not row:
+            return await q.message.reply_text("Open ticket nahi mila.")
+        if row["takeover_by"]:
+            await db.execute("UPDATE dm_tickets SET takeover_by=NULL,ai_enabled=TRUE,updated_at=now() WHERE id=$1", tid)
+            return await q.message.reply_text("Human takeover release. AI resume ho gaya.", reply_markup=Mk([[Btn("Open Ticket", callback_data=f"p:ticket:{tid}")]]))
+        await db.execute("UPDATE dm_tickets SET takeover_by=$2,ai_enabled=FALSE,updated_at=now() WHERE id=$1", tid, aid)
+        return await q.message.reply_text("Human takeover active. AI pause ho gaya.", reply_markup=Mk([[Btn("Open Ticket", callback_data=f"p:ticket:{tid}")]]))
     if act == "central":
         kind = p[2] if len(p) > 2 and p[2] in ("all", "groups", "channels", "bots") else "all"
         try:
@@ -1986,13 +2086,12 @@ async def panel_cb(q, ctx, p):
             return await q.message.reply_text("Order nahi mila.")
         return await q.message.reply_text(card(o), reply_markup=admin_kb(o), disable_web_page_preview=True)
     if act == "tickets":
-        rows = await db.fetch("SELECT id,user_id FROM dm_tickets WHERE status='open' ORDER BY id")
+        rows = await db.fetch("SELECT id,user_id,priority,ai_enabled,takeover_by FROM dm_tickets WHERE status='open' ORDER BY updated_at DESC LIMIT 30")
         if not rows:
-            return await q.message.reply_text("Koi open ticket nahi.")
-        for r in rows:
-            await q.message.reply_text(f"🎫 #{r['id']} | {r['user_id']}", reply_markup=Mk([[
-                Btn("↩️ Reply", callback_data=f"a:tre:{r['user_id']}"), Btn("🔒 Close", callback_data=f"a:tcl:{r['id']}")]]))
-        return
+            return await q.message.reply_text("Koi open ticket nahi.", reply_markup=Mk([[Btn("⬅️ Support Control", callback_data="p:support")]]))
+        buttons = [[Btn(f"🎫 #{r['id']} · {r['user_id']} · {'AI' if r['ai_enabled'] and not r['takeover_by'] else 'Human'}", callback_data=f"p:ticket:{r['id']}")] for r in rows]
+        buttons.append([Btn("⬅️ Support Control", callback_data="p:support")])
+        return await q.message.reply_text("🎧 OPEN SUPPORT TICKETS\nTicket select karke chat manage karein.", reply_markup=Mk(buttons))
     if act == "cust":
         n = await db.fetchval("SELECT COUNT(*) FROM dm_users")
         return await q.message.reply_text(f"👥 Total customers: {n}")
