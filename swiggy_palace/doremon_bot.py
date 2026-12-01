@@ -109,7 +109,7 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🟢 🛒 New Order", "🔵 📦 My Orders"],
-    ["🔵 🎁 Today's Offer", "🔵 📜 History"],
+    ["🔵 🎁 Today's Offer", "🔵 📜 Userbot History"],
     ["🔴 💬 Support", "🟢 ⭐ Rate Us"],
     ["🟢 💝 Tip", "🔵 📞 Contact"],
     ["🔵 ℹ️ Help", "🍽️ Order Services"],
@@ -543,9 +543,9 @@ async def zoner_execute_read(action, args):
     if action == "list_orders":
         status = args.get("status", "all")
         if status == "all":
-            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders ORDER BY id DESC LIMIT 10")
+            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders WHERE interaction_type='food_order' ORDER BY id DESC LIMIT 10")
         else:
-            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders WHERE status=$1 ORDER BY id DESC LIMIT 10", status)
+            rows = await db.fetch("SELECT id,status,price,charge,created_at FROM dm_orders WHERE interaction_type='food_order' AND status=$1 ORDER BY id DESC LIMIT 10", status)
         if not rows:
             return "Koi matching order nahi mila."
         return "📦 Latest orders:\n" + "\n".join(
@@ -1866,7 +1866,7 @@ async def panel_cb(q, ctx, p):
         ADMIN_PENDING[aid] = ("qr",)
         return await q.message.reply_text("Palace QR ki photo bhejo:")
     if act == "csv":
-        rows = await db.fetch("SELECT * FROM dm_orders ORDER BY id")
+        rows = await db.fetch("SELECT * FROM dm_orders WHERE interaction_type='food_order' ORDER BY id")
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["id", "user_id", "status", "price", "charge", "qty", "cart_link", "addr_link", "track", "created_at"])
@@ -2069,6 +2069,7 @@ async def main():
         for position, label in enumerate(row):
             await db.execute("INSERT INTO dm_menu_items(key,label,row_no,position) VALUES($1,$2,$3,$4) ON CONFLICT(key) DO NOTHING", ACTION[label], label, row_no, position)
     await db.execute("UPDATE dm_menu_items SET label='🍽️ Order Services' WHERE key='mst_mirror'")
+    await db.execute("UPDATE dm_menu_items SET label='🔵 📜 Userbot History' WHERE key='hist'")
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("o", cmd_order))
