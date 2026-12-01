@@ -531,13 +531,12 @@ async def mirror_queue_watchdog(bot):
                     STATE.pop(uid, None)
                     await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
                     quarantined = bool(getattr(mst, "_MIRROR_QUARANTINED", []))
-                    if quarantined:
-                        if uid not in alerted:
-                            alerted.add(uid)
-                            await notify_admins(bot, f"⚠️ Customer {uid} ka provider cleanup confirm nahi hua. Sirf us provider client ko quarantine kiya gaya; healthy pool active rahega.")
-                    else:
-                        await mirror_queue_promote(bot)
-                        await mirror_queue_broadcast(bot)
+                    if quarantined and uid not in alerted:
+                        alerted.add(uid)
+                        await notify_admins(bot, f"⚠️ Customer {uid} ka provider cleanup confirm nahi hua. Sirf us provider client ko quarantine kiya gaya; healthy pool active rahega.")
+                    # Always continue with another healthy pooled client when available.
+                    await mirror_queue_promote(bot)
+                    await mirror_queue_broadcast(bot)
         except Exception:
             log.exception("Tatkal queue watchdog failed")
         await asyncio.sleep(3)
