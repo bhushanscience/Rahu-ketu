@@ -23,6 +23,8 @@ def btn(text, data):
     return B(text, callback_data="p:tgai:" + data)
 
 async def init(db):
+    await db.execute("ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS target_username TEXT NOT NULL DEFAULT ''")
+    await db.execute("ALTER TABLE dm_telegram_schedules ADD COLUMN IF NOT EXISTS target_username TEXT NOT NULL DEFAULT ''")
     await db.execute("""
       CREATE TABLE IF NOT EXISTS dm_tgai_config(
         key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_by BIGINT,
@@ -60,9 +62,10 @@ async def log(db, aid, action, details=""):
 async def is_paused(db):
     return bool(await get(db, "paused"))
 
-async def blocked(db, peer_id, name=""):
+async def blocked(db, peer_id, name="", username=""):
     deny = {str(x).lower().lstrip("@") for x in (await get(db,"protected")) + (await get(db,"blacklist"))}
-    return str(peer_id) in deny or str(name).lower().lstrip("@") in deny
+    return (str(peer_id) in deny or str(name).lower().lstrip("@") in deny
+            or str(username).lower().lstrip("@") in deny)
 
 def home_kb(paused):
     return K([
@@ -199,7 +202,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         for x in targets:
             if await is_paused(db): break
             try:
-                if await blocked(db,x["id"],x["name"]): failed+=1
+                if await blocked(db,x["id"],x["name"],x.get("username","")): failed+=1
                 else: await mst.send_dialog_message(int(x["id"]),msg.replace("{name}",x["name"])); sent+=1
             except Exception: failed+=1
             await asyncio.sleep(random.uniform(gap_min,gap_max))
@@ -226,8 +229,8 @@ async def input_text(update, text, db, mst, admin_pending):
                      or (x.get("username") and "@"+str(x["username"]).lower()==name.lower())]
             if len(matches)!=1: return await update.message.reply_text(f"{name}: exact unique match nahi mila.")
             x=matches[0]
-            if await blocked(db,x.get("id"),x.get("name","")): return await update.message.reply_text("Protected/blacklisted target.")
-            found.append({"id":int(x["id"]),"name":str(x.get("name","")),"kind":next((k for k in ("users","bots","groups","channels") if x in d.get(k,[])),"users")})
+            if await blocked(db,x.get("id"),x.get("name",""),x.get("username","")): return await update.message.reply_text("Protected/blacklisted target.")
+            found.append({"id":int(x["id"]),"name":str(x.get("name","")),"username":str(x.get("username") or ""),"kind":next((k for k in ("users","bots","groups","channels") if x in d.get(k,[])),"users")})
         if step=="bc_targets":
             if not 1<=len(found)<=20: return await update.message.reply_text("1–20 exact targets select karo.")
             PENDING[aid]={"step":"bc_message","targets":found}
@@ -247,10 +250,11 @@ async def input_text(update, text, db, mst, admin_pending):
           reply_markup=K([[btn("✅ Confirm Send","bc_send"),btn("❌ Cancel","home")]]))
     if step=="ar_instruction":
         x=st["target"]
-        await db.execute("""INSERT INTO dm_zoner_auto_replies(peer_id,target_name,peer_type,style,instruction,enabled,last_message_id,enabled_by)
-          VALUES($1,$2,$3,'natural Hinglish',$4,TRUE,0,$5) ON CONFLICT(peer_id) DO UPDATE SET
-          target_name=EXCLUDED.target_name,peer_type=EXCLUDED.peer_type,instruction=EXCLUDED.instruction,enabled=TRUE,updated_at=now()""",
-          x["id"],x["name"],x["kind"],t[:500],aid)
+        await db.execute("""INSERT INTO dm_zoner_auto_replies(peer_id,target_name,peer_type,style,instruction,enabled,last_message_id,enabled_by,target_username)
+          VALUES($1,$2,$3,'natural Hinglish',$4,TRUE,0,$5,$6) ON CONFLICT(peer_id) DO UPDATE SET
+          target_name=EXCLUDED.target_name,peer_type=EXCLUDED.peer_type,instruction=EXCLUDED.instruction,
+          target_username=EXCLUDED.target_username,enabled=TRUE,updated_at=now()""",
+          x["id"],x["name"],x["kind"],t[:500],aid,x.get("username",""))
         PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"autoreply_add",x["name"])
         return await update.message.reply_text("✅ Auto-reply saved.",reply_markup=K([[btn("⬅️ Auto-Reply","autoreply")]]))
     if step=="sc_message":
@@ -260,8 +264,8 @@ async def input_text(update, text, db, mst, admin_pending):
     if step=="sc_delay":
         if not t.isdigit() or not 1<=int(t)<=10080: return await update.message.reply_text("1–10080 minutes.")
         x=st["target"]
-        await db.execute("INSERT INTO dm_telegram_schedules(peer_id,target_name,message,send_at,created_by) VALUES($1,$2,$3,now()+($4*interval '1 minute'),$5)",
-                         x["id"],x["name"],st["message"],int(t),aid)
+        await db.execute("INSERT INTO dm_telegram_schedules(peer_id,target_name,message,send_at,created_by,target_username) VALUES($1,$2,$3,now()+($4*interval '1 minute'),$5,$6)",
+                         x["id"],x["name"],st["message"],int(t),aid,x.get("username",""))
         PENDING.pop(aid,None); admin_pending.pop(aid,None); await log(db,aid,"schedule_add",x["name"])
         return await update.message.reply_text("✅ Schedule saved.",reply_markup=K([[btn("⬅️ Schedules","schedules")]]))
     if step=="setting_value":
