@@ -1413,7 +1413,7 @@ async def telegram_schedule_worker():
     while True:
         await asyncio.sleep(10)
         try:
-            if await tg_ai_control.is_paused(db):
+            if await tg_ai_control.is_paused(db) or not await tg_ai_control.get(db, "feat_schedule"):
                 continue
             rows = await db.fetch(
                 """WITH due AS (
