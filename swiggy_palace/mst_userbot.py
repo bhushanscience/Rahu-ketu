@@ -316,6 +316,10 @@ async def confirm_payment(order_key):
     res = await s.verify()
     if res.get("ok"):
         _release(order_key)
+    elif res.get("error") == "expired":
+        # An expired QR no longer owns the serialized MST slot.
+        await s.cancel()
+        _release(order_key)
     return res
 
 
