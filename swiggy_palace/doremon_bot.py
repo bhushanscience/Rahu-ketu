@@ -90,6 +90,16 @@ CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NUL
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_qr_requested_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_number TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS tracking_shared_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS interaction_type TEXT NOT NULL DEFAULT 'food_order';
+CREATE TABLE IF NOT EXISTS dm_mirror_queue(user_id BIGINT PRIMARY KEY, order_id INT, customer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','active','cancelled','completed','failed')), position BIGINT, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), activated_at TIMESTAMPTZ, last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS dm_mirror_queue_order_idx ON dm_mirror_queue(status,joined_at);
+CREATE TABLE IF NOT EXISTS dm_order_interactions(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, user_id BIGINT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('customer','provider','system','admin')), kind TEXT NOT NULL DEFAULT 'text', body TEXT, file_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS dm_order_interactions_order_idx ON dm_order_interactions(order_id,created_at);
+CREATE TABLE IF NOT EXISTS dm_order_rider_history(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, rider_number TEXT, tracking_url TEXT, verified BOOLEAN NOT NULL DEFAULT FALSE, updated_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 UPDATE dm_orders o SET customer_name=u.name FROM dm_users u WHERE o.user_id=u.id AND o.customer_name IS NULL;
 CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at);
 """
@@ -101,7 +111,6 @@ MENU = [
     ["🟢 💝 Tip", "🔵 📞 Contact"],
     ["🔵 ℹ️ Help", "🍽️ Order Services"],
     ["🔴 ❌ Cancel"],
-    ["🔴 🛠 Admin Panel"],
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
@@ -194,6 +203,10 @@ def pay_kb(oid):
                [Btn("❌ Cancel order", callback_data=f"u:cancel:{oid}")]])
 
 
+def qr_pay_kb(oid):
+    return pay_kb(oid)
+
+
 async def order(oid):
     return await db.fetchrow("SELECT * FROM dm_orders WHERE id=$1", oid)
 
@@ -233,7 +246,7 @@ async def all_admin_ids():
 
 
 async def menu_keyboard():
-    rows = await db.fetch("SELECT label,row_no FROM dm_menu_items WHERE enabled=TRUE ORDER BY row_no,position")
+    rows = await db.fetch("SELECT label,row_no FROM dm_menu_items WHERE enabled=TRUE AND key<>'admin' ORDER BY row_no,position")
     grouped = {}
     for row in rows:
         grouped.setdefault(int(row["row_no"]), []).append(row["label"])
