@@ -16,6 +16,7 @@ import csv
 import hashlib
 import hmac
 import io
+import json
 import logging
 import os
 import re
@@ -321,6 +322,18 @@ async def mirror_queue_join(uid, name):
             ahead = await conn.fetchval("SELECT COUNT(*) FROM dm_mirror_queue WHERE status='waiting' AND (joined_at,user_id)<($1,$2)", own["joined_at"], uid)
             return "waiting", int(ahead or 0) + 1
 
+
+async def mirror_log(uid, direction, kind, body=None, file_id=None):
+    row = await db.fetchrow("SELECT order_id FROM dm_mirror_queue WHERE user_id=$1 ORDER BY joined_at DESC LIMIT 1", int(uid))
+    if not row or not row["order_id"]:
+        return
+    oid = int(row["order_id"])
+    await db.execute(
+        "INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body,file_id) VALUES($1,$2,$3,$4,$5,$6)",
+        oid, int(uid), direction, kind, str(body)[:3500] if body is not None else None, file_id,
+    )
+    if body:
+        await db.execute("INSERT INTO dm_events(order_id,text) VALUES($1,$2)", oid, f"{direction}: {str(body)[:500]}")
 
 async def mirror_queue_position(uid):
     row = await db.fetchrow("SELECT status,joined_at FROM dm_mirror_queue WHERE user_id=$1", uid)
