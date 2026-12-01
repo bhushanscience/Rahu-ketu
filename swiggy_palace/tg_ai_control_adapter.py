@@ -23,6 +23,11 @@ class PendingStore(dict):
         if key not in self: self[key] = {} if default is None else default
         return self[key]
 
+    def touch(self, key):
+        value = self.get(key)
+        if isinstance(value, dict):
+            value["_created"] = time.monotonic()
+
 PENDING = PendingStore()
 DEFAULTS = {
     "paused": False, "feat_broadcast": True, "feat_autoreply": True,
@@ -152,7 +157,9 @@ async def run_broadcast(q,db,mst,aid,bid):
             mid=await mst.send_dialog_message(item["peer_id"],row["message"].replace("{name}",item["target_name"]))
             await db.execute("UPDATE dm_tgai_broadcast_items SET status='sent',message_id=$3,sent_at=now() WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],int(mid))
         except Exception as exc:
-            await db.execute("UPDATE dm_tgai_broadcast_items SET status='failed',error=$3 WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],str(exc)[:300])
+            # A network timeout can happen after Telegram accepted the send.
+            # Keep it out of automatic retry until an admin reviews the uncertain result.
+            await db.execute("UPDATE dm_tgai_broadcast_items SET status='uncertain',error=$3 WHERE broadcast_id=$1 AND peer_id=$2",bid,item["peer_id"],str(exc)[:300])
         counts=await db.fetchrow("SELECT COUNT(*) FILTER(WHERE status='sent') sent,COUNT(*) FILTER(WHERE status='failed') failed FROM dm_tgai_broadcast_items WHERE broadcast_id=$1",bid)
         await db.execute("UPDATE dm_tgai_broadcasts SET sent_count=$2,failed_count=$3 WHERE id=$1",bid,int(counts["sent"]),int(counts["failed"]))
         await asyncio.sleep(random.uniform(lo,hi))
@@ -348,7 +355,9 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         except Exception as exc:
             st={"configured_sessions":0,"idle_sessions":0,"active_orders":0,"error":str(exc)[:180]}
         logs=await db.fetch("SELECT action,details,created_at FROM dm_tgai_logs ORDER BY id DESC LIMIT 8")
-        lines=["📊 STATUS",f"Paused: {await is_paused(db)}",
+        recovery=await db.fetchrow("SELECT COUNT(*) FILTER(WHERE status='paused') AS paused, COUNT(*) FILTER(WHERE status='uncertain') AS uncertain FROM dm_tgai_broadcasts b LEFT JOIN dm_tgai_broadcast_items i ON i.broadcast_id=b.id WHERE b.status='paused'")
+        uncertain=await db.fetchval("SELECT COUNT(*) FROM dm_tgai_broadcast_items WHERE status='uncertain'")
+        lines=["📊 STATUS",f"Paused: {await is_paused(db)}",f"Broadcast recovery: paused jobs {int(recovery['paused'] or 0)} · uncertain targets {int(uncertain or 0)}",
                f"AI providers: Gemini {'ON' if os.environ.get('GEMINI_API_KEY') else 'OFF'} · Groq {'ON' if os.environ.get('GROQ_API_KEY') else 'OFF'}",
                f"AI brain: {await get(db,'brain')} · Gemini model: {os.environ.get('GEMINI_MODEL','default')} · Groq model: {os.environ.get('GROQ_MODEL','default')}",
                f"MST sessions: {st.get('configured_sessions',0)}",
