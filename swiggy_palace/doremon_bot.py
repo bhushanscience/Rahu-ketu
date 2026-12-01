@@ -52,7 +52,6 @@ STATE = {}           # customer ka chalu step
 ADMIN_PENDING = {}   # admin ka agla text kis kaam ke liye hai
 TASKS = set()
 VERIFYING = set()
-QUEUE_LOCK = asyncio.Lock()
 AI_PENDING = {}  # admin_id -> action awaiting explicit confirmation
 CUSTOMER_AI_LAST = {}  # user_id -> monotonic timestamp for customer AI rate limiting
 
@@ -798,7 +797,7 @@ async def user_input(update, ctx, uid, t):
                 o["id"],
             )
             if accepted:
-                await event(o["id"], "Auto accepted; MST workflow queued")
+                await event(o["id"], "Auto accepted; MST workflow started directly")
                 spawn(run_accept(ctx.bot, int(o["id"])))
                 o = await order(o["id"])
                 await notify_admins(ctx.bot, "🤖 AUTO-ACCEPTED ORDER\\n" + card(o), admin_kb(o))
@@ -1418,7 +1417,7 @@ async def panel_cb(q, ctx, p):
             f"Telegram sessions configured: {status.get('configured_sessions', 0)}\n"
             f"Idle sessions: {status.get('idle_sessions', 0)} · Active orders: {status.get('active_orders', 0)}\n"
             f"Parallel account capacity: {status.get('parallel_order_capacity', 0)}/15\n"
-            f"Tasks: queued {summary.get('queued',0)} · running {summary.get('running',0)} · failed {summary.get('failed',0)}\n\n"
+            f"MST activity: running {summary.get('running',0)} · waiting payment {summary.get('waiting_payment',0)} · failed {summary.get('failed',0)}\n\n"
             "Commands: chats scan/search/read, selected chat ko message/forward, mark read, own messages delete, group/channel leave, mute/unmute, scheduled message, private chat auto-reply with custom instruction, order status.\n"
             "Har write/destructive action pehle preview hoga; 'confirm' ke bina execute nahi hoga.\n"
             "Parallel capacity configured MST sessions par depend karti hai (maximum target 15)."
