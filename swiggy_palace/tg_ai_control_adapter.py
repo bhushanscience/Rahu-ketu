@@ -18,7 +18,7 @@ DEFAULTS = {
     "paused": False, "feat_broadcast": True, "feat_autoreply": True,
     "feat_schedule": True, "feat_ai": True, "gap_min": 5, "gap_max": 10,
     "daily_limit": 200, "protected": ["mstfoodagent", "Doramoon_swagbot"],
-    "blacklist": [], "quiet_start": "22:00", "quiet_end": "07:00", "reply_delay": 2, "reply_hour_limit": 8, "takeover_min": 30, "loop_limit": 5, "retention_days": 30, "state_ttl_min": 30, "brain": "both_equal", "gemini_model": "gemini-2.5-flash", "groq_model": "llama-3.3-70b-versatile", "typing": True,
+    "blacklist": [], "quiet_start": "22:00", "quiet_end": "07:00", "reply_delay": 2, "reply_hour_limit": 8, "takeover_min": 30, "loop_limit": 5, "retention_days": 30, "state_ttl_min": 30, "brain": "both_equal", "gemini_model": os.environ.get("GEMINI_MODEL", ""), "groq_model": os.environ.get("GROQ_MODEL", ""), "typing": True,
 }
 
 def btn(text, data):
@@ -82,8 +82,8 @@ async def put(db, key, value, aid):
       key, json.dumps(value), aid)
     await log(db, aid, "setting", f"{key}={value!r}")
     if key == "brain": os.environ["AI_PROVIDER_STRATEGY"] = str(value)
-    elif key == "gemini_model": os.environ["GEMINI_MODEL"] = str(value)
-    elif key == "groq_model": os.environ["GROQ_MODEL"] = str(value)
+    elif key == "gemini_model" and str(value).strip(): os.environ["GEMINI_MODEL"] = str(value)
+    elif key == "groq_model" and str(value).strip(): os.environ["GROQ_MODEL"] = str(value)
 
 async def log(db, aid, action, details=""):
     await db.execute("INSERT INTO dm_tgai_logs(admin_id,action,details) VALUES($1,$2,$3)",
@@ -188,7 +188,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
             return await q.message.reply_text("Backup JSON text bhejo. Sirf TG AI Control settings/texts restore honge; orders, payments, sessions aur customer records touch nahi honge.")
         cfg=await db.fetch("SELECT key,value FROM dm_tgai_config ORDER BY key")
         texts=await db.fetch("SELECT key,value FROM dm_tgai_texts ORDER BY key")
-        payload={"version":1,"config":{x["key"]:x["value"] for x in cfg},"texts":{x["key"]:x["value"] for x in texts}}
+        payload={"version":1,"config":{x["key"]:(json.loads(x["value"]) if isinstance(x["value"],str) else x["value"]) for x in cfg},"texts":{x["key"]:x["value"] for x in texts}}
         raw=json.dumps(payload,ensure_ascii=False,indent=2)
         await db.execute("INSERT INTO dm_tgai_backups(admin_id,payload) VALUES($1,$2::jsonb)",aid,raw)
         file=io.BytesIO(raw.encode("utf-8")); file.name="tg-ai-control-backup.json"
