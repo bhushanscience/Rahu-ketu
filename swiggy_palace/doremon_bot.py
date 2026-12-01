@@ -93,6 +93,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_qr_requested_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_number TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_tracking_url TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_verified BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS tracking_shared_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_reminder_sent_at TIMESTAMPTZ;
@@ -1169,7 +1170,7 @@ async def admin_input(update, ctx, pend, t):
             return await m.reply_text("Order nahi mila.")
         rider = None if parts[0] == "-" else parts[0][:80]
         track = None if parts[1] == "-" else parts[1][:1000]
-        await db.execute("UPDATE dm_orders SET rider_number=$2,track=COALESCE($3,track),tracking_shared_at=CASE WHEN $3 IS NOT NULL THEN now() ELSE tracking_shared_at END,rider_verified=FALSE WHERE id=$1", oid, rider, track)
+        await db.execute("UPDATE dm_orders SET rider_number=$2,rider_tracking_url=$3,tracking_shared_at=CASE WHEN $3 IS NOT NULL THEN now() ELSE tracking_shared_at END,rider_verified=FALSE WHERE id=$1", oid, rider, track)
         await db.execute("INSERT INTO dm_order_rider_history(order_id,rider_number,tracking_url,verified,updated_by) VALUES($1,$2,$3,FALSE,$4)", oid, rider, track, m.from_user.id)
         await event(oid, "Rider details updated; awaiting verification")
         await bot.send_message(o["user_id"], f"🛵 Order #{oid}: rider details received, verification pending.")
@@ -1729,7 +1730,7 @@ async def panel_cb(q, ctx, p):
         await mirror_queue_promote(ctx.bot)
         return await q.message.reply_text("Admin Panel", reply_markup=await panel_kb())
     if act == "riders":
-        rows = await db.fetch("SELECT id,user_id,customer_name,rider_number,track,rider_verified,status FROM dm_orders WHERE status IN ('active','completed') ORDER BY id DESC LIMIT 30")
+        rows = await db.fetch("SELECT id,user_id,customer_name,rider_number,rider_tracking_url,rider_verified,status FROM dm_orders WHERE status IN ('active','completed') ORDER BY id DESC LIMIT 30")
         if not rows:
             return await q.message.reply_text("Abhi rider details wale orders nahi hain.", reply_markup=await panel_kb())
         buttons = []
