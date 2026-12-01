@@ -1199,15 +1199,17 @@ async def qr_expiry_watch(bot, oid):
         return
     VERIFYING.add(oid)
     try:
-        await run_verify(bot, oid)
+        await run_verify(bot, oid, verify_timeout=20)
     finally:
         VERIFYING.discard(oid)
 
 
-async def run_verify(bot, oid):
+async def run_verify(bot, oid, verify_timeout=None):
     o = await order(oid)
+    if not o or o["status"] != "awaiting_payment":
+        return
     try:
-        res = await mst.confirm_payment(str(oid))
+        res = await mst.confirm_payment(str(oid), timeout=verify_timeout)
     except Exception as e:
         VERIFYING.discard(oid)
         await bot.send_message(o["user_id"], "⚠️ Verify me dikkat aayi. Support se contact karo.")
@@ -1222,7 +1224,7 @@ async def run_verify(bot, oid):
         n = await order(oid)
         return await notify_admins(bot, "🟢 Payment verified\n" + card(n) + (f"\n\n💰 Palace charge collect karna hai: ₹{num(o['charge'])}" if (o["charge"] or 0) > 0 else ""),
                                    admin_kb(n))
-    if res.get("error") == "expired":
+    if res.get("error") in ("expired", "timeout"):
         # No payment was confirmed within the 2-minute window: reject this order.
         await finish_reject(bot, oid, "Payment not received/verified within 2 minutes; auto-rejected")
         await notify_admins(bot, f"⏰ Order #{oid} 2-minute payment deadline ke andar verify nahi hua; order auto-rejected.")
