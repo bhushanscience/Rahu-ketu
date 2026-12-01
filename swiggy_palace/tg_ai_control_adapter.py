@@ -7,6 +7,7 @@ import asyncio
 import json
 import random
 import io
+import os
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K
@@ -56,6 +57,9 @@ async def init(db):
     for key, value in DEFAULTS.items():
         await db.execute("INSERT INTO dm_tgai_config(key,value) VALUES($1,$2::jsonb) ON CONFLICT(key) DO NOTHING",
                          key, json.dumps(value))
+    os.environ["AI_PROVIDER_STRATEGY"] = str(await get(db, "brain"))
+    os.environ["GEMINI_MODEL"] = str(await get(db, "gemini_model"))
+    os.environ["GROQ_MODEL"] = str(await get(db, "groq_model"))
 
 async def get(db, key):
     v = await db.fetchval("SELECT value FROM dm_tgai_config WHERE key=$1", key)
@@ -69,6 +73,9 @@ async def put(db, key, value, aid):
       value=EXCLUDED.value,updated_by=EXCLUDED.updated_by,updated_at=now()""",
       key, json.dumps(value), aid)
     await log(db, aid, "setting", f"{key}={value!r}")
+    if key == "brain": os.environ["AI_PROVIDER_STRATEGY"] = str(value)
+    elif key == "gemini_model": os.environ["GEMINI_MODEL"] = str(value)
+    elif key == "groq_model": os.environ["GROQ_MODEL"] = str(value)
 
 async def log(db, aid, action, details=""):
     await db.execute("INSERT INTO dm_tgai_logs(admin_id,action,details) VALUES($1,$2,$3)",
