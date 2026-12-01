@@ -86,6 +86,7 @@ def home_kb(paused):
       [btn("📦 Orders","orders"),btn("🔧 MST Workflow","workflow")],
       [btn("🧠 AI Command","ai"),btn("📊 Status & Logs","status")],
       [btn("⚙️ Settings","settings"),btn("🎛 Control Center","control")],
+      [btn("❓ Help","help"),btn("🧾 Backup","backup")],
       [btn("▶️ Resume all" if paused else "⏸ Pause all","pause")],
       [B("⬅️ Main Admin Panel",callback_data="p:back")]
     ])
