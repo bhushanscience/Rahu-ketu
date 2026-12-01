@@ -377,7 +377,7 @@ async def _build_central_snapshot(limit=100):
         ) from exc
 
     try:
-        groups, channels, bots = [], [], []
+        users, groups, channels, bots = [], [], [], []
         async for d in client.iter_dialogs(limit=limit):
             entity = d.entity
             item = {
@@ -407,12 +407,14 @@ async def _build_central_snapshot(limit=100):
 
             if getattr(entity, "bot", False):
                 bots.append(item)
+            elif getattr(d, "is_user", False):
+                users.append(item)
             elif getattr(d, "is_group", False):
                 groups.append(item)
             elif getattr(d, "is_channel", False):
                 channels.append(item)
 
-        return {"groups": groups, "channels": channels, "bots": bots}
+        return {"users": users, "groups": groups, "channels": channels, "bots": bots}
     except Exception as exc:
         if type(exc).__name__ == "AuthKeyDuplicatedError":
             raise MstError(
@@ -493,7 +495,7 @@ async def central_set_muted(peer_id, muted):
             settings=types.InputPeerNotifySettings(mute_until=until)
         ))
         if _CENTRAL_CACHE is not None:
-            for category in ("groups", "channels", "bots"):
+            for category in ("users", "groups", "channels", "bots"):
                 for item in _CENTRAL_CACHE.get(category, []):
                     if item["id"] == int(peer_id):
                         item["muted"] = bool(muted)
@@ -536,7 +538,7 @@ async def send_dialog_message(peer_id, text):
     client = await asyncio.wait_for(_pool.get(), 20)
     try:
         entity = await client.get_entity(int(peer_id))
-        if not isinstance(entity, (types.Channel, types.Chat)):
+        if not isinstance(entity, (types.User, types.Channel, types.Chat)):
             raise MstError("Target group/channel nahi hai.")
         sent = await client.send_message(entity, message, link_preview=False)
         return int(sent.id)
