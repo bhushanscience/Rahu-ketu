@@ -99,6 +99,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_qr_requested_at TIMESTAMPTZ;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_stage TEXT NOT NULL DEFAULT 'none';
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_number TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_tracking_url TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_verified BOOLEAN NOT NULL DEFAULT FALSE;
@@ -213,6 +214,11 @@ def oid_from_callback(parts):
 
 def pay_kb(oid):
     return Mk([[Btn("✅ Paid", callback_data=f"u:paid:{oid}"), Btn("🔄 New QR", callback_data=f"u:newqr:{oid}")],
+               [Btn("❌ Cancel order", callback_data=f"u:cancel:{oid}")]])
+
+
+def pay_now_kb(oid):
+    return Mk([[Btn("💳 Pay Now", callback_data=f"u:paynow:{oid}")],
                [Btn("❌ Cancel order", callback_data=f"u:cancel:{oid}")]])
 
 
@@ -1719,7 +1725,7 @@ async def finish_reject(bot, oid, reason):
 
 
 async def run_accept(bot, oid):
-    """Run one MST order directly; no serialized order queue or worker."""
+    """Fetch the live MST quotation first; QR is generated only after customer taps Pay Now."""
     o = await order(oid)
     if not o or o["status"] != "processing":
         return
@@ -1728,63 +1734,61 @@ async def run_accept(bot, oid):
         ON CONFLICT(order_id) DO UPDATE SET status='running',
         attempts=dm_mst_tasks.attempts+1, last_error=NULL, started_at=now(), updated_at=now()""", oid)
     try:
-        info = await mst.start_order(str(oid), o["cart_link"], o["addr_link"])
+        info = await mst.quote_order(str(oid), o["cart_link"], o["addr_link"])
+        raw_amount = str(info.get("amount") or "").replace(",", "").strip()
+        if not raw_amount:
+            raise mst.MstError("MST quotation did not contain a clear payable amount")
+        price = float(raw_amount)
+        if price <= 0:
+            raise mst.MstError("MST quotation amount is invalid")
     except Exception as e:
+        try:
+            await mst.cancel_order(str(oid))
+        except Exception:
+            pass
         await db.execute(
             "UPDATE dm_mst_tasks SET status='failed',last_error=$2,updated_at=now() WHERE order_id=$1",
             oid, str(e)[:1000]
         )
-        await db.execute("UPDATE dm_orders SET status='new' WHERE id=$1 AND status='processing'", oid)
-        await event(oid, f"service processing dispatch failed ({type(e).__name__})")
+        await db.execute("UPDATE dm_orders SET status='rejected',payment_stage='none',note='Due to technical glitch',done_at=now() WHERE id=$1 AND status='processing'", oid)
+        await event(oid, "Rejected: Due to technical glitch (quotation unavailable or unclear)")
         try:
-            await bot.send_message(o["user_id"], f"⚠️ Order #{oid} abhi start nahi ho paya. Please Support se contact karein. Payment na karein jab tak nayi payment details na milen.")
+            await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
         except Exception:
-            log.warning("Could not notify customer about service failure for order %s", oid)
-        await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) service processing dispatch failed: {type(e).__name__}: {str(e)[:500]}")
-        log.exception("service processing dispatch failed for order %s", oid)
+            log.warning("Could not notify customer about quotation failure for order %s", oid)
+        await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) MST quotation failed/unclear: {type(e).__name__}: {str(e)[:400]}")
+        log.exception("MST quotation failed for order %s", oid)
         return
-    price = None
-    if info.get("amount"):
-        try:
-            price = float(info["amount"].replace(",", ""))
-        except (ValueError, AttributeError):
-            pass
-    await db.execute("UPDATE dm_mst_tasks SET status='waiting_payment',last_error=NULL,updated_at=now() WHERE order_id=$1", oid)
-    await db.execute("UPDATE dm_orders SET status='awaiting_payment',price=$2,mst_order_id=$3 WHERE id=$1", oid, price, info.get("order_id"))
-    await event(oid, f"MST QR ready, Swiggy ₹{num(price)}")
-    charge = o["charge"] or 0
-    # Deadline starts only after Telegram confirms that the MST QR was delivered.
-    await bot.send_photo(
-        o["user_id"], info["qr_bytes"],
-        caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(price)}\nQR scan karke pay karo, phir ✅ Paid dabao.\n⏳ Payment 2 minutes ke andar complete karo.",
-        reply_markup=pay_kb(oid),
+    await db.execute("UPDATE dm_mst_tasks SET status='quoted',last_error=NULL,updated_at=now() WHERE order_id=$1", oid)
+    await db.execute(
+        "UPDATE dm_orders SET status='awaiting_payment',price=$2,mst_order_id=$3,payment_stage='quoted',payment_qr_requested_at=NULL,payment_deadline_at=NULL WHERE id=$1 AND status='processing'",
+        oid, price, info.get("order_id")
     )
-    await db.execute("UPDATE dm_orders SET payment_qr_requested_at=now(),payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
-    spawn(qr_expiry_watch(bot, oid))
-    fid = await setting("palace_qr")
-    if charge > 0:
-        if fid:
-            await bot.send_photo(o["user_id"], fid, caption=f"💝 Palace charge: ₹{num(charge)}\nIsko is QR par pay karo.")
-        else:
-            await bot.send_message(o["user_id"], f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
-    await notify_admins(bot, f"✅ Order #{oid} ({customer_name(o)}): QR customer ko bhej diya. Swiggy ₹{num(price)} | Palace charge ₹{num(charge)}")
+    await event(oid, f"MST quotation received: Swiggy ₹{num(price)}; awaiting customer Pay Now")
+    charge = o["charge"] or 0
+    await bot.send_message(
+        o["user_id"],
+        f"🧾 ORDER QUOTATION · #{oid}\n━━━━━━━━━━━━━━━━\n🛒 Swiggy bill: ₹{num(price)}\n💝 Palace charge: ₹{num(charge)}\n\nPrice MSTagentbot se confirm hua hai. QR mangane ke liye Pay Now dabayein.",
+        reply_markup=pay_now_kb(oid),
+    )
+    await notify_admins(bot, f"🧾 Order #{oid} ({customer_name(o)}): MST quotation ₹{num(price)} received. Customer ko Pay Now bheja gaya; QR abhi generate/send nahi hua.")
 
 
 async def qr_expiry_watch(bot, oid):
     # The database deadline is refreshed whenever a replacement QR is delivered.
-    await asyncio.sleep(120)
+    await asyncio.sleep(300)
     deadline = await db.fetchval("SELECT payment_deadline_at FROM dm_orders WHERE id=$1", oid)
     if deadline and deadline > datetime.now(IST):
         await asyncio.sleep((deadline - datetime.now(IST)).total_seconds())
     o = await order(oid)
     if not o or o["status"] != "awaiting_payment":
         return
-    # If no QR was requested, the 2-minute Pay Now offer simply expires.
+    # If no QR was requested, the 5-minute Pay Now offer simply expires.
     o = await order(oid)
     if not o or o["status"] != "awaiting_payment":
         return
     if not o.get("payment_qr_requested_at"):
-        await finish_reject(bot, oid, "Payment QR was not requested within 2 minutes")
+        await finish_reject(bot, oid, "Payment QR was not requested within 5 minutes")
         await notify_admins(bot, f"⏰ Order #{oid}: Pay Now deadline expired; order auto-rejected.")
         return
     # Let an in-flight customer verification finish before the expiry check.
@@ -1828,7 +1832,7 @@ async def run_verify(bot, oid, verify_timeout=None):
             await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Deadline ke andar Paid dobara try karein.", reply_markup=qr_pay_kb(oid))
             return
         await finish_reject(bot, oid, "Payment not received/verified within 2 minutes; auto-rejected")
-        await notify_admins(bot, f"⏰ Order #{oid} 2-minute payment deadline ke andar verify nahi hua; order auto-rejected.")
+        await notify_admins(bot, f"⏰ Order #{oid} 5-minute payment deadline ke andar verify nahi hua; order auto-rejected.")
         return
     await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Thodi der baad Paid dabao ya Support se baat karo.", reply_markup=pay_kb(oid))
     await notify_admins(bot, f"⚠️ Order #{oid} verify nahi hua: {res.get('text', '')[:200]}")
@@ -1916,6 +1920,46 @@ async def user_cb(q, ctx, p):
     o = await order(oid)
     if not o or o["user_id"] != uid:
         return await q.message.reply_text("Order nahi mila.")
+    if act == "paynow":
+        if o["status"] != "awaiting_payment" or o.get("payment_stage") != "quoted":
+            return await q.message.reply_text("Pay Now ab available nahi hai. Order status refresh karein.")
+        claimed = await db.fetchrow(
+            "UPDATE dm_orders SET payment_stage='qr_sending' WHERE id=$1 AND user_id=$2 AND status='awaiting_payment' AND payment_stage='quoted' RETURNING id",
+            oid, uid,
+        )
+        if not claimed:
+            return await q.message.reply_text("QR request already process ho rahi hai ya order update ho chuka hai.")
+        try:
+            info = await mst.generate_qr(str(oid))
+            qr_bytes = info.get("qr_bytes")
+            if not qr_bytes:
+                raise mst.MstError("MST did not return a payment QR image")
+            charge = o["charge"] or 0
+            await bot.send_photo(
+                uid, qr_bytes,
+                caption=f"🛒 Order #{oid}\n💰 Swiggy amount: ₹{num(o['price'])}\nQR scan karke pay karein, phir ✅ Paid dabayein.\n⏳ QR deliver hone ke baad 5 minutes ka payment time hai.",
+                reply_markup=pay_kb(oid),
+            )
+            await db.execute(
+                "UPDATE dm_orders SET payment_stage='qr_sent',payment_qr_requested_at=now(),payment_deadline_at=now()+interval '5 minutes' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'",
+                oid,
+            )
+            await db.execute("UPDATE dm_mst_tasks SET status='waiting_payment',updated_at=now() WHERE order_id=$1", oid)
+            await event(oid, "Customer requested Pay Now; MST QR delivered; 5-minute payment window started")
+            spawn(qr_expiry_watch(bot, oid))
+            fid = await setting("palace_qr")
+            if charge > 0:
+                if fid:
+                    await bot.send_photo(uid, fid, caption=f"💝 Palace charge: ₹{num(charge)}\nIsko is QR par pay karein.")
+                else:
+                    await bot.send_message(uid, f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
+            await notify_admins(bot, f"✅ Order #{oid}: customer ne Pay Now dabaya; MST QR deliver hua. Swiggy ₹{num(o['price'])} | Palace charge ₹{num(charge)}")
+        except Exception as exc:
+            await db.execute("UPDATE dm_orders SET payment_stage='quoted' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'", oid)
+            log.exception("Pay Now QR generation/delivery failed for order %s", oid)
+            await notify_admins(bot, f"⚠️ Order #{oid}: Pay Now QR delivery failed ({type(exc).__name__}).")
+            return await q.message.reply_text("❌ QR abhi send nahi ho paya. Reason: Due to technical glitch. Aap dobara Pay Now try kar sakte hain.")
+        return
     if act == "agree":
         await db.execute("UPDATE dm_orders SET quote_state='agreed' WHERE id=$1", oid)
         await event(oid, "Customer ne charge agree kiya")
@@ -1932,8 +1976,8 @@ async def user_cb(q, ctx, p):
         await finish_reject(bot, oid, "Customer ne cancel kiya")
         await notify_admins(bot, f"❌ Order #{oid} customer ne cancel kiya.")
     elif act == "paid":
-        if o["status"] != "awaiting_payment" or oid in VERIFYING:
-            return await q.message.reply_text("Verify chal raha hai ya order payment stage me nahi hai.")
+        if o["status"] != "awaiting_payment" or o.get("payment_stage") != "qr_sent" or not o.get("payment_qr_requested_at") or oid in VERIFYING:
+            return await q.message.reply_text("Pehle Pay Now karke QR receive karein; uske baad Paid dabayein.")
         VERIFYING.add(oid)
         await q.message.reply_text("⏳ Payment verify ho raha hai. Kripya thoda wait karein...")
         spawn(run_verify(bot, oid, verify_timeout=20))
@@ -1946,8 +1990,8 @@ async def user_cb(q, ctx, p):
             log.exception("New QR generation failed for order %s",oid)
             await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
             return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
-        await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Updated payment QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ Payment 2 minutes ke andar complete karein.", reply_markup=pay_kb(oid))
-        await db.execute("UPDATE dm_orders SET payment_qr_requested_at=now(),payment_deadline_at=now()+interval '2 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
+        await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Updated payment QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ QR deliver hone ke baad 5 minutes mein pay karein.", reply_markup=pay_kb(oid))
+        await db.execute("UPDATE dm_orders SET payment_stage='qr_sent',payment_qr_requested_at=now(),payment_deadline_at=now()+interval '5 minutes' WHERE id=$1 AND status='awaiting_payment'", oid)
         spawn(qr_expiry_watch(bot, oid))
 
 
