@@ -1019,6 +1019,7 @@ async def deliver_mst_mirror(bot, uid, updates):
     if not updates:
         return await bot.send_message(uid, "ℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.")
     latest_buttons = []
+    latest_button_message_id = None
     for item in updates[:8]:
         text = (item.get("text") or "").strip()
         media = item.get("media")
@@ -1031,6 +1032,7 @@ async def deliver_mst_mirror(bot, uid, updates):
             await bot.send_message(uid, text[:3900], disable_web_page_preview=False)
         if item.get("buttons"):
             latest_buttons = item["buttons"]
+            latest_button_message_id = int(item["message_id"])
     if latest_buttons:
         keyboard, mapping = [], {}
         for row in latest_buttons[:8]:
@@ -1041,7 +1043,7 @@ async def deliver_mst_mirror(bot, uid, updates):
                     continue
                 labels.append(label)
                 mapping[label] = {
-                    "message_id": int(updates[-1]["message_id"]),
+                    "message_id": latest_button_message_id,
                     "row": int(button.get("row", 0)),
                     "col": int(button.get("col", 0)),
                     "url": button.get("url"),
