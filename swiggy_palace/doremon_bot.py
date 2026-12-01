@@ -704,6 +704,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await zoner_handle(update, t)
     if uid in ADMIN_PENDING:
         return await admin_input(update, ctx, ADMIN_PENDING.pop(uid), t)
+    # Admin Panel must not depend on the exact label stored in dm_menu_items.
+    # Telegram reply-keyboard labels can be stale or differ only by emoji/spacing.
+    normalized_menu = re.sub(r"[^a-z0-9]+", "", t.casefold())
+    if normalized_menu in {"adminpanel", "ownerpanel", "zonerownerpanel"}:
+        return await menu_action(update, ctx, "admin")
     menu_key = await db.fetchval("SELECT key FROM dm_menu_items WHERE label=$1 AND enabled=TRUE", t)
     if menu_key:
         return await menu_action(update, ctx, menu_key)
