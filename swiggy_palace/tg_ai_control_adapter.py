@@ -238,29 +238,42 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         lines += [f"• {r['created_at'].astimezone(TZ):%H:%M} {r['action']} {r['details'][:80]}" for r in logs]
         return await q.message.reply_text("\n".join(lines),reply_markup=K([[btn("🔄 Refresh","status"),btn("⬅️ Back","home")]]))
     if act=="settings":
-        keys=("feat_broadcast","feat_autoreply","feat_schedule","feat_ai","gap_min","gap_max","daily_limit")
+        keys=("feat_broadcast","feat_autoreply","feat_schedule","feat_ai","typing","gap_min","gap_max","daily_limit","quiet_start","quiet_end","reply_delay","reply_hour_limit","takeover_min","loop_limit","retention_days","state_ttl_min","brain","gemini_model","groq_model")
         vals={k:await get(db,k) for k in keys}
-        kb=[[btn(f"{'🟢' if vals[k] else '🔴'} {k}",f"toggle:{k}")] for k in keys[:4]]
-        kb += [[btn(f"✏️ {k}: {vals[k]}",f"setval:{k}")] for k in ("gap_min","gap_max","daily_limit")]
+        kb=[[btn(("🟢 " if vals[k] else "🔴 ")+k,"toggle:"+k)] for k in ("feat_broadcast","feat_autoreply","feat_schedule","feat_ai","typing")]
+        kb += [[btn("✏️ "+k+": "+str(vals[k]),"setval:"+k)] for k in keys if k not in ("feat_broadcast","feat_autoreply","feat_schedule","feat_ai","typing")]
         kb.append([btn("⬅️ Back","home")])
-        return await q.message.reply_text("\n".join(f"{k}: {v}" for k,v in vals.items()),reply_markup=K(kb))
+        return await q.message.reply_text("⚙️ SETTINGS\n"+"\n".join(k+": "+str(v) for k,v in vals.items()),reply_markup=K(kb))
     if act=="setval":
         key=p[1]
-        if key not in ("gap_min","gap_max","daily_limit"): return
+        allowed=("gap_min","gap_max","daily_limit","quiet_start","quiet_end","reply_delay","reply_hour_limit","takeover_min","loop_limit","retention_days","state_ttl_min","brain","gemini_model","groq_model")
+        if key not in allowed: return
         PENDING[aid]={"step":"setting_value","key":key}; admin_pending[aid]=("tgai",)
-        return await q.message.reply_text(f"{key} ka naya integer value bhejo.")
+        return await q.message.reply_text(key+" ka naya value bhejo.")
     if act=="toggle":
         key=p[1]
-        if key not in ("feat_broadcast","feat_autoreply","feat_schedule","feat_ai"): return
-        await put(db,key,not await get(db,key),aid)
+        if key not in ("feat_broadcast","feat_autoreply","feat_schedule","feat_ai","typing"): return
+        await put(db,key,not bool(await get(db,key)),aid)
         return await callback(q,ctx,["settings"],db,mst,admin_pending)
+    if act=="text_edit":
+        key=p[1]
+        if key not in ("help","welcome","broadcast_footer"): return
+        PENDING[aid]={"step":"text_edit","key":key}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("Naya "+key+" text bhejo (max 3000 chars).")
     if act=="control":
         prot=await get(db,"protected"); bl=await get(db,"blacklist")
-        PENDING[aid]={"step":"list_add","key":""}
-        return await q.message.reply_text(
-          "🎛 CONTROL CENTER\nProtected: "+(", ".join(map(str,prot)) or "-")+
-          "\nBlacklist: "+(", ".join(map(str,bl)) or "-"),
-          reply_markup=K([[btn("➕ Protected","list_protected"),btn("➕ Blacklist","list_blacklist")],[btn("⬅️ Back","home")]]))
+        rows=await db.fetch("SELECT key,label,enabled FROM dm_menu_items ORDER BY row_no,position")
+        kb=[[btn(("🟢 " if r["enabled"] else "⚫ ")+r["label"][:20],"menu_toggle:"+r["key"]),btn("✏️","menu_rename:"+r["key"])] for r in rows]
+        kb += [[btn("➕ Protected","list_protected"),btn("➕ Blacklist","list_blacklist")],[btn("➖ Remove list entry","list_remove")],[btn("✏️ Edit Help","text_edit:help")],[btn("⬅️ Back","home")]]
+        return await q.message.reply_text("🎛 CONTROL CENTER\nProtected: "+(", ".join(map(str,prot)) or "-")+"\nBlacklist: "+(", ".join(map(str,bl)) or "-"),reply_markup=K(kb))
+    if act in ("menu_toggle","menu_rename"):
+        key=p[1]
+        if key=="admin": return await q.message.reply_text("Admin Panel hide nahi ho sakta.")
+        if act=="menu_toggle":
+            await db.execute("UPDATE dm_menu_items SET enabled=NOT enabled WHERE key=$1",key); await log(db,aid,"menu_toggle",key)
+            return await callback(q,ctx,["control"],db,mst,admin_pending)
+        PENDING[aid]={"step":"menu_rename","key":key}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("New menu label (1–40 chars) bhejo.")
     if act in ("list_protected","list_blacklist"):
         PENDING[aid]={"step":"list_add","key":"protected" if act.endswith("protected") else "blacklist"}
         admin_pending[aid]=("tgai",)
