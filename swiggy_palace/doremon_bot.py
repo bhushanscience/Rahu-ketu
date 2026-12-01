@@ -1185,7 +1185,7 @@ async def user_cb(q, ctx, p):
         # Customer order history must contain only public milestones, never internal provider/session details.
         internal_terms = ("mst", "userbot", "dispatch", "queue", "session", "worker", "orphaned")
         public_rows = [r for r in rows if not any(term in str(r["text"]).casefold() for term in internal_terms)]
-        history = "\n".join(f"• {when(r['ts'])} — {r['text']}" for r in public_rows[-12:]) or "Abhi koi update nahi hai."
+        history = "\n".join(f"• {when(r['ts'])} — {r['text']}" for r in reversed(public_rows[:12])) or "Abhi koi update nahi hai."
         extra = f"\n📍 Tracking: {o['track']}" if o["track"] else ""
         cart = f"\n🛒 Cart link: {o['cart_link']}" if o["cart_link"] else ""
         address = f"\n📍 Address link: {o['addr_link']}" if o["addr_link"] else ""
