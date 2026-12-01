@@ -528,10 +528,19 @@ async def mirror_start(user_key):
         updates = await session.start()
         session._touch(key)
         return updates
-    except Exception:
+    except Exception as start_exc:
         _MIRROR_ACTIVE.pop(key, None)
-        _pool.put_nowait(client)
-        raise
+        try:
+            await client.send_message(MST_BOT, "/cancel")
+            cleanup = await session._collect(timeout=6)
+            body = " ".join((x.get("text") or "") for x in cleanup).casefold()
+            if not any(token in body for token in ("session closed", "session cancelled", "session canceled", "main menu", "start again", "cancelled successfully", "canceled successfully")):
+                raise MstError("Provider did not confirm partial-session cleanup")
+            _pool.put_nowait(client)
+        except Exception as cleanup_exc:
+            _MIRROR_QUARANTINED.append(client)
+            raise MstError("MST startup failed and provider cleanup is unconfirmed; client quarantined") from cleanup_exc
+        raise start_exc
 
 
 async def mirror_send(user_key, text):
