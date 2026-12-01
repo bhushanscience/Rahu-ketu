@@ -472,7 +472,7 @@ async def menu_action(update, ctx, act):
         rows = await db.fetch("SELECT i.order_id,i.direction,i.kind,i.body,i.created_at FROM dm_order_interactions i JOIN dm_orders o ON o.id=i.order_id WHERE i.user_id=$1 AND o.interaction_type=$2 ORDER BY i.id DESC LIMIT 20", uid, "service_session")
         if not rows:
             return await m.reply_text("Userbot History abhi khali hai.")
-        lines = [f"#{r['order_id']} · {when(r['created_at'])} · {r['direction']} / {r['kind']} - {(r['body'] or \"[media]\")[:180]}" for r in rows]
+        lines = [f"#{r['order_id']} · {when(r['created_at'])} · {r['direction']} / {r['kind']} - {(r['body'] or '[media]')[:180]}" for r in rows]
         return await m.reply_text("📜 USERBOT HISTORY\n━━━━━━━━━━━━━━━━\n" + "\n\n".join(lines), disable_web_page_preview=True)
     if act == "offer":
         return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
