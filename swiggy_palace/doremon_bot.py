@@ -311,6 +311,7 @@ async def mirror_queue_join(uid, name):
                     uid, session_oid, (name or "Customer")[:80],
                 )
                 await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'MST Agent Menu session started')", session_oid)
+                await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'system','session','Joined Tatkal Waiting List')", session_oid, uid)
             active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             if active is None:
                 nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
@@ -477,6 +478,7 @@ async def menu_action(update, ctx, act):
             await mirror_queue_start(ctx.bot, uid)
             return
         STATE[uid] = {"s": "mst_waiting"}
+        await mirror_queue_broadcast(ctx.bot)
         return await m.reply_text(
             f"🕒 Tatkal Waiting List mein aapki position: {position}\n"
             "Ek customer ka session ek waqt mein active rahega. Turn aate hi notify karenge.\n"
