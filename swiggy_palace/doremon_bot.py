@@ -1490,7 +1490,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
             await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
     elif not await is_admin(uid):
-        expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND payment_qr_requested_at IS NOT NULL AND payment_deadline_at < now() ORDER BY id DESC LIMIT 1", uid)
+        expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND (payment_stage='orphaned' OR (payment_qr_requested_at IS NOT NULL AND (payment_deadline_at IS NULL OR payment_deadline_at < now()))) ORDER BY id DESC LIMIT 1", uid)
         if expired:
             proof_id = await db.fetchval("INSERT INTO dm_late_payment_proofs(order_id,user_id,file_id) VALUES($1,$2,$3) RETURNING id", expired["id"], uid, m.photo[-1].file_id)
             await notify_admins(ctx.bot, "Late payment proof submitted for Order #{} | Proof #{}. Verify payment manually.".format(expired["id"], proof_id), Mk([[Btn("Verify proof", callback_data="a:latepay:{}:verify".format(proof_id)), Btn("Reject proof", callback_data="a:latepay:{}:reject".format(proof_id))]]))
@@ -1828,7 +1828,7 @@ async def run_verify(bot, oid, verify_timeout=None):
         if res.get("error") == "timeout" and deadline and deadline > datetime.now(IST):
             await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Deadline ke andar Paid dobara try karein.", reply_markup=qr_pay_kb(oid))
             return
-        await finish_reject(bot, oid, "Payment not received/verified within 2 minutes; auto-rejected")
+        await finish_reject(bot, oid, "Payment not received/verified within 5 minutes; auto-rejected")
         await notify_admins(bot, f"⏰ Order #{oid} 5-minute payment deadline ke andar verify nahi hua; order auto-rejected.")
         return
     await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Thodi der baad Paid dabao ya Support se baat karo.", reply_markup=pay_kb(oid))
@@ -2661,6 +2661,24 @@ async def main():
             await event(oid, "Old queued service task moved to manual review; direct accept required")
         if legacy:
             await notify_admins(app.bot, f"⚠️ {len(legacy)} purane orders manual review mein wapas aaye hain. Admin Panel se order dobara Accept karein; koi payment request nahi bheji gayi.")
+        # An in-memory MST quotation session cannot survive a Render restart.
+        stale_quotes = await db.fetch(
+            """UPDATE dm_mst_tasks t SET status='orphaned_quote',
+               last_error='Service restarted; MST quotation session unavailable',updated_at=now()
+               FROM dm_orders o
+               WHERE o.id=t.order_id AND o.status='awaiting_payment'
+                 AND o.payment_stage IN ('quoted','qr_sending') AND t.status='quoted'
+               RETURNING o.id,o.user_id"""
+        )
+        for item in stale_quotes:
+            oid = int(item["id"])
+            await db.execute("UPDATE dm_orders SET status='rejected',payment_stage='orphaned',note='Due to technical glitch',done_at=now() WHERE id=$1", oid)
+            await event(oid, "Quotation session interrupted by service restart; manual reconciliation required")
+            try:
+                await app.bot.send_message(item["user_id"], f"⚠️ Order #{oid}: technical interruption ke karan quotation session expire ho gaya. Purane QR par payment na karein. Agar payment already ki hai to payment proof bhejein; support team manually check karegi.", reply_markup=await menu_keyboard())
+            except Exception:
+                pass
+            await notify_admins(app.bot, f"⚠️ Order #{oid}: quote/QR-send state restart par recover nahi hui. Customer ko old QR par pay na karne ko bola; manual reconciliation required.")
         spawn(autodeliver(app.bot))
         spawn(rider_reminder_worker(app.bot))
         # Direct processing mode: no serialized order queue or worker.
