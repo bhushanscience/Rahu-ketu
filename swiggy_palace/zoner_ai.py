@@ -235,18 +235,23 @@ async def ask_customer(prompt, *, context=""):
 ACTION_SCHEMA_PROMPT = """
 You are the intent parser for a Telegram management agent. Return ONLY one valid JSON object.
 Never invent IDs or targets. Use only these action values:
-answer, list_orders, order_status, telegram_dialogs, read_messages, send_message, bulk_send_message, mute_dialog, unmute_dialog, auto_reply_enable, auto_reply_disable, auto_reply_status, accept_order, reject_order.
+answer, list_orders, order_status, telegram_dialogs, read_messages, search_messages, send_message, bulk_send_message, forward_messages, mark_read, delete_my_messages, leave_chat, mute_dialog, unmute_dialog, auto_reply_enable, auto_reply_disable, auto_reply_status, accept_order, reject_order.
 Shape:
 {"action":"answer","text":"short Hinglish reply"}
 {"action":"list_orders","args":{"status":"all|new|processing|awaiting_payment|active|completed|rejected"}}
 {"action":"order_status","args":{"order_id":123}}
 {"action":"telegram_dialogs","args":{"category":"all|users|groups|channels|bots"}}
 {"action":"read_messages","args":{"target":"exact title, username or numeric ID","category":"users|groups|channels","limit":10}}
+{"action":"search_messages","args":{"target":"exact title, username or numeric ID","category":"users|groups|channels","query":"search phrase","limit":10}}
+{"action":"mark_read","args":{"target":"exact title, username or numeric ID","category":"users|groups|channels"}}
+{"action":"delete_my_messages","args":{"target":"exact title, username or numeric ID","category":"users|groups|channels","count":3}}
+{"action":"leave_chat","args":{"target":"exact group/channel","category":"groups|channels"}}
+{"action":"forward_messages","args":{"from_target":"source chat","from_category":"users|groups|channels","to_target":"destination chat","to_category":"users|groups|channels","limit":1}}
 {"action":"send_message","args":{"target":"exact title, username or numeric ID","category":"users|groups|channels","text":"exact message to send"}}
 {"action":"bulk_send_message","args":{"targets":[{"target":"exact title or username","category":"users|groups|channels"}],"text":"exact message to send"}}
 {"action":"mute_dialog","args":{"target":"exact title, username or numeric ID","category":"groups|channels"}}
 {"action":"unmute_dialog","args":{"target":"exact title, username or numeric ID","category":"groups|channels"}}
-{"action":"auto_reply_enable","args":{"target":"exact private chat title, username or numeric ID","category":"users|bots","style":"natural Hinglish"}}
+{"action":"auto_reply_enable","args":{"target":"exact private chat title, username or numeric ID","category":"users|bots","style":"natural Hinglish","instruction":"reply only about order updates"}}
 {"action":"auto_reply_disable","args":{"target":"exact private chat title, username or numeric ID","category":"users|bots"}}
 {"action":"auto_reply_status","args":{}}
 {"action":"accept_order","args":{"order_id":123}}
@@ -289,6 +294,7 @@ async def plan(prompt, *, context=""):
         "answer", "list_orders", "order_status", "telegram_dialogs", "read_messages", "send_message",
         "bulk_send_message", "mute_dialog", "unmute_dialog", "auto_reply_enable",
         "auto_reply_disable", "auto_reply_status", "accept_order", "reject_order",
+        "search_messages", "forward_messages", "mark_read", "delete_my_messages", "leave_chat",
     }
     if action not in allowed:
         return {"action": "answer", "text": "Is request ke liye supported action nahi mila."}
@@ -302,18 +308,35 @@ async def plan(prompt, *, context=""):
                 raise ValueError()
         except (TypeError, ValueError):
             return {"action": "answer", "text": "Order ID clear nahi hai. Order number batao."}
-    if action in ("mute_dialog", "unmute_dialog", "read_messages", "send_message", "auto_reply_enable", "auto_reply_disable"):
+    if action in ("mute_dialog", "unmute_dialog", "read_messages", "search_messages", "send_message",
+                  "auto_reply_enable", "auto_reply_disable", "mark_read", "delete_my_messages", "leave_chat"):
         target = str(args.get("target") or "").strip()
         category = str(args.get("category") or "").lower()
         if action in ("auto_reply_enable", "auto_reply_disable"):
             allowed_categories = ("users", "bots")
-        elif action in ("mute_dialog", "unmute_dialog"):
+        elif action in ("mute_dialog", "unmute_dialog", "leave_chat"):
             allowed_categories = ("groups", "channels")
         else:
             allowed_categories = ("users", "groups", "channels")
         if not target or category not in allowed_categories:
             return {"action": "answer", "text": "Chat/group/channel ka exact naam ya username batao."}
         args["target"] = target[:120]
+        if action == "search_messages":
+            query = str(args.get("query") or "").strip()
+            if not query or len(query) > 200:
+                return {"action": "answer", "text": "Search ke liye 1 se 200 characters ka phrase bhejo."}
+            args["query"] = query
+            try:
+                args["limit"] = max(1, min(int(args.get("limit", 10)), 20))
+            except (TypeError, ValueError):
+                args["limit"] = 10
+        if action == "delete_my_messages":
+            try:
+                args["count"] = max(1, min(int(args.get("count", 1)), 20))
+            except (TypeError, ValueError):
+                args["count"] = 1
+        if action == "auto_reply_enable":
+            args["instruction"] = str(args.get("instruction") or "")[:500]
         if action == "send_message":
             message = str(args.get("text") or "").strip()
             if not message or len(message) > 3500:
@@ -326,6 +349,18 @@ async def plan(prompt, *, context=""):
                 args["limit"] = max(1, min(int(args.get("limit", 10)), 20))
             except (TypeError, ValueError):
                 args["limit"] = 10
+    if action == "forward_messages":
+        for prefix in ("from", "to"):
+            target = str(args.get(prefix + "_target") or "").strip()
+            category = str(args.get(prefix + "_category") or "").lower()
+            if not target or category not in ("users", "groups", "channels"):
+                return {"action": "answer", "text": "Forward ke source aur destination dono ka exact naam aur category chahiye."}
+            args[prefix + "_target"] = target[:120]
+            args[prefix + "_category"] = category
+        try:
+            args["limit"] = max(1, min(int(args.get("limit", 1)), 10))
+        except (TypeError, ValueError):
+            args["limit"] = 1
     if action == "bulk_send_message":
         targets = args.get("targets")
         message = str(args.get("text") or "").strip()
