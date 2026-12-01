@@ -100,6 +100,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_qr_requested_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_stage TEXT NOT NULL DEFAULT 'none';
+UPDATE dm_orders SET payment_stage='qr_sent' WHERE status='awaiting_payment' AND payment_qr_requested_at IS NOT NULL AND payment_stage='none';
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_number TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_tracking_url TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_verified BOOLEAN NOT NULL DEFAULT FALSE;
