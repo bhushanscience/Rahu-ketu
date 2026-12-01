@@ -122,7 +122,7 @@ KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
     "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
     "🔵 📜 Userbot History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
-    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🧩 MST Agent Menu": "mst_mirror",
+    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🧩 MST Agent Menu": "mst_mirror",
     "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
