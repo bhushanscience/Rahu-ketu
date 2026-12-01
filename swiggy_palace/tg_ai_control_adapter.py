@@ -1,0 +1,255 @@
+"""TG AI Control panel adapter.
+
+Uses Doremon's already-running Bot API app, admin checks, PostgreSQL pool,
+and mst_userbot's shared Telethon pool. Never starts its own poller/client/session.
+"""
+import asyncio
+import json
+from datetime import timedelta
+from zoneinfo import ZoneInfo
+from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K
+
+TZ = ZoneInfo("Asia/Kolkata")
+PENDING = {}
+DEFAULTS = {
+    "paused": False, "feat_broadcast": True, "feat_autoreply": True,
+    "feat_schedule": True, "feat_ai": True, "gap_min": 5, "gap_max": 10,
+    "daily_limit": 200, "protected": ["mstfoodagent", "Doramoon_swagbot"],
+    "blacklist": [],
+}
+
+def btn(text, data):
+    return B(text, callback_data="p:tgai:" + data)
+
+async def init(db):
+    await db.execute("""
+      CREATE TABLE IF NOT EXISTS dm_tgai_config(
+        key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_by BIGINT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+      CREATE TABLE IF NOT EXISTS dm_tgai_logs(
+        id BIGSERIAL PRIMARY KEY, admin_id BIGINT, action TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+      CREATE TABLE IF NOT EXISTS dm_tgai_broadcasts(
+        id BIGSERIAL PRIMARY KEY, admin_id BIGINT NOT NULL, message TEXT NOT NULL,
+        targets JSONB NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+        sent_count INT NOT NULL DEFAULT 0, failed_count INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ);
+    """)
+    for key, value in DEFAULTS.items():
+        await db.execute("INSERT INTO dm_tgai_config(key,value) VALUES($1,$2::jsonb) ON CONFLICT(key) DO NOTHING",
+                         key, json.dumps(value))
+
+async def get(db, key):
+    v = await db.fetchval("SELECT value FROM dm_tgai_config WHERE key=$1", key)
+    return DEFAULTS[key] if v is None else v
+
+async def put(db, key, value, aid):
+    await db.execute("""INSERT INTO dm_tgai_config(key,value,updated_by,updated_at)
+      VALUES($1,$2::jsonb,$3,now()) ON CONFLICT(key) DO UPDATE SET
+      value=EXCLUDED.value,updated_by=EXCLUDED.updated_by,updated_at=now()""",
+      key, json.dumps(value), aid)
+    await log(db, aid, "setting", f"{key}={value!r}")
+
+async def log(db, aid, action, details=""):
+    await db.execute("INSERT INTO dm_tgai_logs(admin_id,action,details) VALUES($1,$2,$3)",
+                     aid, action[:80], str(details)[:1000])
+
+async def is_paused(db):
+    return bool(await get(db, "paused"))
+
+async def blocked(db, peer_id, name=""):
+    deny = {str(x).lower().lstrip("@") for x in (await get(db,"protected")) + (await get(db,"blacklist"))}
+    return str(peer_id) in deny or str(name).lower().lstrip("@") in deny
+
+def home_kb(paused):
+    return K([
+      [btn("📢 Broadcast","broadcast"),btn("🤖 Auto-Reply","autoreply")],
+      [btn("💬 Chats & Lists","chats"),btn("⏰ Scheduled","schedules")],
+      [btn("📦 Orders","orders"),btn("🔧 MST Workflow","workflow")],
+      [btn("🧠 AI Command","ai"),btn("📊 Status & Logs","status")],
+      [btn("⚙️ Settings","settings"),btn("🎛 Control Center","control")],
+      [btn("▶️ Resume all" if paused else "⏸ Pause all","pause")],
+      [B("⬅️ Main Admin Panel","p:back")]
+    ])
+
+async def home(q, db):
+    paused=await is_paused(db)
+    return await q.message.reply_text(
+      "🎛 TG AI CONTROL\n━━━━━━━━━━━━━━━━\n"
+      f"Status: {'🔴 PAUSED' if paused else '🟢 ACTIVE'}\n"
+      "Existing Doremon bot token · shared MST session · PostgreSQL",
+      reply_markup=home_kb(paused))
+
+async def dialogs(mst):
+    d=await mst.central_snapshot(limit=100)
+    return d if isinstance(d,dict) else {}
+
+async def callback(q, ctx, p, db, mst, admin_pending):
+    aid=q.from_user.id
+    act=p[0] if p else "home"
+    if act in ("home","back"): return await home(q,db)
+    if act=="pause":
+        await put(db,"paused",not await is_paused(db),aid)
+        return await home(q,db)
+    if act=="broadcast":
+        if not await get(db,"feat_broadcast"): return await q.message.reply_text("Broadcast OFF hai.")
+        PENDING[aid]={"step":"bc_targets"}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("1–20 exact chat names/usernames/IDs comma-separated bhejo. Sirf selected targets use honge.")
+    if act=="autoreply":
+        rows=await db.fetch("SELECT peer_id,target_name,enabled FROM dm_zoner_auto_replies ORDER BY target_name LIMIT 30")
+        kb=[[btn(("🟢 " if r["enabled"] else "🔴 ")+r["target_name"][:25],f"ar_toggle:{r['peer_id']}"),
+             btn("🗑",f"ar_del:{r['peer_id']}")] for r in rows]
+        kb.insert(0,[btn("➕ Add private chat rule","ar_add")]); kb.append([btn("⬅️ Back","home")])
+        text="🤖 AUTO-REPLY\nSirf explicitly selected private user/bot chats.\n"
+        text+="\n".join(f"{'ON' if r['enabled'] else 'OFF'} · {r['target_name']}" for r in rows) or "No rules yet."
+        return await q.message.reply_text(text,reply_markup=K(kb))
+    if act=="ar_add":
+        PENDING[aid]={"step":"ar_target"}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("Private user/bot chat ka exact name, username ya ID bhejo.")
+    if act in ("ar_toggle","ar_del"):
+        pid=int(p[1])
+        if act=="ar_toggle":
+            await db.execute("UPDATE dm_zoner_auto_replies SET enabled=NOT enabled,updated_at=now() WHERE peer_id=$1",pid)
+        else:
+            await db.execute("DELETE FROM dm_zoner_auto_replies WHERE peer_id=$1",pid)
+        await log(db,aid,act,str(pid))
+        return await q.message.reply_text("✅ Updated.",reply_markup=K([[btn("⬅️ Auto-Reply","autoreply")]]))
+    if act=="chats":
+        d=await dialogs(mst); lines=["💬 CHATS & LISTS"]
+        for key,label in (("users","Private users"),("bots","Bots"),("groups","Groups"),("channels","Channels")):
+            items=d.get(key,[]); lines.append(f"\n{label}: {len(items)}")
+            lines.extend(f"• {x.get('name','?')} · {x.get('id')}" for x in items[:8])
+        return await q.message.reply_text("\n".join(lines)[:3900],reply_markup=K([[btn("🛡 Lists","control"),btn("🔄 Refresh","chats")],[btn("⬅️ Back","home")]]))
+    if act=="schedules":
+        rows=await db.fetch("SELECT id,target_name,send_at,status FROM dm_telegram_schedules ORDER BY id DESC LIMIT 15")
+        lines=["⏰ SCHEDULED"]
+        for r in rows: lines.append(f"#{r['id']} · {r['target_name']} · {r['status']} · {r['send_at'].astimezone(TZ):%d-%b %H:%M}")
+        kb=[[btn("➕ New schedule","sc_add")]]
+        kb += [[btn(f"❌ Cancel #{r['id']}",f"sc_cancel:{r['id']}")] for r in rows if r["status"]=="pending"]
+        kb.append([btn("⬅️ Back","home")])
+        return await q.message.reply_text("\n".join(lines),reply_markup=K(kb))
+    if act=="sc_add":
+        if not await get(db,"feat_schedule"): return await q.message.reply_text("Schedule OFF hai.")
+        PENDING[aid]={"step":"sc_target"}; admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("Exact target chat name/username/ID bhejo.")
+    if act=="sc_cancel":
+        sid=int(p[1]); await db.execute("UPDATE dm_telegram_schedules SET status='cancelled' WHERE id=$1 AND status='pending'",sid)
+        await log(db,aid,"schedule_cancel",str(sid))
+        return await q.message.reply_text("Schedule cancelled.",reply_markup=K([[btn("⬅️ Schedules","schedules")]]))
+    if act in ("orders","workflow"):
+        label="Orders" if act=="orders" else "MST Workflow"
+        msg=("📦 Orders abhi original source mein placeholder hai; existing Doremon order panel use karo."
+             if act=="orders" else "🔧 MST Workflow abhi original source mein placeholder hai; existing MST Userbot panel unchanged hai.")
+        return await q.message.reply_text(msg,reply_markup=K([[btn("⬅️ Back","home")]]))
+    if act=="ai":
+        if not await get(db,"feat_ai"): return await q.message.reply_text("AI Command OFF hai.")
+        admin_pending[aid]=("mst_ai",)
+        return await q.message.reply_text("🧠 ZoNer AI Command ready. Natural language mein command bhejo; existing confirmation rules apply hongi.")
+    if act=="status":
+        st=await mst.userbot_status()
+        logs=await db.fetch("SELECT action,details,created_at FROM dm_tgai_logs ORDER BY id DESC LIMIT 8")
+        lines=["📊 STATUS",f"Paused: {await is_paused(db)}",f"MST sessions: {st.get('configured_sessions',0)}","Recent logs:"]
+        lines += [f"• {r['created_at'].astimezone(TZ):%H:%M} {r['action']} {r['details'][:80]}" for r in logs]
+        return await q.message.reply_text("\n".join(lines),reply_markup=K([[btn("🔄 Refresh","status"),btn("⬅️ Back","home")]]))
+    if act=="settings":
+        keys=("feat_broadcast","feat_autoreply","feat_schedule","feat_ai","gap_min","gap_max","daily_limit")
+        vals={k:await get(db,k) for k in keys}
+        kb=[[btn(f"{'🟢' if vals[k] else '🔴'} {k}",f"toggle:{k}")] for k in keys[:4]]
+        kb.append([btn("⬅️ Back","home")])
+        return await q.message.reply_text("\n".join(f"{k}: {v}" for k,v in vals.items()),reply_markup=K(kb))
+    if act=="toggle":
+        key=p[1]
+        if key not in ("feat_broadcast","feat_autoreply","feat_schedule","feat_ai"): return
+        await put(db,key,not await get(db,key),aid)
+        return await callback(q,ctx,["settings"],db,mst,admin_pending)
+    if act=="control":
+        prot=await get(db,"protected"); bl=await get(db,"blacklist")
+        PENDING[aid]={"step":"list_add","key":""}
+        return await q.message.reply_text(
+          "🎛 CONTROL CENTER\nProtected: "+(", ".join(map(str,prot)) or "-")+
+          "\nBlacklist: "+(", ".join(map(str,bl)) or "-"),
+          reply_markup=K([[btn("➕ Protected","list_protected"),btn("➕ Blacklist","list_blacklist")],[btn("⬅️ Back","home")]]))
+    if act in ("list_protected","list_blacklist"):
+        PENDING[aid]={"step":"list_add","key":"protected" if act.endswith("protected") else "blacklist"}
+        admin_pending[aid]=("tgai",)
+        return await q.message.reply_text("Username ya numeric ID bhejo.")
+    if act=="bc_send":
+        st=PENDING.get(aid,{})
+        if st.get("step")!="bc_confirm": return await q.message.reply_text("Preview expire. Dobara start karo.")
+        if await is_paused(db): return await q.message.reply_text("Global pause enabled.")
+        targets=st["targets"]; msg=st["message"]
+        if len(targets)>20: return await q.message.reply_text("Recipient cap 20 hai.")
+        bid=await db.fetchval("INSERT INTO dm_tgai_broadcasts(admin_id,message,targets,status) VALUES($1,$2,$3::jsonb,'running') RETURNING id",aid,msg,json.dumps(targets))
+        PENDING.pop(aid,None); admin_pending.pop(aid,None); sent=failed=0
+        gap=max(3,min(30,int(await get(db,"gap_min"))))
+        for x in targets:
+            if await is_paused(db): break
+            try:
+                if await blocked(db,x["id"],x["name"]): failed+=1
+                else: await mst.send_dialog_message(int(x["id"]),msg.replace("{name}",x["name"])); sent+=1
+            except Exception: failed+=1
+            await asyncio.sleep(gap)
+        status="paused" if await is_paused(db) else "done"
+        await db.execute("UPDATE dm_tgai_broadcasts SET status=$2,sent_count=$3,failed_count=$4,finished_at=now() WHERE id=$1",bid,status,sent,failed)
+        await log(db,aid,"broadcast_complete",f"#{bid}: sent={sent},failed={failed}")
+        return await q.message.reply_text(f"📢 Broadcast #{bid}: sent {sent}, failed {failed}.",reply_markup=K([[btn("⬅️ Back","home")]]))
+    return await q.message.reply_text("Unknown TG AI Control action.",reply_markup=K([[btn("⬅️ Back","home")]]))
+
+async def input_text(update, text, db, mst, admin_pending):
+    aid=update.effective_user.id; st=PENDING.get(aid,{})
+    step=st.get("step"); t=(text or "").strip()
+    if t.lower() in ("cancel","/cancel"):
+        PENDING.pop(aid,None); return await update.message.reply_text("Cancelled.")
+    if step in ("bc_targets","ar_target","sc_target"):
+        names=[x.strip() for x in t.split(",") if x.strip()] if step=="bc_targets" else [t]
+        d=await dialogs(mst); pool=[]
+        for k in ("users","bots","groups","channels"): pool.extend(d.get(k,[]))
+        found=[]
+        for name in names:
+            matches=[x for x in pool if str(x.get("id"))==name or str(x.get("name","")).lower()==name.lower()
+                     or (x.get("username") and "@"+str(x["username"]).lower()==name.lower())]
+            if len(matches)!=1: return await update.message.reply_text(f"{name}: exact unique match nahi mila.")
+            x=matches[0]
+            if await blocked(db,x.get("id"),x.get("name","")): return await update.message.reply_text("Protected/blacklisted target.")
+            found.append({"id":int(x["id"]),"name":str(x.get("name","")),"kind":next((k for k in ("users","bots","groups","channels") if x in d.get(k,[])),"users")})
+        if step=="bc_targets":
+            if not 1<=len(found)<=20: return await update.message.reply_text("1–20 exact targets select karo.")
+            PENDING[aid]={"step":"bc_message","targets":found}
+            return await update.message.reply_text("Broadcast message bhejo. {name} placeholder optional hai.")
+        if step=="ar_target":
+            if found[0]["kind"] not in ("users","bots"): return await update.message.reply_text("Auto-reply sirf private user/bot chats ke liye hai.")
+            PENDING[aid]={"step":"ar_instruction","target":found[0]}
+            return await update.message.reply_text("Auto-reply instruction bhejo.")
+        PENDING[aid]={"step":"sc_message","target":found[0]}
+        return await update.message.reply_text("Scheduled message text bhejo.")
+    if step=="bc_message":
+        if not t or len(t)>3500: return await update.message.reply_text("Message 1–3500 characters.")
+        PENDING[aid]={"step":"bc_confirm","targets":st["targets"],"message":t}
+        names="\n".join("• "+x["name"] for x in st["targets"])
+        return await update.message.reply_text(f"⚠️ PREVIEW ({len(st['targets'])} targets)\n{names}\n\n{t[:1000]}",
+          reply_markup=K([[btn("✅ Confirm Send","bc_send"),btn("❌ Cancel","home")]]))
+    if step=="ar_instruction":
+        x=st["target"]
+        await db.execute("""INSERT INTO dm_zoner_auto_replies(peer_id,target_name,peer_type,style,instruction,enabled,last_message_id,enabled_by)
+          VALUES($1,$2,$3,'natural Hinglish',$4,TRUE,0,$5) ON CONFLICT(peer_id) DO UPDATE SET
+          target_name=EXCLUDED.target_name,peer_type=EXCLUDED.peer_type,instruction=EXCLUDED.instruction,enabled=TRUE,updated_at=now()""",
+          x["id"],x["name"],x["kind"],t[:500],aid)
+        PENDING.pop(aid,None); await log(db,aid,"autoreply_add",x["name"])
+        return await update.message.reply_text("✅ Auto-reply saved.",reply_markup=K([[btn("⬅️ Auto-Reply","autoreply")]]))
+    if step=="sc_message":
+        if not t or len(t)>3500: return await update.message.reply_text("Message 1–3500 characters.")
+        PENDING[aid]={"step":"sc_delay","target":st["target"],"message":t}
+        return await update.message.reply_text("Delay minutes (1–10080) bhejo.")
+    if step=="sc_delay":
+        if not t.isdigit() or not 1<=int(t)<=10080: return await update.message.reply_text("1–10080 minutes.")
+        x=st["target"]
+        await db.execute("INSERT INTO dm_telegram_schedules(peer_id,target_name,message,send_at,created_by) VALUES($1,$2,$3,now()+($4*interval '1 minute'),$5)",
+                         x["id"],x["name"],st["message"],int(t),aid)
+        PENDING.pop(aid,None); await log(db,aid,"schedule_add",x["name"])
+        return await update.message.reply_text("✅ Schedule saved.",reply_markup=K([[btn("⬅️ Schedules","schedules")]]))
+    if step=="list_add":
+        key=st["key"]; vals=await get(db,key); val=t.lstrip("@")
+        if val and val not in vals: vals.append(val); await put(db,key,vals,aid)
+        PENDING.pop(aid,None)
+        return await update.message.reply_text("✅ List updated.",reply_markup=K([[btn("⬅️ Control Center","control")]]))
+    return await update.message.reply_text("TG AI Control input expired. Panel se dobara shuru karo.")
