@@ -158,7 +158,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
                     f"Charge ₹{r['charge'] or 0:g} · {r['created_at'].astimezone(TZ):%d-%b %H:%M}"
                 )
         return await q.message.reply_text(
-            "\\n".join(lines)[:3900],
+            "\n".join(lines)[:3900],
             reply_markup=K([[btn("🔄 Refresh","orders"),btn("⬅️ Back","home")]])
         )
     if act=="workflow":
@@ -187,7 +187,7 @@ async def callback(q, ctx, p, db, mst, admin_pending):
                 if r["last_error"]:
                     lines.append("  Error: "+str(r["last_error"])[:180])
         return await q.message.reply_text(
-            "\\n".join(lines)[:3900],
+            "\n".join(lines)[:3900],
             reply_markup=K([[btn("🔄 Refresh","workflow"),btn("📦 Orders","orders")],
                             [btn("⬅️ Back","home")]])
         )
