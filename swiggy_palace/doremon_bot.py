@@ -969,6 +969,22 @@ async def admin_input(update, ctx, pend, t):
             return await m.reply_text("Owner ko remove nahi kiya ja sakta.")
         result = await db.execute("DELETE FROM dm_admins WHERE user_id=$1", target)
         return await m.reply_text("✅ Admin remove ho gaya." if result.endswith("1") else "Ye ID additional admin list me nahi mili.", reply_markup=await panel_kb())
+    if kind == "rider_update":
+        parts = [x.strip() for x in t.split("|", 1)]
+        if len(parts) != 2 or not parts[0] or (parts[1] != "-" and not parts[1].startswith(("https://", "http://"))):
+            ADMIN_PENDING[m.from_user.id] = pend
+            return await m.reply_text("Format: RIDER_NUMBER | TRACKING_URL (ya -)")
+        oid = int(pend[1])
+        o = await order(oid)
+        if not o:
+            return await m.reply_text("Order nahi mila.")
+        rider = None if parts[0] == "-" else parts[0][:80]
+        track = None if parts[1] == "-" else parts[1][:1000]
+        await db.execute("UPDATE dm_orders SET rider_number=$2,track=COALESCE($3,track),rider_verified=FALSE WHERE id=$1", oid, rider, track)
+        await db.execute("INSERT INTO dm_order_rider_history(order_id,rider_number,tracking_url,verified,updated_by) VALUES($1,$2,$3,FALSE,$4)", oid, rider, track, m.from_user.id)
+        await event(oid, "Rider details updated; awaiting verification")
+        await bot.send_message(o["user_id"], f"🛵 Order #{oid}: rider details received, verification pending.")
+        return await m.reply_text(f"✅ Rider details saved for Order #{oid}. Verify from Rider Manager.", reply_markup=await panel_kb())
     if kind == "menu_label":
         if not 1 <= len(t) <= 40:
             return await m.reply_text("Label 1–40 characters ka hona chahiye.")
@@ -1438,6 +1454,7 @@ async def panel_kb():
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
+        [B("🛵 Rider Manager", "p:riders")],
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("🧠 Central System", "p:central:all")],
         [B("🤖 MST Userbot", "p:mst"), B("📢 Broadcast", "p:bcast")],
@@ -1453,6 +1470,33 @@ async def panel_cb(q, ctx, p):
     aid = q.from_user.id
     if act == "tgai":
         return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
+    if act == "riders":
+        rows = await db.fetch("SELECT id,user_id,customer_name,rider_number,track,rider_verified,status FROM dm_orders WHERE status IN ('active','completed') ORDER BY id DESC LIMIT 30")
+        if not rows:
+            return await q.message.reply_text("Abhi rider details wale orders nahi hain.", reply_markup=await panel_kb())
+        buttons = []
+        for r in rows:
+            label = f"#{r['id']} · {str(r['customer_name'] or r['user_id'])[:16]} · {'Verified' if r['rider_verified'] else 'Awaiting'}"
+            buttons.append([Btn(label[:60], callback_data=f"p:rideredit:{r['id']}")])
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text("🛵 RIDER NUMBER MANAGER\nOrder select karke rider number / tracking update karein.", reply_markup=Mk(buttons))
+    if act == "rideredit":
+        oid = int(p[2])
+        o = await order(oid)
+        if not o or o["status"] not in ("active", "completed"):
+            return await q.message.reply_text("Active/completed order nahi mila.")
+        ADMIN_PENDING[aid] = ("rider_update", oid)
+        return await q.message.reply_text(f"Order #{oid} ke liye is format me bhejein:\nRIDER_NUMBER | TRACKING_URL\nAgar tracking nahi hai to - bhejein.")
+    if act == "riderverify":
+        oid = int(p[2])
+        o = await order(oid)
+        if not o:
+            return await q.message.reply_text("Order nahi mila.")
+        await db.execute("UPDATE dm_orders SET rider_verified=TRUE WHERE id=$1", oid)
+        await db.execute("UPDATE dm_order_rider_history SET verified=TRUE WHERE order_id=$1 AND id=(SELECT id FROM dm_order_rider_history WHERE order_id=$1 ORDER BY id DESC LIMIT 1)", oid)
+        await event(oid, "Rider details verified by admin")
+        await q.get_bot().send_message(o["user_id"], f"✅ Order #{oid}: rider details verified.\n🛵 Rider: {o['rider_number'] or 'Awaiting'}\n🚚 Tracking: {o['track'] or 'Awaiting'}", disable_web_page_preview=True)
+        return await q.message.reply_text(f"Order #{oid} rider details verified.", reply_markup=await panel_kb())
     if act == "admins":
         if not await is_owner(aid):
             return await q.message.reply_text("Admin list sirf owner manage kar sakta hai.")
