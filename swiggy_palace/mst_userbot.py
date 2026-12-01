@@ -559,7 +559,7 @@ async def read_dialog_messages(peer_id, limit=10):
 
 
 async def send_dialog_message(peer_id, text):
-    """Send one admin-approved message to one resolved group/channel."""
+    """Send one admin-approved message to one resolved Telegram dialog."""
     message = str(text or "").strip()
     if not message or len(message) > 3500:
         raise ValueError("Message 1 se 3500 characters ke beech hona chahiye.")
@@ -568,8 +568,80 @@ async def send_dialog_message(peer_id, text):
     try:
         entity = await _resolve_dialog_entity(client, peer_id)
         if not isinstance(entity, (types.User, types.Channel, types.Chat)):
-            raise MstError("Target group/channel nahi hai.")
+            raise MstError("Target Telegram dialog nahi hai.")
         sent = await client.send_message(entity, message, link_preview=False)
         return int(sent.id)
+    finally:
+        _pool.put_nowait(client)
+
+
+async def search_dialog_messages(peer_id, query, limit=10):
+    """Search text messages in one dialog using the shared MST session."""
+    query = str(query or "").strip()
+    if not query:
+        raise ValueError("Search query khali nahi ho sakti.")
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await _resolve_dialog_entity(client, peer_id)
+        messages = await client.get_messages(entity, search=query, limit=max(1, min(int(limit), 20)))
+        return [{"id": int(x.id), "sender": "You" if x.out else "Other",
+                 "text": (x.message or "")[:1200]} for x in reversed(messages) if (x.message or "").strip()]
+    finally:
+        _pool.put_nowait(client)
+
+
+async def forward_dialog_messages(from_peer_id, to_peer_id, limit=1):
+    """Forward recent messages between two explicitly selected dialogs."""
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        source = await _resolve_dialog_entity(client, from_peer_id)
+        target = await _resolve_dialog_entity(client, to_peer_id)
+        messages = await client.get_messages(source, limit=max(1, min(int(limit), 10)))
+        messages = list(reversed([x for x in messages if not getattr(x, "action", None)]))
+        if messages:
+            await client.forward_messages(target, messages)
+        return len(messages)
+    finally:
+        _pool.put_nowait(client)
+
+
+async def mark_dialog_read(peer_id):
+    """Mark one selected dialog as read."""
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await _resolve_dialog_entity(client, peer_id)
+        await client.send_read_acknowledge(entity)
+        return True
+    finally:
+        _pool.put_nowait(client)
+
+
+async def delete_my_dialog_messages(peer_id, count=1):
+    """Delete only the owner's recent messages in one selected dialog."""
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await _resolve_dialog_entity(client, peer_id)
+        messages = [x async for x in client.iter_messages(entity, from_user="me", limit=max(1, min(int(count), 20)))]
+        if messages:
+            await client.delete_messages(entity, [x.id for x in messages])
+        return len(messages)
+    finally:
+        _pool.put_nowait(client)
+
+
+async def leave_dialog(peer_id):
+    """Leave one selected group/channel; private users and bots are rejected."""
+    await init()
+    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        entity = await _resolve_dialog_entity(client, peer_id)
+        if not isinstance(entity, (types.Channel, types.Chat)):
+            raise MstError("Safety: sirf group/channel leave kiya ja sakta hai.")
+        await client.delete_dialog(entity)
+        return True
     finally:
         _pool.put_nowait(client)
