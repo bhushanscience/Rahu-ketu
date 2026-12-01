@@ -462,13 +462,18 @@ async def menu_action(update, ctx, act):
             "🔄 Refresh Queue ya 🔴 ❌ Cancel use kar sakte hain.",
             reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
         )
-    if act in ("mine", "hist"):
-        sts = ("new", "processing", "awaiting_payment", "active") if act == "mine" else ("completed", "rejected")
-        rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND status=ANY($2) ORDER BY id DESC LIMIT 10", uid, list(sts))
+    if act == "mine":
+        rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND interaction_type=$2 AND status=ANY($3) ORDER BY id DESC LIMIT 15", uid, "food_order", ["new","processing","awaiting_payment","active","completed","rejected","cancelled"])
         if not rows:
-            return await m.reply_text("Koi order nahi mila.")
-        buttons = [[Btn(f"#{o['id']} · {customer_name(o)[:22]} · {STATUS[o['status']]}", callback_data=f"u:detail:{o['id']}")] for o in rows]
-        return await m.reply_text("📦 Aapke orders — detail dekhne ke liye order select karo:", reply_markup=Mk(buttons), disable_web_page_preview=True)
+            return await m.reply_text("Abhi koi food order nahi mila.")
+        buttons = [[Btn(f"#{o['id']} · {STATUS.get(o['status'], o['status'])}", callback_data=f"u:detail:{o['id']}")] for o in rows]
+        return await m.reply_text("📦 My Orders — apna order select karein:", reply_markup=Mk(buttons), disable_web_page_preview=True)
+    if act == "hist":
+        rows = await db.fetch("SELECT i.order_id,i.direction,i.kind,i.body,i.created_at FROM dm_order_interactions i JOIN dm_orders o ON o.id=i.order_id WHERE i.user_id=$1 AND o.interaction_type=$2 ORDER BY i.id DESC LIMIT 20", uid, "service_session")
+        if not rows:
+            return await m.reply_text("Userbot History abhi khali hai.")
+        lines = [f"#{r['order_id']} · {when(r['created_at'])} · {r['direction']} / {r['kind']} - {(r['body'] or \"[media]\")[:180]}" for r in rows]
+        return await m.reply_text("📜 USERBOT HISTORY\n━━━━━━━━━━━━━━━━\n" + "\n\n".join(lines), disable_web_page_preview=True)
     if act == "offer":
         return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
                                   reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
