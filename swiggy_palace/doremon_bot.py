@@ -1215,6 +1215,8 @@ async def deliver_mst_mirror(bot, uid, updates):
         media = item.get("media")
         if text:
             await mirror_log(uid, "provider", "text", text)
+        elif media:
+            await mirror_log(uid, "provider", item.get("media_kind") or "media", "[provider media]")
         if media:
             if item.get("media_kind") == "photo":
                 await bot.send_photo(uid, media, caption=text[:900] or None)
