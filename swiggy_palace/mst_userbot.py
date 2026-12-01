@@ -363,6 +363,7 @@ if __name__ == "__main__":
 # not issue one history request per dialog or create a second client/session.
 _CENTRAL_CACHE = None
 _CENTRAL_CACHE_AT = 0.0
+_CENTRAL_CACHE_LIMIT = 0
 _CENTRAL_CACHE_TTL = 60.0
 _CENTRAL_REFRESH_TASK = None
 _CENTRAL_SESSION_WAIT = 8
@@ -431,10 +432,11 @@ async def _build_central_snapshot(limit=100):
 
 
 async def _refresh_central_cache(limit=100):
-    global _CENTRAL_CACHE, _CENTRAL_CACHE_AT
+    global _CENTRAL_CACHE, _CENTRAL_CACHE_AT, _CENTRAL_CACHE_LIMIT
     data = await _build_central_snapshot(limit=limit)
     _CENTRAL_CACHE = data
     _CENTRAL_CACHE_AT = time.monotonic()
+    _CENTRAL_CACHE_LIMIT = int(limit)
     return data
 
 
@@ -474,6 +476,14 @@ async def central_snapshot(limit=100):
         raise
     cache_age = time.monotonic() - _CENTRAL_CACHE_AT
     if _CENTRAL_CACHE is not None:
+        # A small cache must never masquerade as a complete picker list. If a
+        # caller needs a larger scan, wait for that coverage before returning.
+        if _CENTRAL_CACHE_LIMIT < int(limit):
+            if _CENTRAL_REFRESH_TASK is not None and not _CENTRAL_REFRESH_TASK.done():
+                await _CENTRAL_REFRESH_TASK
+            if _CENTRAL_CACHE_LIMIT < int(limit):
+                _schedule_central_refresh(limit=limit)
+                return await _CENTRAL_REFRESH_TASK
         if cache_age >= _CENTRAL_CACHE_TTL:
             _schedule_central_refresh(limit=limit)
         return _CENTRAL_CACHE
