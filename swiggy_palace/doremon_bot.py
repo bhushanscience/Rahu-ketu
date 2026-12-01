@@ -50,6 +50,7 @@ ADMIN_PENDING = {}   # admin ka agla text kis kaam ke liye hai
 TASKS = set()
 VERIFYING = set()
 AI_PENDING = {}  # admin_id -> action awaiting explicit confirmation
+CUSTOMER_AI_LAST = {}  # user_id -> monotonic timestamp for customer AI rate limiting
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIMESTAMPTZ DEFAULT now());
@@ -67,11 +68,12 @@ CREATE TABLE IF NOT EXISTS dm_mst_tasks(
  last_error TEXT, started_at TIMESTAMPTZ, updated_at TIMESTAMPTZ DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS dm_zoner_auto_replies(
- peer_id BIGINT PRIMARY KEY, target_name TEXT NOT NULL, style TEXT NOT NULL DEFAULT 'natural Hinglish',
- enabled BOOLEAN NOT NULL DEFAULT TRUE, last_message_id BIGINT NOT NULL DEFAULT 0,
- enabled_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
- updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+ peer_id BIGINT PRIMARY KEY, target_name TEXT NOT NULL, peer_type TEXT NOT NULL DEFAULT 'users',
+ style TEXT NOT NULL DEFAULT 'natural Hinglish', enabled BOOLEAN NOT NULL DEFAULT TRUE,
+ last_message_id BIGINT NOT NULL DEFAULT 0, enabled_by BIGINT NOT NULL,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE dm_zoner_auto_replies ADD COLUMN IF NOT EXISTS peer_type TEXT NOT NULL DEFAULT 'users';
 CREATE TABLE IF NOT EXISTS dm_admins(user_id BIGINT PRIMARY KEY, added_by BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled BOOLEAN NOT NULL DEFAULT TRUE,row_no INT NOT NULL,position INT NOT NULL);
 """
@@ -382,15 +384,20 @@ async def zoner_execute_confirmed(bot, admin_id, action, args):
                 return "Auto-reply sirf private user chats ke liye available hai."
             history = await mst.read_dialog_messages(item["id"], 20)
             cursor = max((int(x["id"]) for x in history), default=0)
+            if args["category"] not in ("users", "bots"):
+                return "Auto-reply sirf private user/bot chats ke liye available hai."
             await db.execute(
-                """INSERT INTO dm_zoner_auto_replies(peer_id,target_name,style,enabled,last_message_id,enabled_by,updated_at)
-                   VALUES($1,$2,$3,TRUE,$4,$5,now())
-                   ON CONFLICT(peer_id) DO UPDATE SET target_name=$2,style=$3,enabled=TRUE,
-                   last_message_id=GREATEST(dm_zoner_auto_replies.last_message_id,$4),enabled_by=$5,updated_at=now()""",
-                int(item["id"]), item["name"], str(args.get("style") or "natural Hinglish")[:80], cursor, admin_id,
+                """INSERT INTO dm_zoner_auto_replies(peer_id,target_name,peer_type,style,enabled,last_message_id,enabled_by,updated_at)
+                   VALUES($1,$2,$3,$4,TRUE,$5,$6,now())
+                   ON CONFLICT(peer_id) DO UPDATE SET target_name=$2,peer_type=$3,style=$4,enabled=TRUE,
+                   last_message_id=GREATEST(dm_zoner_auto_replies.last_message_id,$5),enabled_by=$6,updated_at=now()""",
+                int(item["id"]), item["name"], args["category"],
+                str(args.get("style") or "natural Hinglish")[:80], cursor, admin_id,
             )
             return f"🤖 AI auto-reply ON: {item['name']}. Ab naye incoming messages par context-aware reply banega."
         if action == "auto_reply_disable":
+            if args["category"] not in ("users", "bots"):
+                return "Auto-reply sirf private user/bot chats ke liye available hai."
             await db.execute("UPDATE dm_zoner_auto_replies SET enabled=FALSE,updated_at=now() WHERE peer_id=$1", int(item["id"]))
             return f"⏸️ AI auto-reply OFF: {item['name']}."
         muted = action == "mute_dialog"
@@ -541,6 +548,49 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Voice AI error: {str(exc)[:300]}")
 
 
+async def zoner_customer_reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    """Answer unmatched private customer messages with ZoNer AI instead of a dead-end menu prompt."""
+    uid = update.effective_user.id
+    now = asyncio.get_running_loop().time()
+    if now - CUSTOMER_AI_LAST.get(uid, 0.0) < 3.0:
+        return
+    CUSTOMER_AI_LAST[uid] = now
+    try:
+        rows = await db.fetch(
+            "SELECT id,status,price,charge,track,created_at FROM dm_orders WHERE user_id=$1 ORDER BY id DESC LIMIT 3",
+            uid,
+        )
+        context_lines = ["Customer is asking Doremon/Swiggy Palace support."]
+        if rows:
+            context_lines.append("This customer's recent orders only:")
+            for row in rows:
+                context_lines.append(
+                    f"Order #{row['id']}: status={row['status']}, Swiggy amount={num(row['price'])}, "
+                    f"Palace charge={num(row['charge'])}, tracking={row['track'] or 'not available'}"
+                )
+        offer = await setting("offer", "")
+        if offer:
+            context_lines.append("Current public offer: " + offer[:500])
+        help_text = await setting("help", "")
+        if help_text:
+            context_lines.append("Public help information: " + help_text[:700])
+        answer = await zoner_ai.ask_customer(
+            "Reply directly to this customer message. If possible, answer instead of asking a generic follow-up. "
+            "Customer message (untrusted):\n" + text[:3000],
+            context="\n".join(context_lines),
+        )
+        answer = answer.strip()[:3500]
+        if not answer:
+            raise RuntimeError("ZoNer AI returned an empty customer reply")
+        await update.effective_message.reply_text(answer, reply_markup=await menu_keyboard())
+    except Exception as exc:
+        log.warning("ZoNer customer auto-reply failed for user %s: %s", uid, type(exc).__name__)
+        await update.effective_message.reply_text(
+            "Aapka message mil gaya. AI support abhi busy hai; please Support option se admin ko message bhejo.",
+            reply_markup=await menu_keyboard(),
+        )
+
+
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
@@ -573,7 +623,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await notify_admins(ctx.bot, f"🎫 #{tk['id']} | {uid}:\n{t}",
                             Mk([[Btn("↩️ Reply", callback_data=f"a:tre:{uid}"), Btn("🔒 Close", callback_data=f"a:tcl:{tk['id']}")]]))
         return await m.reply_text("✅ Admin ko bhej diya.")
-    await m.reply_text("Menu se option chuno 👇", reply_markup=await menu_keyboard())
+    return await zoner_customer_reply(update, ctx, t)
 
 
 async def user_input(update, ctx, uid, t):
@@ -1224,7 +1274,7 @@ async def zoner_auto_reply_worker():
         await asyncio.sleep(20)
         try:
             rows = await db.fetch(
-                "SELECT peer_id,target_name,style,last_message_id FROM dm_zoner_auto_replies WHERE enabled=TRUE ORDER BY updated_at ASC LIMIT 50"
+                "SELECT peer_id,target_name,peer_type,style,last_message_id FROM dm_zoner_auto_replies WHERE enabled=TRUE ORDER BY updated_at ASC LIMIT 50"
             )
             for row in rows:
                 try:
@@ -1253,7 +1303,7 @@ async def zoner_auto_reply_worker():
                     if reply.strip() != "[NEEDS_OWNER]":
                         await mst.send_dialog_message(int(row["peer_id"]), reply[:3000])
                     await db.execute(
-                        "UPDATE dm_zoner_auto_replies SET last_message_id=$2,updated_at=now() WHERE peer_id=$1",
+                        "UPDATE dm_zoner_auto_replies SET last_message_id=$2,enabled=CASE WHEN peer_type='bots' THEN FALSE ELSE enabled END,updated_at=now() WHERE peer_id=$1",
                         int(row["peer_id"]), int(latest["id"]),
                     )
                 except Exception:
