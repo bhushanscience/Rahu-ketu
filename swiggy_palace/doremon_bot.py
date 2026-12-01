@@ -282,6 +282,14 @@ async def zoner_execute_read(action, args):
     if action == "order_status":
         o = await order(args["order_id"])
         return card(o) if o else f"Order #{args['order_id']} nahi mila."
+    if action == "read_messages":
+        item = await zoner_resolve_dialog(args["target"], args["category"])
+        messages = await mst.read_dialog_messages(item["id"], args.get("limit", 10))
+        if not messages:
+            return f"{item['name']}: koi recent text message nahi mila."
+        return f"💬 {item['name']}\n" + "\n".join(
+            f"[{x['sender']}] {x['text']}" for x in messages
+        )[:3200]
     if action == "telegram_dialogs":
         data = await mst.central_snapshot(limit=100)
         category = args.get("category", "all")
@@ -311,8 +319,11 @@ async def zoner_resolve_dialog(target, category):
 
 
 async def zoner_execute_confirmed(bot, admin_id, action, args):
-    if action in ("mute_dialog", "unmute_dialog"):
+    if action in ("mute_dialog", "unmute_dialog", "send_message"):
         item = await zoner_resolve_dialog(args["target"], args["category"])
+        if action == "send_message":
+            msg_id = await mst.send_dialog_message(item["id"], args["text"])
+            return f"✅ Message {item['name']} mein send ho gaya (message ID {msg_id})."
         muted = action == "mute_dialog"
         await mst.central_set_muted(item["id"], muted)
         return f"✅ {item['name']} {'mute' if muted else 'unmute'} ho gaya."
@@ -357,12 +368,15 @@ async def zoner_handle(update: Update, prompt: str):
         args = plan.get("args") or {}
         if action == "answer":
             return await m.reply_text("🧠 ZoNer AI\n" + (plan.get("text") or "Request samajh nahi aayi. Thoda aur detail do."))
-        if action in ("list_orders", "order_status", "telegram_dialogs"):
+        if action in ("list_orders", "order_status", "telegram_dialogs", "read_messages"):
             result = await zoner_execute_read(action, args)
             return await m.reply_text("🧠 ZoNer AI · Live result\n" + str(result), disable_web_page_preview=True)
-        if action in ("mute_dialog", "unmute_dialog"):
+        if action in ("mute_dialog", "unmute_dialog", "send_message"):
             item = await zoner_resolve_dialog(args["target"], args["category"])
-            desc = f"{'Mute' if action == 'mute_dialog' else 'Unmute'} {item['name']}?"
+            if action == "send_message":
+                desc = f"{item['name']} mein ye message bhejna hai?\n\n{args['text'][:300]}"
+            else:
+                desc = f"{'Mute' if action == 'mute_dialog' else 'Unmute'} {item['name']}?"
         elif action == "accept_order":
             o = await order(args["order_id"])
             if not o or o["status"] != "new":
@@ -441,10 +455,10 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             audio=audio,
             mime_type=voice.mime_type or "audio/ogg",
         )
-        await update.message.reply_text(
-            "🎙️ Voice transcript:\n" + transcript +
-            "\n\nAbhi voice commands transcript-only hain; same instruction text mein bhejo."
-        )
+        await update.message.reply_text("🎙️ Samjha: " + transcript[:500])
+        if await zoner_confirm_pending(update, ctx.bot, transcript):
+            return
+        await zoner_handle(update, transcript)
     except Exception as exc:
         log.warning("ZoNer AI voice request failed: %s", type(exc).__name__)
         await update.message.reply_text(f"Voice AI error: {str(exc)[:300]}")
@@ -465,19 +479,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if low in ("bots summary", "bot summary", "sabhi bots", "all bots status"):
             return await central_command(update, type("Ctx", (), {"args": ["bots"]})())
         if low.startswith("mute ") or low.startswith("unmute "):
-            muted = low.startswith("mute ")
-            target = t.split(" ", 1)[1].strip().lower()
-            try:
-                data = await mst.central_snapshot(limit=80)
-                matches = [x for category in ("groups", "channels") for x in data[category]
-                           if target == str(x["id"]) or target == (x.get("username") or "").lower()
-                           or target == x["name"].lower()]
-                if len(matches) != 1:
-                    return await update.message.reply_text("Exact ek match nahi mila. /central se list kholo aur item select karo.")
-                await mst.central_set_muted(matches[0]["id"], muted)
-                return await update.message.reply_text(f"{'Muted' if muted else 'Unmuted'}: {matches[0]['name']}")
-            except Exception as e:
-                return await update.message.reply_text(f"Central action fail: {str(e)[:200]}")
+            return await zoner_handle(update, t)
     act = ACTION.get(t)
     if act:
         return await menu_action(update, ctx, act)
