@@ -19,7 +19,7 @@ import io
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import asyncpg
@@ -99,14 +99,16 @@ MENU = [
     ["🔵 🎁 Today's Offer", "🔵 📜 History"],
     ["🔴 💬 Support", "🟢 ⭐ Rate Us"],
     ["🟢 💝 Tip", "🔵 📞 Contact"],
-    ["🔵 ℹ️ Help", "🔴 ❌ Cancel"],
+    ["🔵 ℹ️ Help", "🧩 MST Agent Menu"],
+    ["🔴 ❌ Cancel"],
     ["🔴 🛠 Admin Panel"],
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
 ACTION = {
     "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
     "🔵 📜 History": "hist", "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
-    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
+    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🧩 MST Agent Menu": "mst_mirror",
+    "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
     "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
@@ -260,6 +262,9 @@ async def refresh(q, oid):
 # ---------------- customer: start + menu ----------------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
+    if STATE.get(u.id, {}).get("s") == "mst_mirror":
+        await mst.mirror_close(str(u.id))
+        STATE.pop(u.id, None)
     await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name", u.id, u.full_name)
     avg, n = await rating()
     welcome = await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","welcome")
@@ -273,14 +278,29 @@ async def menu_action(update, ctx, act):
     m = update.message
     uid = m.from_user.id
     if act == "cancel":
+        old = STATE.get(uid, {})
+        if old.get("s") == "mst_mirror":
+            await mst.mirror_close(str(uid))
         STATE.pop(uid, None)
         ADMIN_PENDING.pop(uid, None)
         return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=await menu_keyboard())
+    old = STATE.get(uid, {})
+    if old.get("s") == "mst_mirror" and act != "mst_mirror":
+        await mst.mirror_close(str(uid))
     STATE.pop(uid, None)
     ADMIN_PENDING.pop(uid, None)
     if act == "new":
         STATE[uid] = {"s": "cart"}
         return await m.reply_text("🛒 Apna *Swiggy Group Cart link* bhejo\n(https://swig.gy/gc/...)", parse_mode="Markdown")
+    if act == "mst_mirror":
+        try:
+            updates = await mst.mirror_start(str(uid))
+            STATE[uid] = {"s": "mst_mirror"}
+            await m.reply_text("🧩 Menu ready. Neeche ke buttons use karein ya message bhejein. Exit ke liye Cancel dabayein.", reply_markup=await menu_keyboard())
+            return await deliver_mst_mirror(ctx.bot, uid, updates)
+        except Exception as exc:
+            log.exception("Customer MST menu could not start")
+            return await m.reply_text("⚠️ Menu abhi available nahi hai. Thodi der baad try karein.", reply_markup=await menu_keyboard())
     if act in ("mine", "hist"):
         sts = ("new", "processing", "awaiting_payment", "active") if act == "mine" else ("completed", "rejected")
         rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND status=ANY($2) ORDER BY id DESC LIMIT 10", uid, list(sts))
@@ -767,6 +787,16 @@ async def user_input(update, ctx, uid, t):
     m = update.message
     st = STATE[uid]
     s = st["s"]
+    if s == "mst_mirror":
+        try:
+            updates = await mst.mirror_send(str(uid), t)
+            return await deliver_mst_mirror(ctx.bot, uid, updates)
+        except Exception as exc:
+            log.exception("Customer MST menu text relay failed")
+            if "expire" in str(exc).lower():
+                STATE.pop(uid, None)
+                return await m.reply_text("⌛ Menu session expire ho gaya. Menu se dobara open karein.", reply_markup=await menu_keyboard())
+            return await m.reply_text("⚠️ Is message ka response abhi nahi aaya. Dobara try karein ya Cancel dabayein.")
     if s == "cart":
         u = link(t, "swig.gy", "/gc/")
         if not u:
@@ -946,7 +976,48 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ADMIN_PENDING.pop(uid)
         await put_setting("palace_qr", m.photo[-1].file_id)
         await m.reply_text("✅ Palace QR save ho gaya.")
+    elif STATE.get(uid, {}).get("s") == "mst_mirror":
+        try:
+            file = await m.photo[-1].get_file()
+            data = bytes(await file.download_as_bytearray())
+            updates = await mst.mirror_send_media(str(uid), data, m.caption or "", "customer-upload.jpg")
+            await deliver_mst_mirror(ctx.bot, uid, updates)
+        except Exception:
+            log.exception("Customer MST menu photo relay failed")
+            await m.reply_text("⚠️ Photo forward nahi ho payi. Dobara try karein.")
 
+
+
+async def deliver_mst_mirror(bot, uid, updates):
+    """Relay MST replies/buttons through the customer bot without exposing provider identity."""
+    if not updates:
+        return await bot.send_message(uid, "ℹ️ Abhi koi naya reply nahi aaya. Option dobara choose karein ya message bhejein.")
+    for item in updates[:8]:
+        rows = []
+        for row in item.get("buttons", [])[:8]:
+            mapped = []
+            for button in row[:4]:
+                label = button.get("text") or "Open"
+                url = button.get("url")
+                if url and str(url).startswith(("https://", "http://")):
+                    mapped.append(Btn(label, url=url))
+                else:
+                    mapped.append(Btn(label, callback_data=f"m:tap:{uid}:{item['message_id']}:{button['row']}:{button['col']}"))
+            if mapped:
+                rows.append(mapped)
+        rows.append([Btn("✖️ Exit menu", callback_data=f"m:close:{uid}")])
+        markup = Mk(rows)
+        text = (item.get("text") or "").strip()
+        media = item.get("media")
+        if media:
+            if item.get("media_kind") == "photo":
+                await bot.send_photo(uid, media, caption=text[:900] or None, reply_markup=markup)
+            else:
+                await bot.send_document(uid, media, caption=text[:900] or None, reply_markup=markup)
+        elif text:
+            await bot.send_message(uid, text[:3900], reply_markup=markup, disable_web_page_preview=False)
+        elif rows:
+            await bot.send_message(uid, "Choose an option:", reply_markup=markup)
 
 # ---------------- callbacks ----------------
 async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1187,6 +1258,23 @@ async def user_cb(q, ctx, p):
     act = p[1]
     bot = ctx.bot
     uid = q.from_user.id
+    if p[0] == "m":
+        if act == "close":
+            if len(p) < 3 or int(p[2]) != uid:
+                return await q.message.reply_text("Invalid menu session.")
+            await mst.mirror_close(str(uid))
+            STATE.pop(uid, None)
+            return await q.message.reply_text("Menu session band ho gaya.", reply_markup=await menu_keyboard())
+        if act == "tap":
+            if len(p) != 6 or int(p[2]) != uid or STATE.get(uid, {}).get("s") != "mst_mirror":
+                return await q.message.reply_text("Menu session expire ho gaya. Menu dobara open karein.")
+            try:
+                updates = await mst.mirror_click(str(uid), int(p[3]), int(p[4]), int(p[5]))
+                return await deliver_mst_mirror(bot, uid, updates)
+            except Exception:
+                log.exception("Customer MST menu button relay failed")
+                return await q.message.reply_text("⚠️ Ye option abhi process nahi hua. Latest menu se dobara try karein.")
+        return
     if act == "detail":
         oid = oid_from_callback(p)
         o = await order(oid)

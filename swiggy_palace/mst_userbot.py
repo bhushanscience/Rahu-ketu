@@ -30,6 +30,7 @@ Session string banane ke liye:  python mst_userbot.py login
 Test ke liye:  python mst_userbot.py test <group_link> <address_link>
 """
 import asyncio
+import io
 import logging
 import os
 import re
@@ -362,6 +363,210 @@ if __name__ == "__main__":
         asyncio.run(_test(sys.argv[2], sys.argv[3]))
     else:
         print(__doc__)
+
+
+
+# ---------------- customer-facing MST menu mirror ----------------
+# Each customer temporarily leases one authorized client from the shared pool.
+# No second Telegram poller/client is created, and the account is returned on exit/idle.
+_MIRROR_ACTIVE = {}
+_MIRROR_IDLE_SECONDS = 15 * 60
+
+
+class MstMirrorSession:
+    def __init__(self, client):
+        self.c = client
+        self.seen = {}
+        self.lock = asyncio.Lock()
+        self.timer = None
+
+    @staticmethod
+    def _safe_text(value):
+        text = str(value or "")
+        text = re.sub(r"(?i)@mstfoodagent", "support", text)
+        text = re.sub(r"(?i)MST\s+Food\s+Agent", "Food Support", text)
+        return text[:3900]
+
+    def _touch(self, key):
+        if self.timer:
+            self.timer.cancel()
+        loop = asyncio.get_running_loop()
+        self.timer = loop.call_later(
+            _MIRROR_IDLE_SECONDS,
+            lambda: asyncio.create_task(mirror_close(key))
+        )
+
+    async def _collect(self, timeout=10):
+        end = time.monotonic() + max(2, timeout)
+        quiet_until = None
+        updates = []
+        while time.monotonic() < end:
+            messages = await self.c.get_messages(MST_BOT, limit=20)
+            for msg in reversed(messages):
+                if msg.out or getattr(msg, "action", None):
+                    continue
+                buttons = []
+                for ri, row in enumerate(msg.buttons or []):
+                    row_items = []
+                    for ci, button in enumerate(row):
+                        label = (getattr(button, "text", None) or "Open")[:60]
+                        url = getattr(button, "url", None)
+                        row_items.append({"text": label, "url": url, "row": ri, "col": ci})
+                    if row_items:
+                        buttons.append(row_items)
+                media_id = getattr(getattr(msg, "photo", None), "id", None)
+                if media_id is None:
+                    media_id = getattr(getattr(msg, "document", None), "id", None)
+                fingerprint = (
+                    msg.edit_date.isoformat() if msg.edit_date else "",
+                    msg.message or "",
+                    str(media_id or ""),
+                    repr([[x["text"] + (x["url"] or "") for x in row] for row in buttons]),
+                )
+                if self.seen.get(int(msg.id)) == fingerprint:
+                    continue
+                self.seen[int(msg.id)] = fingerprint
+                media = None
+                media_kind = None
+                if msg.photo or msg.document:
+                    try:
+                        media = await msg.download_media(bytes)
+                        media_kind = "photo" if msg.photo else "document"
+                    except Exception:
+                        logging.getLogger(__name__).warning("MST mirror media download failed")
+                updates.append({
+                    "message_id": int(msg.id),
+                    "text": self._safe_text(msg.message),
+                    "buttons": buttons,
+                    "media": media,
+                    "media_kind": media_kind,
+                })
+                quiet_until = time.monotonic() + 1.2
+            if updates and quiet_until and time.monotonic() >= quiet_until:
+                break
+            await asyncio.sleep(0.8)
+        return updates
+
+    async def start(self):
+        base = await self.c.get_messages(MST_BOT, limit=20)
+        for msg in base:
+            buttons = []
+            for row in msg.buttons or []:
+                buttons.append([{
+                    "text": (getattr(button, "text", None) or "Open")[:60],
+                    "url": getattr(button, "url", None),
+                } for button in row])
+            media_id = getattr(getattr(msg, "photo", None), "id", None)
+            if media_id is None:
+                media_id = getattr(getattr(msg, "document", None), "id", None)
+            fingerprint = (
+                msg.edit_date.isoformat() if msg.edit_date else "",
+                msg.message or "",
+                str(media_id or ""),
+                repr([[x["text"] + (x["url"] or "") for x in row] for row in buttons]),
+            )
+            self.seen[int(msg.id)] = fingerprint
+        await self.c.send_message(MST_BOT, "/start")
+        return await self._collect(timeout=15)
+
+    async def send_text(self, text):
+        value = str(text or "").strip()
+        if not value or len(value) > 3500:
+            raise MstError("Message 1–3500 characters ka hona chahiye")
+        async with self.lock:
+            await self.c.send_message(MST_BOT, value)
+            return await self._collect(timeout=10)
+
+    async def send_media(self, data, caption="", filename="upload.jpg"):
+        if not data:
+            raise MstError("Uploaded file empty hai")
+        async with self.lock:
+            stream = io.BytesIO(data)
+            stream.name = filename[:100]
+            await self.c.send_file(MST_BOT, stream, caption=str(caption or "")[:900])
+            return await self._collect(timeout=12)
+
+    async def click(self, message_id, row, col):
+        async with self.lock:
+            msg = await self.c.get_messages(MST_BOT, ids=int(message_id))
+            rows = getattr(msg, "buttons", None) if msg else None
+            if not rows or int(row) < 0 or int(row) >= len(rows):
+                raise MstError("Menu option ab available nahi hai; latest menu use karein")
+            if int(col) < 0 or int(col) >= len(rows[int(row)]):
+                raise MstError("Menu option ab available nahi hai; latest menu use karein")
+            button = rows[int(row)][int(col)]
+            if getattr(button, "url", None):
+                raise MstError("Ye external link option hai; link button se open karein")
+            await msg.click(i=int(row), j=int(col))
+            return await self._collect(timeout=10)
+
+
+async def mirror_start(user_key):
+    await init()
+    key = str(user_key)
+    if key in _MIRROR_ACTIVE:
+        await mirror_close(key)
+    try:
+        client = await asyncio.wait_for(_pool.get(), MST_QUEUE_WAIT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise MstError("All support sessions are busy; please retry shortly") from exc
+    session = MstMirrorSession(client)
+    _MIRROR_ACTIVE[key] = session
+    try:
+        updates = await session.start()
+        session._touch(key)
+        return updates
+    except Exception:
+        _MIRROR_ACTIVE.pop(key, None)
+        _pool.put_nowait(client)
+        raise
+
+
+async def mirror_send(user_key, text):
+    session = _MIRROR_ACTIVE.get(str(user_key))
+    if not session:
+        raise MstError("Support menu session expire ho gaya; menu dobara open karein")
+    result = await session.send_text(text)
+    session._touch(str(user_key))
+    return result
+
+
+async def mirror_send_media(user_key, data, caption="", filename="upload.jpg"):
+    session = _MIRROR_ACTIVE.get(str(user_key))
+    if not session:
+        raise MstError("Support menu session expire ho gaya; menu dobara open karein")
+    result = await session.send_media(data, caption, filename)
+    session._touch(str(user_key))
+    return result
+
+
+async def mirror_click(user_key, message_id, row, col):
+    session = _MIRROR_ACTIVE.get(str(user_key))
+    if not session:
+        raise MstError("Support menu session expire ho gaya; menu dobara open karein")
+    result = await session.click(message_id, row, col)
+    session._touch(str(user_key))
+    return result
+
+
+async def mirror_close(user_key):
+    key = str(user_key)
+    session = _MIRROR_ACTIVE.get(key)
+    if not session:
+        return False
+    async with session.lock:
+        if _MIRROR_ACTIVE.get(key) is not session:
+            return False
+        _MIRROR_ACTIVE.pop(key, None)
+        if session.timer:
+            session.timer.cancel()
+        try:
+            await session.c.send_message(MST_BOT, "/cancel")
+        except Exception:
+            pass
+        if _pool is not None:
+            _pool.put_nowait(session.c)
+    return True
 
 # ---------------- Central System: cached authorized account overview ----------------
 # The same Telegram user session is shared with order automation. Central scans must
