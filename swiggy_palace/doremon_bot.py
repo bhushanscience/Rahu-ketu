@@ -932,6 +932,33 @@ async def zoner_confirm_pending(update: Update, bot, text: str):
     return True
 
 
+async def cmd_resume_services(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owner-only recovery after checking that no provider mirror session remains active."""
+    uid = update.effective_user.id
+    if not await is_owner(uid):
+        return await update.effective_message.reply_text("Sirf owner Order Services resume kar sakta hai.")
+    try:
+        status = await mst.userbot_status()
+    except Exception as exc:
+        log.exception("Order Services recovery status check failed")
+        return await update.effective_message.reply_text(
+            "❌ MST account check nahi ho paya. Order Services safety lock abhi ON rahega. Reason: Due to technical glitch."
+        )
+    if status.get("active_mirror_sessions", 0) or status.get("quarantined_mirror_sessions", 0):
+        return await update.effective_message.reply_text(
+            "⚠️ Abhi provider session active ya quarantine mein hai. Safety lock clear nahi kiya gaya."
+        )
+    if status.get("idle_sessions", 0) < 1:
+        return await update.effective_message.reply_text(
+            "❌ Koi free MST account available nahi hai. SESSION_STRINGS/account connection check karna hoga."
+        )
+    await put_setting("mirror_safety_lock", "0")
+    await update.effective_message.reply_text(
+        "✅ Order Services safety lock clear ho gaya. Ab next request MST Agent bot ko start karne ki koshish karegi."
+    )
+    await mirror_queue_promote(ctx.bot)
+
+
 async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update.effective_user.id):
         return await update.message.reply_text("ZoNer AI admin-only hai.")
@@ -2484,6 +2511,7 @@ async def main():
     app.add_handler(CommandHandler("channels", central_command))
     app.add_handler(CommandHandler("bots", central_command))
     app.add_handler(CommandHandler("ai", cmd_ai))
+    app.add_handler(CommandHandler("resume_services", cmd_resume_services))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_mirror_media))
