@@ -368,15 +368,26 @@ async def callback(q, ctx, p, db, mst, admin_pending):
         return await q.message.reply_text("Naya "+key+" text bhejo (max 3000 chars).")
     if act=="control":
         prot=await get(db,"protected"); bl=await get(db,"blacklist")
-        rows=await db.fetch("SELECT key,label,enabled FROM dm_menu_items ORDER BY row_no,position")
-        kb=[[btn(("🟢 " if r["enabled"] else "⚫ ")+r["label"][:20],"menu_toggle:"+r["key"]),btn("✏️","menu_rename:"+r["key"])] for r in rows]
+        rows=await db.fetch("SELECT key,label,enabled,row_no,position FROM dm_menu_items ORDER BY row_no,position")
+        kb=[[btn(("🟢 " if r["enabled"] else "⚫ ")+r["label"][:16],"menu_toggle:"+r["key"]),btn("✏️","menu_rename:"+r["key"]),btn("↑","menu_up:"+r["key"]),btn("↓","menu_down:"+r["key"])] for r in rows]
         kb += [[btn("➕ Protected","list_protected"),btn("➕ Blacklist","list_blacklist")],[btn("➖ Remove list entry","list_remove")],[btn("↩️ Roll back last setting","rollback")],[btn("✏️ Edit Help","text_edit:help")],[btn("⬅️ Back","home")]]
         return await q.message.reply_text("🎛 CONTROL CENTER\nProtected: "+(", ".join(map(str,prot)) or "-")+"\nBlacklist: "+(", ".join(map(str,bl)) or "-"),reply_markup=K(kb))
-    if act in ("menu_toggle","menu_rename"):
+    if act in ("menu_toggle","menu_rename","menu_up","menu_down"):
         key=p[1]
         if key=="admin": return await q.message.reply_text("Admin Panel hide nahi ho sakta.")
         if act=="menu_toggle":
             await db.execute("UPDATE dm_menu_items SET enabled=NOT enabled WHERE key=$1",key); await log(db,aid,"menu_toggle",key)
+            return await callback(q,ctx,["control"],db,mst,admin_pending)
+        if act in ("menu_up","menu_down"):
+            current=await db.fetchrow("SELECT row_no,position FROM dm_menu_items WHERE key=$1",key)
+            if current:
+                op="<" if act=="menu_up" else ">"
+                order="DESC" if act=="menu_up" else "ASC"
+                neighbor=await db.fetchrow("SELECT key,position FROM dm_menu_items WHERE row_no=$1 AND position "+op+" $2 ORDER BY position "+order+" LIMIT 1",current["row_no"],current["position"])
+                if neighbor:
+                    await db.execute("UPDATE dm_menu_items SET position=$2 WHERE key=$1",key,neighbor["position"])
+                    await db.execute("UPDATE dm_menu_items SET position=$2 WHERE key=$1",neighbor["key"],current["position"])
+            await log(db,aid,"menu_reorder",key+":"+act)
             return await callback(q,ctx,["control"],db,mst,admin_pending)
         PENDING[aid]={"step":"menu_rename","key":key}; admin_pending[aid]=("tgai",)
         return await q.message.reply_text("New menu label (1–40 chars) bhejo.")
