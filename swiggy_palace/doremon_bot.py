@@ -2006,7 +2006,49 @@ async def run_accept(bot, oid):
         f"🧾 ORDER QUOTATION · #{oid}\n━━━━━━━━━━━━━━━━\n🛒 Swiggy bill: ₹{num(price)}\n💝 Palace charge: ₹{num(charge)}\n\nPrice MSTagentbot se confirm hua hai. QR mangane ke liye Pay Now dabayein.",
         reply_markup=pay_now_kb(oid),
     )
-    await notify_admins(bot, f"🧾 Order #{oid} ({customer_name(o)}): MST quotation ₹{num(price)} received. Customer ko Pay Now bheja gaya; QR abhi generate/send nahi hua.")
+    spawn(quote_response_watch(bot, oid))
+    await notify_admins(bot, f"🧾 Order #{oid} ({customer_name(o)}): MST quotation ₹{num(price)} received. Customer ko Pay Now bheja gaya; 30-second response timer started; QR abhi generate/send nahi hua.")
+
+
+async def quote_response_watch(bot, oid):
+    """Cancel an unpaid quotation if the customer does not respond within 30 seconds."""
+    await asyncio.sleep(30)
+    claimed = await db.fetchrow(
+        """UPDATE dm_orders
+           SET status='rejected', payment_stage='quote_expired', done_at=now(),
+               note='Customer did not respond to quotation within 30 seconds'
+           WHERE id=$1 AND status='awaiting_payment' AND payment_stage='quoted'
+           RETURNING user_id""",
+        oid,
+    )
+    # Pay Now atomically changes payment_stage to qr_sending; if it won the
+    # race, this timeout must not cancel a QR/payment flow.
+    if not claimed:
+        return
+    cancel_confirmed = False
+    try:
+        await mst.cancel_order(str(oid))
+        cancel_confirmed = True
+    except Exception as exc:
+        log.warning("MST Agent quote cancellation request failed for order %s: %s", oid, type(exc).__name__)
+    await db.execute(
+        "UPDATE dm_mst_tasks SET status='cancelled',last_error=$2,updated_at=now() WHERE order_id=$1",
+        oid, None if cancel_confirmed else "MST Agent cancellation confirmation pending/recovery",
+    )
+    await event(oid, "Quotation expired: customer did not respond within 30 seconds; MST Agent cancellation requested")
+    try:
+        await bot.send_message(
+            claimed["user_id"],
+            f"⌛ Order #{oid} quotation ka 30 seconds mein response nahi mila, isliye order cancel kar diya gaya. Dobara order place kar sakte hain.",
+            reply_markup=await menu_keyboard(),
+        )
+    except Exception:
+        log.warning("Could not notify customer about quote timeout for order %s", oid)
+    await notify_admins(
+        bot,
+        f"⌛ Order #{oid}: 30-second quotation response timeout. MST Agent cancel requested. "
+        + ("Provider reset confirmed." if cancel_confirmed else "Provider client recovery/quarantine required."),
+    )
 
 
 async def qr_expiry_watch(bot, oid):
