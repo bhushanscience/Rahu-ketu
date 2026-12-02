@@ -481,7 +481,16 @@ async def mirror_queue_start(bot, uid):
         await deliver_mst_mirror(bot, uid, updates)
         return True
     except Exception as exc:
-        if _mst_activation_retryable(exc) and await _queue_provider_retry(bot, uid, exc):
+        # If the provider menu opened but Telegram delivery failed, release it
+        # through the same verified cleanup path before scheduling a retry.
+        try:
+            await mst.mirror_close(str(uid))
+        except Exception:
+            log.exception("MST startup cleanup after activation error was not confirmed for %s", uid)
+        if _mst_activation_retryable(exc):
+            if await _queue_provider_retry(bot, uid, exc):
+                return False
+        if uid not in STATE:
             return False
         STATE.pop(uid, None)
         await db.execute(
@@ -675,13 +684,12 @@ async def mirror_queue_watchdog(bot):
                     except Exception:
                         pass
                 elif str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
-                    STATE.pop(uid, None)
-                    await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
                     quarantined = bool(getattr(mst, "_MIRROR_QUARANTINED", []))
+                    log.warning("MST mirror lease disappeared for customer %s; keeping request queued for recovery", uid)
+                    await _queue_provider_retry(bot, uid, RuntimeError("MST mirror lease disappeared; provider state is being recovered"))
                     if quarantined and uid not in alerted:
                         alerted.add(uid)
-                        await notify_admins(bot, f"⚠️ Customer {uid} ka provider cleanup confirm nahi hua. Sirf us provider client ko quarantine kiya gaya; healthy pool active rahega.")
-                    # Always continue with another healthy pooled client when available.
+                        await notify_admins(bot, f"⚠️ Customer {uid} ka provider cleanup confirm nahi hua. Sirf uncertain client quarantine hai; request automatic recovery queue mein rakhi gayi hai.")
                     await mirror_queue_promote(bot)
                     await mirror_queue_broadcast(bot)
             await mirror_queue_promote(bot)
