@@ -50,7 +50,7 @@ class EngineeringConfigTests(unittest.TestCase):
             subprocess.run(["git", "checkout", "-b", "feature/test"], cwd=repo, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-            (repo / "sample.txt").write_text("old\\n", encoding="utf-8")
+            (repo / "sample.txt").write_text("old\n", encoding="utf-8")
             subprocess.run(["git", "add", "sample.txt"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-m", "fixture"], cwd=repo, check=True, capture_output=True)
             patch = """diff --git a/sample.txt b/sample.txt
@@ -61,9 +61,9 @@ class EngineeringConfigTests(unittest.TestCase):
 +new
 """
             _apply_patch(repo, patch)
-            self.assertEqual((repo / "sample.txt").read_text(encoding="utf-8"), "new\\n")
+            self.assertEqual((repo / "sample.txt").read_text(encoding="utf-8"), "new\n")
             _apply_patch(repo, patch, reverse=True)
-            self.assertEqual((repo / "sample.txt").read_text(encoding="utf-8"), "old\\n")
+            self.assertEqual((repo / "sample.txt").read_text(encoding="utf-8"), "old\n")
 
 
 if __name__ == "__main__":
