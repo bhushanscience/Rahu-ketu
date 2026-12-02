@@ -161,6 +161,74 @@ class MstSession:
         await self.c.send_message(MST_BOT, text)
         return await self._wait(base, since, **wait)
 
+    async def _wait_for_quantity_or_sync(self, quantity, timeout=40):
+        """Wait for the provider quantity step, select the exact requested quantity, then confirm Sync Cart."""
+        quantity = int(quantity)
+        if not 1 <= quantity <= 999:
+            raise MstError("Selected quantity must be between 1 and 999")
+
+        base = await self._base()
+        since = _now()
+        deadline = time.time() + timeout
+        prompt = None
+        while time.time() < deadline:
+            messages = await self.c.get_messages(MST_BOT, limit=12)
+            for msg in messages:
+                if msg.out:
+                    continue
+                fresh = msg.id > base or (msg.edit_date and msg.edit_date > since)
+                if not fresh:
+                    continue
+                if _find_button(msg, BTN_SYNC):
+                    return msg
+
+                body = (msg.message or "").strip()
+                buttons = [b for row in (msg.buttons or []) for b in row]
+                quantity_prompt = bool(re.search(
+                    r"quantity|how many|select (?:the )?(?:qty|quantity)|number of (?:items|products)",
+                    body, re.IGNORECASE,
+                ))
+                numeric_buttons = [
+                    b for b in buttons
+                    if re.fullmatch(r"\s*(\d+)\s*(?:x|items?)?\s*", (b.text or ""), re.IGNORECASE)
+                ]
+                if quantity_prompt or numeric_buttons:
+                    prompt = msg
+                    exact = next(
+                        (b for b in numeric_buttons
+                         if int(re.fullmatch(r"\s*(\d+)", (b.text or "").strip()).group(1)) == quantity),
+                        None,
+                    )
+                    if numeric_buttons:
+                        if exact is None:
+                            choices = ", ".join(b.text for b in numeric_buttons)
+                            raise MstError(
+                                f"Provider quantity options do not include requested quantity {quantity} (available: {choices})"
+                            )
+                        try:
+                            await exact.click()
+                        except Exception as exc:
+                            if "Timeout" not in type(exc).__name__:
+                                raise
+                    else:
+                        await self.c.send_message(MST_BOT, str(quantity))
+
+                    # The next provider state must expose Sync Cart; this confirms
+                    # that the selected quantity step was accepted before checkout.
+                    return await self._wait(
+                        await self._base(), _now(), button=BTN_SYNC, timeout=STEP_TIMEOUT
+                    )
+            await asyncio.sleep(1.2)
+
+        last = await self._last_bot_text()
+        if prompt is None:
+            raise MstError(
+                f"Provider did not show a quantity selector or Sync Cart after address. Last reply: {last}"
+            )
+        raise MstError(
+            f"Provider did not confirm quantity {quantity} before Sync Cart. Last reply: {last}"
+        )
+
     def _qr_info(self, m, bill_text):
         t = m.message or ""
         order_id = re.search(r"Order ID:\s*(\d+)", t)
@@ -175,7 +243,10 @@ class MstSession:
             "upi_intent": upi.group(0) if upi else None,
         }
 
-    async def create_quote(self, group_link, address_link):
+    async def create_quote(self, group_link, address_link, quantity=1):
+        quantity = int(quantity)
+        if not 1 <= quantity <= 999:
+            raise MstError("Selected quantity must be between 1 and 999")
         base = await self._base()
         since = _now()
         await self.c.send_message(MST_BOT, "/start")
@@ -184,7 +255,8 @@ class MstSession:
         m = await self._click_and_wait(m, BTN_OFFER, button=BTN_START)
         m = await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
         await self._send_and_wait(group_link, text_has=["Address Link"], timeout=40)
-        m = await self._send_and_wait(address_link, button=BTN_SYNC, timeout=40)
+        await self.c.send_message(MST_BOT, address_link)
+        m = await self._wait_for_quantity_or_sync(quantity, timeout=40)
         m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=60)
         self.quote_msg_id = int(m.id)
         self.quote_text = m.message or ""
@@ -217,8 +289,8 @@ class MstSession:
         info["qr_bytes"] = await m.download_media(bytes)
         return info
 
-    async def create(self, group_link, address_link):
-        await self.create_quote(group_link, address_link)
+    async def create(self, group_link, address_link, quantity=1):
+        await self.create_quote(group_link, address_link, quantity)
         return await self.generate_qr()
 
     async def regenerate(self):
@@ -325,7 +397,7 @@ def _release(key):
         _pool.put_nowait(s.c)
 
 
-async def quote_order(order_key, group_link, address_link, wait_free=MST_QUEUE_WAIT_SECONDS):
+async def quote_order(order_key, group_link, address_link, quantity=1, wait_free=MST_QUEUE_WAIT_SECONDS):
     """Reserve one provider client and stop at the confirmed quotation, before QR generation."""
     await init()
     if order_key in _active:
@@ -336,7 +408,7 @@ async def quote_order(order_key, group_link, address_link, wait_free=MST_QUEUE_W
         raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo") from exc
     session = MstSession(client)
     try:
-        info = await session.create_quote(group_link, address_link)
+        info = await session.create_quote(group_link, address_link, quantity)
     except Exception:
         await session.cancel()
         _pool.put_nowait(client)
@@ -356,7 +428,7 @@ async def generate_qr(order_key):
     return await session.generate_qr()
 
 
-async def start_order(order_key, group_link, address_link, wait_free=MST_QUEUE_WAIT_SECONDS):
+async def start_order(order_key, group_link, address_link, quantity=1, wait_free=MST_QUEUE_WAIT_SECONDS):
     await init()
     if order_key in _active:
         raise MstError("Is order ka MST session pehle se chal raha hai")
@@ -366,7 +438,7 @@ async def start_order(order_key, group_link, address_link, wait_free=MST_QUEUE_W
         raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo")
     s = MstSession(client)
     try:
-        info = await s.create(group_link, address_link)
+        info = await s.create(group_link, address_link, quantity)
     except Exception:
         await s.cancel()
         _pool.put_nowait(client)
