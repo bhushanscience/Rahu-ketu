@@ -108,6 +108,11 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS tracking_shared_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_reminder_sent_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS interaction_type TEXT NOT NULL DEFAULT 'food_order';
 CREATE TABLE IF NOT EXISTS dm_mirror_queue(user_id BIGINT PRIMARY KEY, order_id INT, customer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','active','cancelled','completed','failed')), position BIGINT, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), activated_at TIMESTAMPTZ, last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ);
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS provider_retry BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0;
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ;
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS last_error TEXT;
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS retry_alerted BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS dm_mirror_queue_order_idx ON dm_mirror_queue(status,joined_at);
 CREATE UNIQUE INDEX IF NOT EXISTS dm_mirror_queue_single_active_idx ON dm_mirror_queue((status)) WHERE status='active';
 ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS public_stage TEXT NOT NULL DEFAULT 'Order Services session active';
@@ -299,7 +304,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if previous == "mst_mirror":
         await mirror_queue_finish(ctx.bot, u.id, "cancelled")
     elif previous == "mst_waiting":
-        await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", u.id)
+        await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'", u.id)
         STATE.pop(u.id, None)
         await mirror_queue_promote(ctx.bot)
     await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name", u.id, u.full_name)
@@ -324,12 +329,12 @@ async def mirror_queue_join(uid, name):
             # has not reached its next polling tick yet.
             if row and row["status"] == "waiting":
                 stale = await conn.fetchval(
-                    "SELECT last_activity_at <= now()-interval '45 seconds' FROM dm_mirror_queue WHERE user_id=$1",
+                    "SELECT provider_retry=FALSE AND last_activity_at <= now()-interval '45 seconds' FROM dm_mirror_queue WHERE user_id=$1",
                     uid,
                 )
                 if stale:
                     await conn.execute(
-                        "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'",
+                        "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'",
                         uid,
                     )
                     row = {"status": "cancelled"}
@@ -344,15 +349,19 @@ async def mirror_queue_join(uid, name):
                     uid, (name or "Customer")[:80],
                 )
                 await conn.execute(
-                    "INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status,joined_at,last_activity_at) VALUES($1,$2,$3,'waiting',now(),now()) ON CONFLICT(user_id) DO UPDATE SET order_id=EXCLUDED.order_id,customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),ended_at=NULL",
+                    "INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status,joined_at,last_activity_at) VALUES($1,$2,$3,'waiting',now(),now()) ON CONFLICT(user_id) DO UPDATE SET order_id=EXCLUDED.order_id,customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),ended_at=NULL,provider_retry=FALSE,retry_count=0,next_retry_at=NULL,last_error=NULL,retry_alerted=FALSE",
                     uid, session_oid, (name or "Customer")[:80],
                 )
                 await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'Order Services session started')", session_oid)
                 await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'system','session','Joined Tatkal Waiting List')", session_oid, uid)
             active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             if active is None:
-                nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
-                if nxt:
+                nxt = await conn.fetchrow(
+                    """SELECT user_id,(next_retry_at IS NULL OR next_retry_at<=now()) AS ready
+                       FROM dm_mirror_queue WHERE status='waiting'
+                       ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1"""
+                )
+                if nxt and nxt["ready"]:
                     await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", nxt["user_id"])
             own = await conn.fetchrow("SELECT status,joined_at FROM dm_mirror_queue WHERE user_id=$1", uid)
             if own["status"] == "active":
@@ -374,17 +383,17 @@ async def mirror_log(uid, direction, kind, body=None, file_id=None):
         await db.execute("INSERT INTO dm_events(order_id,text) VALUES($1,$2)", oid, f"{direction}: {str(body)[:500]}")
 
 async def mirror_queue_position(uid):
-    row = await db.fetchrow("SELECT status,joined_at,last_activity_at FROM dm_mirror_queue WHERE user_id=$1", uid)
+    row = await db.fetchrow("SELECT status,joined_at,last_activity_at,provider_retry FROM dm_mirror_queue WHERE user_id=$1", uid)
     if not row:
         return None, None
-    if row["status"] == "waiting" and row["last_activity_at"] is not None:
+    if row["status"] == "waiting" and not row["provider_retry"] and row["last_activity_at"] is not None:
         expired = await db.fetchval(
             "SELECT $1::timestamptz <= now()-interval '45 seconds'",
             row["last_activity_at"],
         )
         if expired:
             await db.execute(
-                "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'",
+                "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'",
                 uid,
             )
             return "cancelled", None
@@ -396,52 +405,98 @@ async def mirror_queue_position(uid):
     return "waiting", int(ahead or 0) + 1
 
 
+def _mst_activation_retryable(exc):
+    message = f"{type(exc).__name__}: {exc}".casefold()
+    permanent_markers = (
+        "session_strings", "api_id", "api_hash", "not a telegram bot",
+        "configured mst target", "same telegram account duplicate",
+        "not authorized", "invalid session", "mst_bot must",
+    )
+    return not any(marker in message for marker in permanent_markers)
+
+
+async def _queue_provider_retry(bot, uid, exc):
+    uid = int(uid)
+    retry_count = await db.fetchval(
+        """UPDATE dm_mirror_queue
+           SET status='waiting',activated_at=NULL,last_activity_at=now(),
+               provider_retry=TRUE,retry_count=retry_count+1,
+               next_retry_at=now(),last_error=$2
+           WHERE user_id=$1 AND status='active' RETURNING retry_count""",
+        uid, f"{type(exc).__name__}: {str(exc)[:400]}",
+    )
+    if retry_count is None:
+        return False
+    delay = min(300, 15 * (2 ** min(max(int(retry_count) - 1, 0), 4)))
+    await db.execute(
+        "UPDATE dm_mirror_queue SET next_retry_at=now()+($2::int * interval '1 second') WHERE user_id=$1 AND status='waiting'",
+        uid, delay,
+    )
+    STATE[uid] = {"s": "mst_waiting", "provider_retry": True}
+    log.warning("MST request queued for automatic retry; customer=%s; attempt=%s; retry_in=%ss; error=%s",
+                uid, retry_count, delay, type(exc).__name__)
+    if int(retry_count) == 1:
+        try:
+            await bot.send_message(
+                uid,
+                "⏳ MST provider abhi busy ya slow hai. Aapki request queue mein safe rakhi gayi hai aur automatically retry hogi. Dobara Order Services button dabane ki zaroorat nahi.",
+                reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
+            )
+        except Exception:
+            log.warning("Could not notify customer %s about automatic MST retry", uid)
+    try:
+        status = await mst.userbot_status()
+        quarantine_count = int(status.get("quarantined_mirror_sessions", 0))
+        verified = True
+    except Exception:
+        quarantine_count, verified = 0, False
+        log.exception("MST status unavailable while retrying customer %s", uid)
+    if quarantine_count > 0 or not verified:
+        alerted = await db.fetchval(
+            "UPDATE dm_mirror_queue SET retry_alerted=TRUE WHERE user_id=$1 AND retry_alerted=FALSE RETURNING TRUE",
+            uid,
+        )
+        if alerted:
+            await notify_admins(bot, f"⚠️ MST request {uid} automatic recovery queue mein hai. Quarantined clients: {quarantine_count}. Uncertain client verify hone tak pool mein nahi aayega.")
+    return True
+
+
 async def mirror_queue_start(bot, uid):
     uid = int(uid)
     STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
     try:
-        updates = await mst.mirror_start(str(uid))
+        updates = await mst.mirror_start(str(uid), wait_free=20)
         if uid not in STATE:
             await mst.mirror_close(str(uid))
-            return
+            return True
         STATE[uid]["busy"] = False
         STATE[uid]["last_activity"] = asyncio.get_running_loop().time()
-        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
+        await db.execute(
+            """UPDATE dm_mirror_queue SET last_activity_at=now(),provider_retry=FALSE,
+               retry_count=0,next_retry_at=NULL,last_error=NULL,retry_alerted=FALSE
+               WHERE user_id=$1 AND status='active'""",
+            uid,
+        )
         await bot.send_message(uid, "🍽️ Aapki turn aa gayi. Services menu ready hai.", reply_markup=await menu_keyboard())
         await deliver_mst_mirror(bot, uid, updates)
+        return True
     except Exception as exc:
+        if _mst_activation_retryable(exc) and await _queue_provider_retry(bot, uid, exc):
+            return False
         STATE.pop(uid, None)
-        await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now() WHERE user_id=$1 AND status='active'", uid)
+        await db.execute(
+            "UPDATE dm_mirror_queue SET status='failed',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL,last_error=$2 WHERE user_id=$1 AND status='active'",
+            uid, f"{type(exc).__name__}: {str(exc)[:400]}",
+        )
         await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
         await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
-        # A temporary provider timeout or exhausted pool must not permanently
-        # block every customer. Keep the global lock only when a client was
-        # quarantined (or health cannot be verified), i.e. cleanup is uncertain.
+        log.exception("Permanent MST mirror activation failure for customer %s", uid)
         try:
-            provider_status = await mst.userbot_status()
-            quarantine_count = int(provider_status.get("quarantined_mirror_sessions", 0))
-            status_verified = True
-        except Exception:
-            quarantine_count = 0
-            status_verified = False
-            log.exception("MST provider status unavailable after activation failure")
-        safety_lock = (not status_verified) or quarantine_count > 0
-        log.exception(
-            "MST mirror activation failed for customer %s via configured provider; "
-            "provider=%s; quarantined=%s; status_verified=%s; safety_lock=%s",
-            uid, getattr(mst, "MST_BOT", "unknown"), quarantine_count, status_verified, safety_lock,
-        )
-        try:
-            await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch. Aap baad mein dobara try kar sakte hain.", reply_markup=await menu_keyboard())
+            await bot.send_message(uid, "❌ Order Services setup nahi ho saka. Support team ko notify kar diya gaya hai.", reply_markup=await menu_keyboard())
         except Exception:
             pass
-        await notify_admins(
-            bot,
-            f"⚠️ Customer {uid} ka MST activation fail hua. Provider: @{getattr(mst, 'MST_BOT', 'unknown')}. "
-            f"Error: {type(exc).__name__}: {str(exc)[:450]}. Quarantined clients: {quarantine_count}. "
-            "Provider response verify hone tak payment QR issue nahi hoga."
-        )
-        spawn(mirror_queue_promote(bot))
+        await notify_admins(bot, f"⚠️ Customer {uid} ka MST activation configuration error se fail hua: {type(exc).__name__}: {str(exc)[:450]}.")
+        return True
 
 
 async def mirror_queue_broadcast(bot):
@@ -464,13 +519,18 @@ async def mirror_queue_promote(bot):
             active = await conn.fetchval("SELECT user_id FROM dm_mirror_queue WHERE status='active' LIMIT 1")
             if active is not None:
                 return
-            nxt = await conn.fetchrow("SELECT user_id FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1")
-            if not nxt:
+            nxt = await conn.fetchrow(
+                """SELECT user_id,(next_retry_at IS NULL OR next_retry_at<=now()) AS ready
+                   FROM dm_mirror_queue WHERE status='waiting'
+                   ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1"""
+            )
+            if not nxt or not nxt["ready"]:
                 return
             uid = int(nxt["user_id"])
             await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", uid)
-    await mirror_queue_start(bot, uid)
-    await mirror_queue_broadcast(bot)
+    activated = await mirror_queue_start(bot, uid)
+    if activated:
+        await mirror_queue_broadcast(bot)
 
 
 async def mirror_queue_finish(bot, uid, status="completed"):
@@ -484,7 +544,7 @@ async def mirror_queue_finish(bot, uid, status="completed"):
         await notify_admins(bot, f"⚠️ Customer {uid} ka MST session cleanup confirm nahi hua; sirf wahi provider client quarantine hai. Baaki healthy sessions par queue continue rahegi.")
     await mirror_log(uid, "system", "session", "service session " + (status if cleanup_ok else "failed; cleanup unconfirmed"))
     STATE.pop(uid, None)
-    await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now() WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
+    await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='active'", uid, status if cleanup_ok else "failed")
     await mirror_queue_promote(bot)
     await mirror_queue_broadcast(bot)
     return cleanup_ok
@@ -566,7 +626,7 @@ async def mirror_queue_watchdog(bot):
             # Waiting leases expire 45 seconds after the customer's last activity.
             expired_waiters = await db.fetch(
                 "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() "
-                "WHERE status='waiting' AND last_activity_at <= now()-interval '45 seconds' "
+                "WHERE status='waiting' AND provider_retry=FALSE AND last_activity_at <= now()-interval '45 seconds' "
                 "RETURNING user_id"
             )
             for expired in expired_waiters:
@@ -616,6 +676,7 @@ async def mirror_queue_watchdog(bot):
                     # Always continue with another healthy pooled client when available.
                     await mirror_queue_promote(bot)
                     await mirror_queue_broadcast(bot)
+            await mirror_queue_promote(bot)
         except Exception:
             log.exception("Tatkal queue watchdog failed")
         await asyncio.sleep(3)
@@ -629,7 +690,7 @@ async def menu_action(update, ctx, act):
         if old.get("s") == "mst_mirror":
             await mirror_queue_finish(ctx.bot, uid, "cancelled")
         elif old.get("s") == "mst_waiting":
-            await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
+            await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'", uid)
             STATE.pop(uid, None)
             await mirror_queue_promote(ctx.bot)
         STATE.pop(uid, None)
@@ -641,7 +702,7 @@ async def menu_action(update, ctx, act):
     if old.get("s") == "mst_mirror" and act != "mst_mirror":
         await mirror_queue_finish(ctx.bot, uid, "completed")
     elif old.get("s") == "mst_waiting" and act != "mst_mirror":
-        await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
+        await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'", uid)
         await mirror_queue_promote(ctx.bot)
     STATE.pop(uid, None)
     ADMIN_PENDING.pop(uid, None)
@@ -2626,7 +2687,7 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5, statement_cache_size=0)
     await db.execute(SCHEMA)
-    await db.execute("UPDATE dm_mirror_queue SET status='waiting',activated_at=NULL WHERE status='active'")
+    await db.execute("UPDATE dm_mirror_queue SET status='waiting',activated_at=NULL,provider_retry=TRUE,next_retry_at=now(),last_activity_at=now(),last_error='Service restarted; provider session will be revalidated' WHERE status='active'")
     await tg_ai_control.init(db)
     for owner_id in OWNER_IDS:
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
