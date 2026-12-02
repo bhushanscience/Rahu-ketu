@@ -279,7 +279,7 @@ _pool = None
 _active = {}
 _MIRROR_RECOVERY_TASK = None
 _MIRROR_RECOVERY_LOCK = None
-_MIRROR_RECOVERY_INTERVAL = max(5, int(os.environ.get("MST_MIRROR_RECOVERY_INTERVAL", "5")))
+_MIRROR_RECOVERY_INTERVAL = min(5, max(1, int(os.environ.get("MST_MIRROR_RECOVERY_INTERVAL", "5"))))
 _MIRROR_RECOVERY_MAX_WAIT = max(60, int(os.environ.get("MST_MIRROR_RECOVERY_MAX_WAIT", "300")))
 
 
