@@ -28,11 +28,15 @@ class EngineeringRunError(RuntimeError):
     pass
 
 
-def _run(repo: Path, args, *, timeout=120, check=True):
+def _run(repo: Path, args, *, timeout=120, check=True, safe_test=False):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if safe_test:
+        for key in ("DATABASE_URL", "BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "ADMIN_API_TOKEN", "CUSTOMER_API_SECRET", "OWNER_TELEGRAM_ID", "ADMIN_IDS", "GEMINI_API_KEY", "GROQ_API_KEY", "REFUSELESS_API_KEY", "TELEGRAM_SESSION"):
+            env.pop(key, None)
     result = subprocess.run(
         args, cwd=str(repo), text=True, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, timeout=timeout, check=False,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        env=env,
     )
     if check and result.returncode:
         raise EngineeringRunError(
@@ -180,7 +184,7 @@ async def run_task(repo_path: str, task: str, *, selected_files=None, test_comma
             command = shlex.split(command)
         if not command or not all(isinstance(x, str) for x in command):
             raise EngineeringRunError("Test command must be a non-empty argument list.")
-        test_result = _run(repo, command, timeout=300, check=False)
+        test_result = _run(repo, command, timeout=300, check=False, safe_test=True)
         if test_result.returncode:
             raise EngineeringRunError("Tests failed; candidate changes will be rolled back.\n" + test_result.stdout[-5000:])
 
