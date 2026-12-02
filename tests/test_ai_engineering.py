@@ -20,6 +20,20 @@ class EngineeringConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ai_engineering._json_object("not json")
 
+    def test_protected_patch_paths(self):
+        from swiggy_palace.ai_engineering_runner import validate_patch_paths, EngineeringRunError
+        patch = "diff --git a/app.py b/app.py\\n--- a/app.py\\n+++ b/app.py\\n"
+        self.assertEqual(validate_patch_paths(patch), ["app.py"])
+        protected = "diff --git a/render.yaml b/render.yaml\\n--- a/render.yaml\\n+++ b/render.yaml\\n"
+        with self.assertRaises(EngineeringRunError):
+            validate_patch_paths(protected)
+
+    def test_path_traversal_rejected(self):
+        from swiggy_palace.ai_engineering_runner import validate_patch_paths, EngineeringRunError
+        patch = "diff --git a/../secrets.txt b/../secrets.txt\\n"
+        with self.assertRaises(EngineeringRunError):
+            validate_patch_paths(patch)
+
 
 if __name__ == "__main__":
     unittest.main()
