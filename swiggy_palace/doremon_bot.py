@@ -118,19 +118,18 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 """
 
 MENU = [
-    ["🟢 🛒 New Order", "🔵 📦 My Orders"],
-    ["🔵 🎁 Today's Offer", "🔴 💬 Support"],
-    ["🟢 ⭐ Rate Us", "🟢 💝 Tip"],
-    ["🔵 📞 Contact", "🔵 ℹ️ Help"],
-    ["🍽️ Order Services"],
-    ["🔴 ❌ Cancel"],
+    ["🛒 Place Order", "📦 My Orders"],
+    ["🍽️ Order Services", "🎁 Offers"],
+    ["💬 Support", "⭐ Rate Us"],
+    ["💝 Tip", "📞 Contact"],
+    ["ℹ️ Help", "❌ Cancel"],
 ]
-KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True)
+KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_field_placeholder="Choose an option")
 ACTION = {
-    "🟢 🛒 New Order": "new", "🔵 📦 My Orders": "mine", "🔵 🎁 Today's Offer": "offer",
-    "🔴 💬 Support": "support", "🟢 ⭐ Rate Us": "rate", "🟢 💝 Tip": "tip",
-    "🔵 📞 Contact": "contact", "🔵 ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror",
-    "🔴 ❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
+    "🛒 Place Order": "new", "📦 My Orders": "mine", "🎁 Offers": "offer",
+    "💬 Support": "support", "⭐ Rate Us": "rate", "💝 Tip": "tip",
+    "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror",
+    "❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
     "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
@@ -263,7 +262,7 @@ async def menu_keyboard():
     grouped = {}
     for row in rows:
         grouped.setdefault(int(row["row_no"]), []).append(row["label"])
-    keyboard = [grouped[k] for k in sorted(grouped)] or [["🟢 🛒 New Order", "🔴 ❌ Cancel"]]
+    keyboard = [grouped[k] for k in sorted(grouped)] or [["🛒 Place Order", "📦 My Orders"], ["🍽️ Order Services"]]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
 
 
@@ -298,7 +297,14 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await db.execute("INSERT INTO dm_users(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name", u.id, u.full_name)
     avg, n = await rating()
     welcome = await db.fetchval("SELECT value FROM dm_tgai_texts WHERE key=$1","welcome")
-    welcome = welcome or "👋 *SWIGGY PALACE*\n━━━━━━━━━━━━━━━━\n⭐ {rating:.1f}/5 · {reviews} reviews\n\nNiche se option chuno 👇"
+    welcome = welcome or (
+        "👋 *WELCOME TO SWIGGY PALACE*\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⭐ *{rating:.1f}/5*  ·  {reviews} reviews\n\n"
+        "🛍️ Order, track and manage your requests\n"
+        "💬 Support is available from the menu\n\n"
+        "*Choose what you need below* 👇"
+    )
     try: welcome = welcome.format(rating=avg,reviews=n)
     except Exception: pass
     await update.message.reply_text(welcome, reply_markup=await menu_keyboard(), parse_mode="Markdown")
@@ -2550,8 +2556,26 @@ async def main():
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
     for row_no, row in enumerate(MENU):
         for position, label in enumerate(row):
-            await db.execute("INSERT INTO dm_menu_items(key,label,row_no,position) VALUES($1,$2,$3,$4) ON CONFLICT(key) DO NOTHING", ACTION[label], label, row_no, position)
-    await db.execute("UPDATE dm_menu_items SET label='🍽️ Order Services' WHERE key='mst_mirror'")
+            key = ACTION[label]
+            await db.execute(
+                "INSERT INTO dm_menu_items(key,label,row_no,position) VALUES($1,$2,$3,$4) ON CONFLICT(key) DO NOTHING",
+                key, label, row_no, position,
+            )
+            # Refresh only known legacy defaults; preserve any labels customized by admins.
+            legacy_labels = {
+                "new": "🟢 🛒 New Order", "mine": "🔵 📦 My Orders",
+                "offer": "🔵 🎁 Today's Offer", "support": "🔴 💬 Support",
+                "rate": "🟢 ⭐ Rate Us", "tip": "🟢 💝 Tip",
+                "contact": "🔵 📞 Contact", "help": "🔵 ℹ️ Help",
+                "cancel": "🔴 ❌ Cancel",
+            }
+            legacy = legacy_labels.get(key)
+            if legacy:
+                await db.execute(
+                    "UPDATE dm_menu_items SET label=$2,row_no=$3,position=$4 WHERE key=$1 AND label=$5",
+                    key, label, row_no, position, legacy,
+                )
+    await db.execute("UPDATE dm_menu_items SET label='🍽️ Order Services' WHERE key='mst_mirror' AND label IN ('Order Services','🍽️ Order Services')")
     await db.execute("UPDATE dm_menu_items SET enabled=FALSE WHERE key='hist'")
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
