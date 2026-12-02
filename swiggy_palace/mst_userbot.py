@@ -338,13 +338,21 @@ class MstSession:
         return {"ok": False, "error": "timeout", "text": await self._last_bot_text()}
 
     async def cancel(self):
+        """Ask MST Agent to cancel the pending quotation and verify its home state."""
         try:
             msgs = await self.c.get_messages(MST_BOT, limit=8)
             target = next((m for m in msgs if not m.out and _find_button(m, BTN_CANCEL)), None)
             if target:
                 await self._click(target, BTN_CANCEL)
-        except Exception:
-            pass
+            else:
+                await self.c.send_message(MST_BOT, "/cancel")
+            if not await _wait_for_provider_home(self.c, peer=MST_BOT, timeout=20):
+                raise MstError("MST Agent did not confirm cancellation/reset; provider client quarantined")
+            return True
+        except Exception as exc:
+            active_key = next((k for k, v in _active.items() if v is self), None)
+            _quarantine_mirror_client(self.c, exc, user_key=active_key)
+            return False
 
 
 # ---------------- account pool + public functions ----------------
@@ -475,8 +483,13 @@ async def regenerate_qr(order_key):
 async def cancel_order(order_key):
     s = _active.get(order_key)
     if s:
-        await s.cancel()
-        _release(order_key)
+        confirmed = await s.cancel()
+        if confirmed:
+            _release(order_key)
+        else:
+            if s.timer:
+                s.timer.cancel()
+            _active.pop(order_key, None)
 
 
 # ---------------- login / test ----------------
