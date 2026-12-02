@@ -775,7 +775,7 @@ async def mirror_queue_watchdog(bot):
                     except Exception:
                         pass
                 elif str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
-                    quarantined = bool(getattr(mst, "_MIRROR_QUARANTINED", []))
+                    quarantined = bool(getattr(mst, "mirror_is_quarantined", lambda user_key: False)(uid))
                     if quarantined:
                         log.warning("MST mirror lease disappeared with a quarantined client; rejecting request for customer %s", uid)
                         await _reject_mirror_request(bot, uid, "MST mirror lease disappeared and provider cleanup could not be confirmed")
