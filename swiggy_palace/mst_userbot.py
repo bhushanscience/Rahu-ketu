@@ -696,8 +696,9 @@ async def _mirror_recovery_loop():
                 try:
                     await _recover_one_mirror_client(record)
                     client = record["client"]
-                    if not any(item is client for item in list(_pool._queue)):
-                        _pool.put_nowait(client)
+                    # Quarantined clients are removed from the pool before being recorded.
+                    # Only this recovery worker can return them, so no private Queue internals are needed.
+                    _pool.put_nowait(client)
                     _MIRROR_QUARANTINED.remove(record)
                     log.info(
                         "MST mirror quarantined client recovered and returned to healthy pool; attempts=%s",
