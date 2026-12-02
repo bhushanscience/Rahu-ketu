@@ -7,7 +7,7 @@ These instructions apply to AI coding agents working in this repository. They de
 - Development mode: **automatic** for generating candidate implementation patches.
 - Independent review: **Groq on every change**; malformed or unavailable review fails closed.
 - Deployment: **manual explicit approval only** for each deployment.
-- The `swiggy_palace/ai_engineering.py` module prepares a Gemini plan and patch, then requires Groq approval. It returns a candidate patch only; it does not apply files, commit, push, or deploy. A separately authorized workspace executor must apply approved patches and run tests.
+- The `swiggy_palace/ai_engineering.py` module prepares Gemini plans and candidate patches and requires Groq approval. The local `swiggy_palace/ai_engineering_runner.py` executor applies approved patches on a clean feature branch, runs tests without production credentials, requests a second Groq review, and rolls back on failure. It leaves successful changes uncommitted and unpushed. See `swiggy_palace/AI_ENGINEERING.md`.
 
 ## Provider roles
 
