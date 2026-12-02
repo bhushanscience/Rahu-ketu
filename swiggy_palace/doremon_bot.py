@@ -550,6 +550,26 @@ async def mirror_queue_finish(bot, uid, status="completed"):
     return cleanup_ok
 
 
+async def mirror_retry_after_action_error(bot, uid, exc):
+    uid = int(uid)
+    try:
+        await mst.mirror_close(str(uid))
+    except Exception:
+        log.exception("MST cleanup after interrupted customer action was not confirmed for %s", uid)
+    queued = await _queue_provider_retry(bot, uid, exc)
+    if not queued:
+        return
+    try:
+        await bot.send_message(
+            uid,
+            "⚠️ Provider connection interrupt hui. Safety ke liye last action automatically repeat nahi kiya gaya, taaki duplicate request na bane. Session reconnect ho raha hai; menu wapas aane par current status check karein.",
+            reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
+        )
+    except Exception:
+        log.warning("Could not notify customer %s about interrupted MST action", uid)
+    await mirror_queue_promote(bot)
+
+
 async def mirror_process_customer_action(bot, uid, text, choice):
     """Run provider I/O off the Telegram update handler after instant acknowledgement."""
     st = STATE.get(uid)
@@ -571,18 +591,12 @@ async def mirror_process_customer_action(bot, uid, text, choice):
         st["last_activity"] = asyncio.get_running_loop().time()
         await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
         await deliver_mst_mirror(bot, uid, updates)
-    except Exception:
+    except Exception as exc:
         st = STATE.get(uid)
         if st:
             st["busy"] = False
-        log.exception("Customer services menu action failed")
-        await mirror_queue_finish(bot, uid, "failed")
-        await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
-        await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
-        try:
-            await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
-        except Exception:
-            log.warning("Could not notify customer %s about mirror action failure", uid)
+        log.exception("Customer services menu action failed; action will not be replayed")
+        await mirror_retry_after_action_error(bot, uid, exc)
 
 
 async def mirror_process_media(bot, uid, message, obj, kind):
@@ -605,18 +619,12 @@ async def mirror_process_media(bot, uid, message, obj, kind):
         st["last_activity"] = asyncio.get_running_loop().time()
         await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
         await deliver_mst_mirror(bot, uid, updates)
-    except Exception:
+    except Exception as exc:
         st = STATE.get(uid)
         if st:
             st["busy"] = False
-        log.exception("Customer service media relay failed")
-        await mirror_queue_finish(bot, uid, "failed")
-        await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
-        await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
-        try:
-            await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
-        except Exception:
-            log.warning("Could not notify customer %s about media relay failure", uid)
+        log.exception("Customer service media relay failed; media will not be replayed automatically")
+        await mirror_retry_after_action_error(bot, uid, exc)
 
 
 async def mirror_queue_watchdog(bot):
