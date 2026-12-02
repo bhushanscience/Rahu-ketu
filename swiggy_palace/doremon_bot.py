@@ -2027,8 +2027,7 @@ async def quote_response_watch(bot, oid):
         return
     cancel_confirmed = False
     try:
-        await mst.cancel_order(str(oid))
-        cancel_confirmed = True
+        cancel_confirmed = bool(await mst.cancel_order(str(oid)))
     except Exception as exc:
         log.warning("MST Agent quote cancellation request failed for order %s: %s", oid, type(exc).__name__)
     await db.execute(
