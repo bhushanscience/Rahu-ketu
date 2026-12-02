@@ -67,7 +67,7 @@ VERIFY_TIMEOUT = 330     # payment verify ka max intezaar (MST bot 5 min me auto
 VERIFY_RETRY = 45        # itne sec baad Verify dubara dabao
 HOLD_MAX = 20 * 60       # account itni der se zyada order par atka na rahe
 MST_QUEUE_WAIT_SECONDS = max(60, int(os.environ.get("MST_QUEUE_WAIT_SECONDS", "900")))
-MST_MIRROR_START_WAIT_SECONDS = max(5, int(os.environ.get("MST_MIRROR_START_WAIT_SECONDS", "20")))
+MST_MIRROR_START_WAIT_SECONDS = max(10, int(os.environ.get("MST_MIRROR_START_WAIT_SECONDS", "60")))
 MAX_PARALLEL_ORDER_TARGET = 15
 
 
@@ -745,7 +745,13 @@ async def mirror_start(user_key, wait_free=None):
     try:
         client = await asyncio.wait_for(_pool.get(), wait_seconds)
     except asyncio.TimeoutError as exc:
-        raise MstError("MST account pool busy; mirror request will remain queued for automatic retry") from exc
+        log = logging.getLogger(__name__)
+        log.warning(
+            "MST mirror pool exhausted; configured=%s idle=%s active_mirror=%s active_orders=%s quarantined=%s wait_seconds=%s",
+            len(SESSION_STRINGS), _pool.qsize() if _pool is not None else 0,
+            len(_MIRROR_ACTIVE), len(_active), len(_MIRROR_QUARANTINED), wait_seconds,
+        )
+        raise MstError("MST provider session temporarily unavailable; request must retry") from exc
     session = MstMirrorSession(client)
     _MIRROR_ACTIVE[key] = session
     try:
