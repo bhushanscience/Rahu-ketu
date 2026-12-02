@@ -1,9 +1,9 @@
 """Local automatic development executor for the Gemini/Groq engineering workflow.
 
-Run from a clean, non-production Git branch in a trusted development workspace:
+Run from a clean, non-production Git feature branch:
 python -m swiggy_palace.ai_engineering_runner --repo . --task "Fix ..."
-This tool applies only Groq-approved patches, runs tests, and rolls back on failure.
-It never commits, pushes, or deploys.
+Only Groq-approved patches are applied. Failed tests or review trigger rollback.
+This tool never commits, pushes, or deploys.
 """
 import argparse
 import asyncio
@@ -16,12 +16,10 @@ from . import ai_engineering
 
 MAX_CONTEXT_CHARS = 24000
 SKIP_PARTS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
-PROTECTED_PREFIXES = (
-    ".github/workflows/",
-)
+PROTECTED_PREFIXES = (".github/workflows/",)
 PROTECTED_NAMES = {
-    ".env", ".env.local", ".env.production", "render.yaml", "Dockerfile",
-    "docker-compose.yml", "Procfile",
+    ".env", ".env.local", ".env.production", "render.yaml", "dockerfile",
+    "docker-compose.yml", "docker-compose.yaml", "procfile",
 }
 PROTECTED_SUFFIXES = (".db", ".sqlite", ".session", ".pem", ".key")
 
@@ -38,12 +36,26 @@ def _run(repo: Path, args, *, timeout=120, check=True):
     )
     if check and result.returncode:
         raise EngineeringRunError(
-            f"Command failed ({result.returncode}): {' '.join(args)}\\n{result.stdout[-5000:]}"
+            f"Command failed ({result.returncode}): {' '.join(args)}\n{result.stdout[-5000:]}"
         )
     return result
 
 
-def _apply_patch(repo: Path, patch: str, *, reverse=False):\n    args = ["git", "apply", "--whitespace=nowarn"]\n    if reverse:\n        args.append("-R")\n    args.append("-")\n    result = subprocess.run(args, cwd=str(repo), input=patch, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)\n    if result.returncode:\n        raise EngineeringRunError("Patch rollback/apply failed: " + result.stdout[-3000:])\n    return result\n\n\ndef _repo_root(path: str) -> Path:
+def _apply_patch(repo: Path, patch: str, *, reverse=False):
+    args = ["git", "apply", "--whitespace=nowarn"]
+    if reverse:
+        args.append("-R")
+    args.append("-")
+    result = subprocess.run(
+        args, cwd=str(repo), input=patch, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+    )
+    if result.returncode:
+        raise EngineeringRunError("Patch rollback failed: " + result.stdout[-3000:])
+    return result
+
+
+def _repo_root(path: str) -> Path:
     requested = Path(path).expanduser().resolve()
     if not requested.exists() or not requested.is_dir():
         raise EngineeringRunError("Repository path does not exist or is not a directory.")
@@ -53,7 +65,7 @@ def _apply_patch(repo: Path, patch: str, *, reverse=False):\n    args = ["git", 
 
 def _tracked_files(repo: Path):
     output = _run(repo, ["git", "ls-files", "-z"]).stdout
-    return [p for p in output.split("\\0") if p]
+    return [p for p in output.split("\0") if p]
 
 
 def build_repository_context(repo: Path, selected_files=None) -> str:
@@ -79,7 +91,7 @@ def build_repository_context(repo: Path, selected_files=None) -> str:
         if any(part in SKIP_PARTS for part in parts):
             continue
         low = name.lower()
-        if low in PROTECTED_NAMES or low.startswith(".env") or low.endswith(PROTECTED_SUFFIXES):
+        if PurePosixPath(name).name.lower() in PROTECTED_NAMES or low.startswith(".env") or low.endswith(PROTECTED_SUFFIXES):
             continue
         file_path = (repo / name).resolve()
         if repo not in file_path.parents or not file_path.is_file():
@@ -91,8 +103,7 @@ def build_repository_context(repo: Path, selected_files=None) -> str:
         remaining = MAX_CONTEXT_CHARS - total
         if remaining <= 0:
             break
-        content = content[:remaining]
-        block = f"\\n===== FILE: {name} =====\\n{content}\\n"
+        block = f"\n===== FILE: {name} =====\n{content[:remaining]}\n"
         chunks.append(block)
         total += len(block)
     if not chunks:
@@ -107,12 +118,12 @@ def validate_patch_paths(patch: str):
             continue
         fields = line.split()
         if len(fields) != 4:
-            raise EngineeringRunError("Malformed diff header.")
+            raise EngineeringRunError("Malformed diff header or unsupported path containing spaces.")
         for raw in fields[2:4]:
             value = raw[2:] if raw.startswith(("a/", "b/")) else raw
             path = PurePosixPath(value)
             low = value.lower()
-            if path.is_absolute() or ".." in path.parts:
+            if "\\" in value or path.is_absolute() or ".." in path.parts:
                 raise EngineeringRunError("Patch contains an unsafe path.")
             if path.name.lower() in PROTECTED_NAMES or low.startswith(".env") or any(part.lower().startswith(".env") for part in path.parts) or low.endswith(PROTECTED_SUFFIXES):
                 raise EngineeringRunError(f"Patch is not allowed to change protected file: {value}")
@@ -128,14 +139,13 @@ def validate_patch_paths(patch: str):
 
 def _groq_review_json(raw: str):
     review = ai_engineering._json_object(raw)
-    if review.get("approved") is not True:
-        return False, review
-    findings = review.get("findings", [])
-    required = review.get("required_changes", [])
+    findings = review.get("findings")
+    required = review.get("required_changes")
+    approved = review.get("approved") is True
     if not isinstance(findings, list) or not isinstance(required, list):
         return False, {"approved": False, "findings": ["Malformed Groq review."], "required_changes": []}
-    if findings or required:
-        return False, {"approved": False, "findings": findings, "required_changes": required}
+    if not approved or findings or required:
+        return False, review
     return True, review
 
 
@@ -164,7 +174,6 @@ async def run_task(repo_path: str, task: str, *, selected_files=None, test_comma
     finally:
         patch_file.unlink(missing_ok=True)
 
-    applied = True
     try:
         command = test_command or ["python", "-m", "compileall", "-q", "swiggy_palace"]
         if isinstance(command, str):
@@ -173,19 +182,18 @@ async def run_task(repo_path: str, task: str, *, selected_files=None, test_comma
             raise EngineeringRunError("Test command must be a non-empty argument list.")
         test_result = _run(repo, command, timeout=300, check=False)
         if test_result.returncode:
-            raise EngineeringRunError("Tests failed; candidate changes will be rolled back.\\n" + test_result.stdout[-5000:])
+            raise EngineeringRunError("Tests failed; candidate changes will be rolled back.\n" + test_result.stdout[-5000:])
 
         _run(repo, ["git", "add", "--intent-to-add", "--"] + paths)
         actual_diff = _run(repo, ["git", "diff", "--binary", "--", *paths]).stdout
         if not actual_diff.strip():
             raise EngineeringRunError("No resulting diff was found after applying the patch.")
 
-        # Independent post-test review of the exact applied diff.
         review_prompt = (
-            "TASK:\\n" + ai_engineering._sanitize(task, ai_engineering.MAX_TASK_CHARS)
-            + "\\n\\nREPOSITORY CONTEXT:\\n" + context
-            + "\\n\\nTEST RESULT:\\n" + test_result.stdout[-5000:]
-            + "\\n\\nAPPLIED DIFF:\\n" + ai_engineering._sanitize(actual_diff, ai_engineering.MAX_DIFF_CHARS)
+            "TASK:\n" + ai_engineering._sanitize(task, ai_engineering.MAX_TASK_CHARS)
+            + "\n\nREPOSITORY CONTEXT:\n" + context
+            + "\n\nTEST RESULT:\n" + test_result.stdout[-5000:]
+            + "\n\nAPPLIED DIFF:\n" + ai_engineering._sanitize(actual_diff, ai_engineering.MAX_DIFF_CHARS)
         )
         raw = await ai_engineering._groq_text(review_prompt, ai_engineering.REVIEW_INSTRUCTION)
         approved, review = _groq_review_json(raw)
@@ -206,16 +214,13 @@ async def run_task(repo_path: str, task: str, *, selected_files=None, test_comma
             "deployed": False,
             "deployment_requires_explicit_approval": True,
         }
-    except Exception:
-        if applied:
-            _run(repo, ["git", "apply", "-R", "--whitespace=nowarn", "-"], check=False)
-            # Rollback using the original generated patch from stdin is handled below.
+    except Exception as exc:
+        _run(repo, ["git", "reset", "-q", "--", *paths], check=False)
+        try:
+            _apply_patch(repo, patch, reverse=True)
+        except Exception as rollback_error:
+            raise EngineeringRunError(f"{exc}; automatic rollback also failed: {rollback_error}") from exc
         raise
-
-
-async def _run_task_with_rollback(repo_path, task, *, selected_files=None, test_command=None):
-    """Wrapper kept for CLI use; run_task performs rollback in its exception path."""
-    return await run_task(repo_path, task, selected_files=selected_files, test_command=test_command)
 
 
 def main():
@@ -225,10 +230,11 @@ def main():
     parser.add_argument("--files", nargs="*", help="Optional tracked files to provide as model context")
     parser.add_argument("--test-command", help="Explicit test command; default is Python compileall")
     args = parser.parse_args()
-    result = asyncio.run(_run_task_with_rollback(
+    result = asyncio.run(run_task(
         args.repo, args.task, selected_files=args.files, test_command=args.test_command
     ))
-    print(__import__("json").dumps(result, ensure_ascii=False, indent=2))
+    import json
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
