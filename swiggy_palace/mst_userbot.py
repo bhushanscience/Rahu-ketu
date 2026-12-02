@@ -566,14 +566,31 @@ class MstMirrorSession:
         self.peer = await self.c.get_entity(MST_BOT)
         if not getattr(self.peer, "bot", False):
             raise MstError(f"Configured MST target @{MST_BOT} is not a Telegram bot")
-        await self.c.send_message(self.peer, "/start")
-        updates = await self._collect(timeout=15)
-        if not updates:
-            raise MstError(
-                f"@{MST_BOT} ko /start bheja gaya, lekin 15 seconds mein koi reply nahi aaya. "
-                "Provider offline/unresponsive ho sakta hai."
-            )
-        return updates
+        # Retry startup if the provider is slow or temporarily misses the first
+        # /start. Keep retries bounded to avoid flooding or creating endless sessions.
+        retries = max(1, min(5, int(os.environ.get("MST_START_RETRIES", "3"))))
+        last_error = None
+        for attempt in range(1, retries + 1):
+            try:
+                await self.c.send_message(self.peer, "/start")
+                updates = await self._collect(timeout=15)
+                if updates:
+                    return updates
+                last_error = MstError(
+                    f"@{MST_BOT} ne /start attempt {attempt}/{retries} par reply nahi diya."
+                )
+            except Exception as exc:
+                last_error = exc
+                logging.getLogger(__name__).warning(
+                    "MST provider /start attempt %s/%s failed: %s",
+                    attempt, retries, type(exc).__name__,
+                )
+            if attempt < retries:
+                await asyncio.sleep(min(8, 2 ** attempt))
+        raise MstError(
+            f"@{MST_BOT} ne {retries} bounded /start attempts ke baad bhi reply nahi diya. "
+            "Request retry limit tak bheji gayi; provider unavailable ho sakta hai."
+        ) from last_error
 
     async def send_text(self, text):
         value = str(text or "").strip()
@@ -900,7 +917,13 @@ async def central_set_muted(peer_id, muted):
 async def read_dialog_messages(peer_id, limit=10):
     """Read recent messages using the same pooled MST account session."""
     await init()
-    client = await asyncio.wait_for(_pool.get(), 20)
+    try:
+        client = await asyncio.wait_for(_pool.get(), MST_QUEUE_WAIT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise MstError(
+            "MST account pool abhi busy hai; request queue wait limit tak pending rahi. "
+            "Koi provider action duplicate nahi kiya gaya."
+        ) from exc
     try:
         entity = await _resolve_dialog_entity(client, peer_id)
         messages = await client.get_messages(entity, limit=max(1, min(int(limit), 20)))
