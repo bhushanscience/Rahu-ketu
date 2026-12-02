@@ -482,14 +482,16 @@ async def regenerate_qr(order_key):
 
 async def cancel_order(order_key):
     s = _active.get(order_key)
-    if s:
-        confirmed = await s.cancel()
-        if confirmed:
-            _release(order_key)
-        else:
-            if s.timer:
-                s.timer.cancel()
-            _active.pop(order_key, None)
+    if not s:
+        return False
+    confirmed = await s.cancel()
+    if confirmed:
+        _release(order_key)
+    else:
+        if s.timer:
+            s.timer.cancel()
+        _active.pop(order_key, None)
+    return bool(confirmed)
 
 
 # ---------------- login / test ----------------
