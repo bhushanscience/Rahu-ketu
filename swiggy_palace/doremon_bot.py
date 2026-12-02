@@ -1505,6 +1505,8 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def brand_mst_reply(message):
     """Add Swiggy Palace branding while preserving the provider's original wording and facts."""
     body = str(message or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    # Keep the provider identity private in customer-facing mirrored messages.
+    body = body.replace("Welcome to MST Food Bot", "Welcome to Swiggy Palace")
     if not body:
         return "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━"
     if body.startswith("✨ SWIGGY PALACE UPDATE"):
