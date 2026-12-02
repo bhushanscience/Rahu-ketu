@@ -430,7 +430,7 @@ async def _queue_provider_retry(bot, uid, exc, notify_customer=True):
            SET status='waiting',activated_at=NULL,last_activity_at=now(),
                provider_retry=TRUE,retry_count=retry_count+1,
                next_retry_at=now(),last_error=$2
-           WHERE user_id=$1 AND status='active' RETURNING retry_count""",
+           WHERE user_id=$1 AND status IN ('active','waiting') RETURNING retry_count""",
         uid, f"{type(exc).__name__}: {str(exc)[:400]}",
     )
     if retry_count is None:
@@ -447,7 +447,7 @@ async def _queue_provider_retry(bot, uid, exc, notify_customer=True):
         try:
             await bot.send_message(
                 uid,
-                "⏳ MST provider abhi busy ya slow hai. Aapki request queue mein safe rakhi gayi hai aur automatically retry hogi. Dobara Order Services button dabane ki zaroorat nahi.",
+                "⏳ Your order is being processed. Please wait; we will send the next update in this chat. Please do not submit the same request again.",
                 reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
             )
         except Exception:
@@ -473,7 +473,7 @@ async def mirror_queue_start(bot, uid):
     uid = int(uid)
     STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
     try:
-        updates = await mst.mirror_start(str(uid), wait_free=20)
+        updates = await mst.mirror_start(str(uid))
         if uid not in STATE:
             await mst.mirror_close(str(uid))
             return True
@@ -512,7 +512,7 @@ async def mirror_queue_start(bot, uid):
             await bot.send_message(uid, "❌ Order Services setup nahi ho saka. Support team ko notify kar diya gaya hai.", reply_markup=await menu_keyboard())
         except Exception:
             pass
-        await notify_admins(bot, f"⚠️ Customer {uid} ka MST activation configuration error se fail hua: {type(exc).__name__}: {str(exc)[:450]}.")
+        await notify_admins(bot, f"⚠️ Customer {uid} order activation failed after retry classification: {type(exc).__name__}: {str(exc)[:450]}.")
         return True
 
 
