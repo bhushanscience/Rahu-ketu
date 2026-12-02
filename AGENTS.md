@@ -2,7 +2,14 @@
 
 These instructions apply to AI coding agents working in this repository. They define a Superpowers-inspired engineering process; they do not change the production bot's customer/admin prompts or execute production actions.
 
-## Selected engineering configuration\n\n- Development mode: **automatic** for generating candidate implementation patches.\n- Independent review: **Groq on every change**; malformed or unavailable review fails closed.\n- Deployment: **manual explicit approval only** for each deployment.\n- The `swiggy_palace/ai_engineering.py` module prepares a Gemini plan and patch, then requires Groq approval. It returns a candidate patch only; it does not apply files, commit, push, or deploy. A separately authorized workspace executor must apply approved patches and run tests.\n\n## Provider roles
+## Selected engineering configuration
+
+- Development mode: **automatic** for generating candidate implementation patches.
+- Independent review: **Groq on every change**; malformed or unavailable review fails closed.
+- Deployment: **manual explicit approval only** for each deployment.
+- The `swiggy_palace/ai_engineering.py` module prepares a Gemini plan and patch, then requires Groq approval. It returns a candidate patch only; it does not apply files, commit, push, or deploy. A separately authorized workspace executor must apply approved patches and run tests.
+
+## Provider roles
 
 The repository's existing ZoNer AI runtime already supports Gemini and Groq in `swiggy_palace/zoner_ai.py`. Keep that runtime separate from code-engineering orchestration.
 
