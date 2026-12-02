@@ -194,11 +194,12 @@ class MstSession:
                 ]
                 if quantity_prompt or numeric_buttons:
                     prompt = msg
-                    exact = next(
-                        (b for b in numeric_buttons
-                         if int(re.fullmatch(r"\s*(\d+)", (b.text or "").strip()).group(1)) == quantity),
-                        None,
-                    )
+                    def button_quantity(button):
+                        match = re.match(r"\s*(\d+)", button.text or "")
+                        return int(match.group(1)) if match else None
+
+                    exact = next((b for b in numeric_buttons if button_quantity(b) == quantity), None)
+                    action_base, action_since = await self._base(), _now()
                     if numeric_buttons:
                         if exact is None:
                             choices = ", ".join(b.text for b in numeric_buttons)
@@ -216,7 +217,7 @@ class MstSession:
                     # The next provider state must expose Sync Cart; this confirms
                     # that the selected quantity step was accepted before checkout.
                     return await self._wait(
-                        await self._base(), _now(), button=BTN_SYNC, timeout=STEP_TIMEOUT
+                        action_base, action_since, button=BTN_SYNC, timeout=STEP_TIMEOUT
                     )
             await asyncio.sleep(1.2)
 
