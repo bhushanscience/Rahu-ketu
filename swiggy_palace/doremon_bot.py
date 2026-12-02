@@ -483,8 +483,8 @@ def _mst_cleanup_unconfirmed(exc):
     ))
 
 
-async def _reject_mirror_request(bot, uid, reason):
-    """Reject only the affected Order Services request when its provider session is uncertain."""
+async def _requeue_mirror_request(bot, uid, reason):
+    """Keep the same customer/order waiting while the affected MST client recovers."""
     uid = int(uid)
     detail = str(reason or "MST session cleanup could not be confirmed")[:400]
     order_id = None
@@ -498,37 +498,36 @@ async def _reject_mirror_request(bot, uid, reason):
                 order_id = int(row["order_id"])
             await conn.execute(
                 """UPDATE dm_mirror_queue
-                   SET status='failed',ended_at=now(),provider_retry=FALSE,
-                       next_retry_at=NULL,last_error=$2
-                   WHERE user_id=$1 AND status IN ('active','waiting')""",
+                   SET status='waiting',ended_at=NULL,provider_retry=TRUE,
+                       next_retry_at=NULL,last_activity_at=now(),last_error=$2
+                   WHERE user_id=$1 AND status IN ('active','waiting','failed')""",
                 uid, detail,
             )
             if order_id is not None:
-                changed = await conn.fetchval(
+                await conn.execute(
                     """UPDATE dm_orders
-                       SET status='rejected',note='Due to technical glitch',done_at=now()
-                       WHERE id=$1 AND status NOT IN ('rejected','completed')
-                       RETURNING id""",
+                       SET status='session',note='Waiting for MST provider recovery',done_at=NULL
+                       WHERE id=$1 AND status='rejected'
+                         AND note='Due to technical glitch'""",
                     order_id,
                 )
-                if changed:
-                    await conn.execute(
-                        "INSERT INTO dm_events(order_id,text) VALUES($1,$2)",
-                        order_id, "Rejected: MST session cleanup unconfirmed; " + detail[:300],
-                    )
-    STATE.pop(uid, None)
-    log.warning("MST request rejected after unconfirmed session cleanup; customer=%s order=%s", uid, order_id)
+                await conn.execute(
+                    "INSERT INTO dm_events(order_id,text) VALUES($1,$2)",
+                    order_id, "Kept in queue: MST provider session recovery pending; " + detail[:260],
+                )
+    STATE[uid] = {"s": "mst_waiting", "busy": False}
+    log.warning("MST request retained in waiting queue during provider recovery; customer=%s order=%s", uid, order_id)
     try:
         await bot.send_message(
             uid,
-            "❌ Order Services request reject kar di gayi hai. Provider session safely close confirm nahi hua. Aap dobara request kar sakte hain ya Support se contact karein.",
+            "⏳ Provider session recover ho raha hai. Aapki request queue mein safe hai; dobara request bhejne ki zaroorat nahi. Session ready hote hi aapki baari process hogi.",
             reply_markup=await menu_keyboard(),
         )
     except Exception:
-        log.warning("Could not notify customer %s about rejected MST cleanup", uid)
+        log.warning("Could not notify customer %s about MST recovery queue", uid)
     await notify_admins(
         bot,
-        f"⚠️ Customer {uid} ka Order Services request cleanup confirmation na milne par reject kar diya. Affected MST client quarantine mein rahega; healthy clients ki queue continue rahegi. Order: {order_id or 'N/A'}.",
+        f"⚠️ Customer {uid} ki Order Services request queue mein preserve hai. MST client recovery pending; customer reject/isolate nahi kiya gaya. Order: {order_id or 'N/A'}.",
     )
     return order_id
 
@@ -553,8 +552,7 @@ async def mirror_queue_start(bot, uid):
         await deliver_mst_mirror(bot, uid, updates)
         return True
     except Exception as exc:
-        # A cleanup failure is terminal for this request: reject it immediately.
-        # The uncertain provider client remains quarantined inside mst_userbot.
+        # Preserve the customer/order in the waiting queue while the client recovers.
         cleanup_error = None
         try:
             await mst.mirror_close(str(uid))
@@ -562,10 +560,10 @@ async def mirror_queue_start(bot, uid):
             cleanup_error = close_exc
             log.exception("MST startup cleanup after activation error was not confirmed for %s", uid)
         if cleanup_error is not None or _mst_cleanup_unconfirmed(exc):
-            await _reject_mirror_request(bot, uid, cleanup_error or exc)
+            await _requeue_mirror_request(bot, uid, cleanup_error or exc)
             await mirror_queue_promote(bot)
             await mirror_queue_broadcast(bot)
-            return True
+            return False
         if _mst_activation_retryable(exc):
             if await _queue_provider_retry(bot, uid, exc):
                 return False
@@ -600,7 +598,9 @@ async def mirror_queue_broadcast(bot):
 
 
 async def mirror_queue_promote(bot):
-    # Global safety-lock gating removed; quarantined clients are excluded from the pool.
+    # Do not claim a queue slot while every provider client is in recovery.
+    if not getattr(mst, "mirror_pool_available", lambda: True)():
+        return
     async with db.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
@@ -617,8 +617,7 @@ async def mirror_queue_promote(bot):
             uid = int(nxt["user_id"])
             await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", uid)
     activated = await mirror_queue_start(bot, uid)
-    if activated:
-        await mirror_queue_broadcast(bot)
+    await mirror_queue_broadcast(bot)
 
 
 async def mirror_queue_finish(bot, uid, status="completed"):
@@ -635,7 +634,14 @@ async def mirror_queue_finish(bot, uid, status="completed"):
         STATE.pop(uid, None)
         await db.execute("UPDATE dm_mirror_queue SET status=$2,ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='active'", uid, status)
     else:
-        await _reject_mirror_request(bot, uid, "Provider session cleanup unconfirmed")
+        # Customer action is already finished/cancelled; only the provider client
+        # stays in recovery. Do not reopen a completed/cancelled customer request.
+        STATE.pop(uid, None)
+        await db.execute(
+            "UPDATE dm_mirror_queue SET status=$2,ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='active'",
+            uid, status,
+        )
+        await notify_admins(bot, f"⚠️ MST client cleanup verify nahi hua; customer {uid} ka action finish ho chuka hai. Provider client recovery mein hai; customer request reject nahi ki gayi.")
     await mirror_queue_promote(bot)
     await mirror_queue_broadcast(bot)
     return cleanup_ok
@@ -647,12 +653,12 @@ async def mirror_retry_after_action_error(bot, uid, exc):
         await mst.mirror_close(str(uid))
     except Exception as cleanup_exc:
         log.exception("MST cleanup after interrupted customer action was not confirmed for %s", uid)
-        await _reject_mirror_request(bot, uid, cleanup_exc)
+        await _requeue_mirror_request(bot, uid, cleanup_exc)
         await mirror_queue_promote(bot)
         await mirror_queue_broadcast(bot)
         return
     if _mst_cleanup_unconfirmed(exc):
-        await _reject_mirror_request(bot, uid, exc)
+        await _requeue_mirror_request(bot, uid, exc)
         await mirror_queue_promote(bot)
         await mirror_queue_broadcast(bot)
         return
@@ -731,6 +737,36 @@ async def mirror_queue_watchdog(bot):
     alerted = set()
     while True:
         try:
+            # Restore only rows rejected by the previous cleanup-failure bug.
+            await db.execute(
+                """UPDATE dm_mirror_queue q
+                   SET status='waiting',ended_at=NULL,provider_retry=TRUE,
+                       next_retry_at=NULL,last_activity_at=now()
+                   WHERE q.status='failed'
+                     AND q.last_error ILIKE '%cleanup%'
+                     AND q.order_id IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM dm_events e
+                         WHERE e.order_id=q.order_id
+                           AND e.text LIKE 'Rejected: MST session cleanup unconfirmed%'
+                     )"""
+            )
+            await db.execute(
+                """UPDATE dm_orders o
+                   SET status='session',note='Waiting for MST provider recovery',done_at=NULL
+                   WHERE o.status='rejected' AND o.note='Due to technical glitch'
+                     AND EXISTS (
+                         SELECT 1 FROM dm_mirror_queue q
+                         WHERE q.order_id=o.id AND q.status='waiting'
+                           AND q.provider_retry=TRUE
+                     )
+                     AND EXISTS (
+                         SELECT 1 FROM dm_events e
+                         WHERE e.order_id=o.id
+                           AND e.text LIKE 'Rejected: MST session cleanup unconfirmed%'
+                     )"""
+            )
+            # Recovery-waiting rows are exempt from the normal idle waiter timeout.
             # Waiting leases expire 45 seconds after the customer's last activity.
             expired_waiters = await db.fetch(
                 "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() "
@@ -777,8 +813,8 @@ async def mirror_queue_watchdog(bot):
                 elif str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
                     quarantined = bool(getattr(mst, "mirror_is_quarantined", lambda user_key: False)(uid))
                     if quarantined:
-                        log.warning("MST mirror lease disappeared with a quarantined client; rejecting request for customer %s", uid)
-                        await _reject_mirror_request(bot, uid, "MST mirror lease disappeared and provider cleanup could not be confirmed")
+                        log.warning("MST mirror lease disappeared with a recovering provider client; retaining customer %s in queue", uid)
+                        await _requeue_mirror_request(bot, uid, "MST mirror lease disappeared and provider cleanup could not be confirmed")
                     else:
                         log.warning("MST mirror lease disappeared for customer %s; scheduling bounded provider retry", uid)
                         await _queue_provider_retry(bot, uid, RuntimeError("MST mirror lease disappeared; provider state is being recovered"))
