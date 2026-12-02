@@ -168,7 +168,7 @@ async def run_engineering_cycle(
         if not isinstance(findings, list) or not isinstance(required, list):
             raise ValueError("Invalid review lists")
         review = {
-            "approved": approved,
+            "approved": approved and not findings and not required,
             "findings": [str(item)[:700] for item in findings[:20]],
             "required_changes": [str(item)[:700] for item in required[:20]],
         }
