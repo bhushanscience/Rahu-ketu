@@ -43,7 +43,7 @@ def _run(repo: Path, args, *, timeout=120, check=True):
     return result
 
 
-def _repo_root(path: str) -> Path:
+def _apply_patch(repo: Path, patch: str, *, reverse=False):\n    args = ["git", "apply", "--whitespace=nowarn"]\n    if reverse:\n        args.append("-R")\n    args.append("-")\n    result = subprocess.run(args, cwd=str(repo), input=patch, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)\n    if result.returncode:\n        raise EngineeringRunError("Patch rollback/apply failed: " + result.stdout[-3000:])\n    return result\n\n\ndef _repo_root(path: str) -> Path:
     requested = Path(path).expanduser().resolve()
     if not requested.exists() or not requested.is_dir():
         raise EngineeringRunError("Repository path does not exist or is not a directory.")
@@ -114,7 +114,7 @@ def validate_patch_paths(patch: str):
             low = value.lower()
             if path.is_absolute() or ".." in path.parts:
                 raise EngineeringRunError("Patch contains an unsafe path.")
-            if low in PROTECTED_NAMES or low.startswith(".env") or low.endswith(PROTECTED_SUFFIXES):
+            if path.name.lower() in PROTECTED_NAMES or low.startswith(".env") or any(part.lower().startswith(".env") for part in path.parts) or low.endswith(PROTECTED_SUFFIXES):
                 raise EngineeringRunError(f"Patch is not allowed to change protected file: {value}")
             if any(low.startswith(prefix) for prefix in PROTECTED_PREFIXES):
                 raise EngineeringRunError(f"Patch is not allowed to change CI/deployment workflow: {value}")
