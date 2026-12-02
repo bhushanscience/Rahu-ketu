@@ -632,13 +632,14 @@ class MstMirrorSession:
             return await self._collect(timeout=10)
 
 
-def _quarantine_mirror_client(client, reason):
+def _quarantine_mirror_client(client, reason, user_key=None):
     """Keep an uncertain client out of circulation until recovery verifies provider state."""
     if any(item.get("client") is client for item in _MIRROR_QUARANTINED):
         return
     _MIRROR_QUARANTINED.append({
         "client": client,
         "reason": str(reason)[:240],
+        "user_key": str(user_key) if user_key is not None else None,
         "attempts": 0,
         "next_attempt": time.monotonic() + _MIRROR_RECOVERY_INTERVAL,
     })
@@ -663,6 +664,12 @@ async def _wait_for_provider_home(client, peer=None, timeout=20):
             return True
         await asyncio.sleep(1)
     return False
+
+
+def mirror_is_quarantined(user_key):
+    """Return whether this specific customer's mirror lease is quarantined."""
+    key = str(user_key)
+    return any(str(item.get("user_key")) == key for item in _MIRROR_QUARANTINED)
 
 
 async def _recover_one_mirror_client(record):
@@ -766,7 +773,7 @@ async def mirror_start(user_key, wait_free=None):
                 raise MstError("Provider home menu was not confirmed after partial-session cleanup")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
-            _quarantine_mirror_client(client, cleanup_exc)
+            _quarantine_mirror_client(client, cleanup_exc, user_key=key)
             raise MstError(
                 f"MST @{MST_BOT} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
                 f"cleanup also failed: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:240]}. "
@@ -826,7 +833,7 @@ async def mirror_close(user_key):
                     raise MstError("Provider home menu was not confirmed after session cleanup")
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)
-                _quarantine_mirror_client(session.c, exc)
+                _quarantine_mirror_client(session.c, exc, user_key=key)
                 raise MstError("Provider session cleanup unconfirmed; client quarantined and will be retried by recovery worker") from exc
             _MIRROR_ACTIVE.pop(key, None)
             if _pool is not None:
