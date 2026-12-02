@@ -188,7 +188,10 @@ async def run_task(repo_path: str, task: str, *, selected_files=None, test_comma
         if test_result.returncode:
             raise EngineeringRunError("Tests failed; candidate changes will be rolled back.\n" + test_result.stdout[-5000:])
 
-        _run(repo, ["git", "add", "--intent-to-add", "--"] + paths)
+        tracked = set(_tracked_files(repo))
+        new_paths = [p for p in paths if p not in tracked and (repo / p).is_file()]
+        if new_paths:
+            _run(repo, ["git", "add", "--intent-to-add", "--"] + new_paths)
         actual_diff = _run(repo, ["git", "diff", "--binary", "--", *paths]).stdout
         if not actual_diff.strip():
             raise EngineeringRunError("No resulting diff was found after applying the patch.")
