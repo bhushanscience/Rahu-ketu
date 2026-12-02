@@ -67,6 +67,7 @@ VERIFY_TIMEOUT = 330     # payment verify ka max intezaar (MST bot 5 min me auto
 VERIFY_RETRY = 45        # itne sec baad Verify dubara dabao
 HOLD_MAX = 20 * 60       # account itni der se zyada order par atka na rahe
 MST_QUEUE_WAIT_SECONDS = max(60, int(os.environ.get("MST_QUEUE_WAIT_SECONDS", "900")))
+MST_MIRROR_START_WAIT_SECONDS = max(5, int(os.environ.get("MST_MIRROR_START_WAIT_SECONDS", "20")))
 MAX_PARALLEL_ORDER_TARGET = 15
 
 
@@ -652,6 +653,18 @@ def _provider_home_visible(messages):
     return False
 
 
+async def _wait_for_provider_home(client, peer=None, timeout=20):
+    """Verify the provider's actual latest home menu, independent of update fingerprints."""
+    target = peer or MST_BOT
+    deadline = time.monotonic() + max(3, int(timeout))
+    while time.monotonic() < deadline:
+        messages = await client.get_messages(target, limit=12)
+        if _provider_home_visible(messages):
+            return True
+        await asyncio.sleep(1)
+    return False
+
+
 async def _recover_one_mirror_client(record):
     client = record["client"]
     if not client.is_connected():
@@ -668,15 +681,8 @@ async def _recover_one_mirror_client(record):
         # This client is exclusively leased to the failed mirror session.
         # /cancel is a bounded reset attempt, not an order/payment action.
         await client.send_message(peer, "/cancel")
-        deadline = time.monotonic() + 12
-        while time.monotonic() < deadline:
-            await asyncio.sleep(1.5)
-            messages = await client.get_messages(peer, limit=12)
-            if _provider_home_visible(messages):
-                break
-
-    if not _provider_home_visible(messages):
-        raise MstError("Provider main menu was not confirmed after recovery reset")
+        if not await _wait_for_provider_home(client, peer=peer, timeout=20):
+            raise MstError("Provider main menu was not confirmed after recovery reset")
     return True
 
 
@@ -730,15 +736,16 @@ async def _idle_close(user_key):
         logging.getLogger(__name__).exception("MST mirror idle cleanup failed; session remains quarantined")
 
 
-async def mirror_start(user_key):
+async def mirror_start(user_key, wait_free=None):
     await init()
     key = str(user_key)
     if key in _MIRROR_ACTIVE:
         await mirror_close(key)
+    wait_seconds = MST_MIRROR_START_WAIT_SECONDS if wait_free is None else max(1, int(wait_free))
     try:
-        client = await asyncio.wait_for(_pool.get(), MST_QUEUE_WAIT_SECONDS)
+        client = await asyncio.wait_for(_pool.get(), wait_seconds)
     except asyncio.TimeoutError as exc:
-        raise MstError("All support sessions are busy; please retry shortly") from exc
+        raise MstError("MST account pool busy; mirror request will remain queued for automatic retry") from exc
     session = MstMirrorSession(client)
     _MIRROR_ACTIVE[key] = session
     try:
@@ -748,10 +755,9 @@ async def mirror_start(user_key):
     except Exception as start_exc:
         _MIRROR_ACTIVE.pop(key, None)
         try:
-            await client.send_message(MST_BOT, "/cancel")
-            cleanup = await session._collect(timeout=6)
-            if not session._cleanup_confirmed(cleanup):
-                raise MstError("Provider did not confirm partial-session cleanup")
+            await client.send_message(session.peer or MST_BOT, "/cancel")
+            if not await _wait_for_provider_home(client, peer=session.peer, timeout=20):
+                raise MstError("Provider home menu was not confirmed after partial-session cleanup")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
             _quarantine_mirror_client(client, cleanup_exc)
@@ -809,10 +815,9 @@ async def mirror_close(user_key):
             if session.timer:
                 session.timer.cancel()
             try:
-                await session.c.send_message(MST_BOT, "/cancel")
-                cleanup_updates = await session._collect(timeout=6)
-                if not session._cleanup_confirmed(cleanup_updates):
-                    raise MstError("Provider did not confirm session cleanup")
+                await session.c.send_message(session.peer or MST_BOT, "/cancel")
+                if not await _wait_for_provider_home(session.c, peer=session.peer, timeout=20):
+                    raise MstError("Provider home menu was not confirmed after session cleanup")
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)
                 _quarantine_mirror_client(session.c, exc)
@@ -975,6 +980,7 @@ async def userbot_status():
         "active_order_keys": [str(key) for key in list(_active.keys())[:15]],
         "parallel_order_capacity": min(MAX_PARALLEL_ORDER_TARGET, len(SESSION_STRINGS)),
         "queue_wait_seconds": MST_QUEUE_WAIT_SECONDS,
+        "mirror_start_wait_seconds": MST_MIRROR_START_WAIT_SECONDS,
     }
 
 
