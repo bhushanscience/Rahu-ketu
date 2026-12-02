@@ -279,7 +279,7 @@ _pool = None
 _active = {}
 _MIRROR_RECOVERY_TASK = None
 _MIRROR_RECOVERY_LOCK = None
-_MIRROR_RECOVERY_INTERVAL = max(30, int(os.environ.get("MST_MIRROR_RECOVERY_INTERVAL", "60")))
+_MIRROR_RECOVERY_INTERVAL = max(5, int(os.environ.get("MST_MIRROR_RECOVERY_INTERVAL", "5")))
 _MIRROR_RECOVERY_MAX_WAIT = max(60, int(os.environ.get("MST_MIRROR_RECOVERY_MAX_WAIT", "300")))
 
 
@@ -672,6 +672,11 @@ def mirror_is_quarantined(user_key):
     return any(str(item.get("user_key")) == key for item in _MIRROR_QUARANTINED)
 
 
+def mirror_pool_available():
+    """Whether a verified provider client is currently available for queue promotion."""
+    return _pool is not None and not _pool.empty()
+
+
 async def _recover_one_mirror_client(record):
     client = record["client"]
     if not client.is_connected():
@@ -688,7 +693,7 @@ async def _recover_one_mirror_client(record):
         # This client is exclusively leased to the failed mirror session.
         # /cancel is a bounded reset attempt, not an order/payment action.
         await client.send_message(peer, "/cancel")
-        if not await _wait_for_provider_home(client, peer=peer, timeout=20):
+        if not await _wait_for_provider_home(client, peer=peer, timeout=4):
             raise MstError("Provider main menu was not confirmed after recovery reset")
     return True
 
@@ -719,7 +724,7 @@ async def _mirror_recovery_loop():
                     )
                 except Exception as exc:
                     record["attempts"] = int(record.get("attempts", 0)) + 1
-                    delay = min(_MIRROR_RECOVERY_MAX_WAIT, _MIRROR_RECOVERY_INTERVAL * (2 ** min(record["attempts"], 4)))
+                    delay = _MIRROR_RECOVERY_INTERVAL
                     record["next_attempt"] = time.monotonic() + delay
                     record["reason"] = str(exc)[:240]
                     log.warning(
