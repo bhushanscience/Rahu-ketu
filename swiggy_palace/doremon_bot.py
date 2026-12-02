@@ -490,6 +490,75 @@ async def mirror_queue_finish(bot, uid, status="completed"):
     return cleanup_ok
 
 
+async def mirror_process_customer_action(bot, uid, text, choice):
+    """Run provider I/O off the Telegram update handler after instant acknowledgement."""
+    st = STATE.get(uid)
+    try:
+        await mirror_log(uid, "customer", "button" if choice else "text", text)
+        if choice and choice.get("url") and str(choice["url"]).startswith(("https://", "http://")):
+            if st:
+                st["busy"] = False
+            await bot.send_message(uid, "🔗 " + str(choice["url"]), disable_web_page_preview=True)
+            return
+        if choice:
+            updates = await mst.mirror_click(str(uid), choice["message_id"], choice["row"], choice["col"])
+        else:
+            updates = await mst.mirror_send(str(uid), text)
+        st = STATE.get(uid)
+        if not st or st.get("s") != "mst_mirror":
+            return
+        st["busy"] = False
+        st["last_activity"] = asyncio.get_running_loop().time()
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
+        await deliver_mst_mirror(bot, uid, updates)
+    except Exception:
+        st = STATE.get(uid)
+        if st:
+            st["busy"] = False
+        log.exception("Customer services menu action failed")
+        await mirror_queue_finish(bot, uid, "failed")
+        await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+        await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
+        try:
+            await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
+        except Exception:
+            log.warning("Could not notify customer %s about mirror action failure", uid)
+
+
+async def mirror_process_media(bot, uid, message, obj, kind):
+    """Download and relay customer media in a background task."""
+    st = STATE.get(uid)
+    try:
+        file = await obj.get_file()
+        data = bytes(await file.download_as_bytearray())
+        filename = getattr(obj, "file_name", None) or (
+            "customer-video.mp4" if kind == "video" else
+            "customer-audio.bin" if kind == "audio" else
+            "customer-upload.jpg" if kind == "photo" else "customer-file.bin"
+        )
+        await mirror_log(uid, "customer", kind, message.caption or f"[{kind} upload]", obj.file_id)
+        updates = await mst.mirror_send_media(str(uid), data, message.caption or "", filename)
+        st = STATE.get(uid)
+        if not st or st.get("s") != "mst_mirror":
+            return
+        st["busy"] = False
+        st["last_activity"] = asyncio.get_running_loop().time()
+        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
+        await deliver_mst_mirror(bot, uid, updates)
+    except Exception:
+        st = STATE.get(uid)
+        if st:
+            st["busy"] = False
+        log.exception("Customer service media relay failed")
+        await mirror_queue_finish(bot, uid, "failed")
+        await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
+        await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
+        try:
+            await bot.send_message(uid, "❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
+        except Exception:
+            log.warning("Could not notify customer %s about media relay failure", uid)
+
+
 async def mirror_queue_watchdog(bot):
     alerted = set()
     while True:
@@ -1204,27 +1273,10 @@ async def user_input(update, ctx, uid, t):
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
         choice = st.get("mirror_map", {}).get(t)
-        await mirror_log(uid, "customer", "button" if choice else "text", t)
         st["busy"] = True
-        try:
-            if choice and choice.get("url") and str(choice["url"]).startswith(("https://", "http://")):
-                st["busy"] = False
-                return await m.reply_text("🔗 " + str(choice["url"]), disable_web_page_preview=True)
-            if choice:
-                updates = await mst.mirror_click(str(uid), choice["message_id"], choice["row"], choice["col"])
-            else:
-                updates = await mst.mirror_send(str(uid), t)
-            st["busy"] = False
-            st["last_activity"] = asyncio.get_running_loop().time()
-            await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
-            return await deliver_mst_mirror(ctx.bot, uid, updates)
-        except Exception:
-            st["busy"] = False
-            log.exception("Customer services menu action failed")
-            await mirror_queue_finish(ctx.bot, uid, "failed")
-            await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
-            await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
-            return await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
+        await m.reply_text("⚡ Request mil gayi. Provider se response aa raha hai; update isi chat mein turant bhej diya jayega.")
+        spawn(mirror_process_customer_action(ctx.bot, uid, t, choice))
+        return
     if s == "cart":
         u = link(t, "swig.gy", "/gc/")
         if not u:
@@ -1445,25 +1497,11 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     obj = m.document or m.video or m.audio
     if not obj:
         return
+    kind = "video" if m.video else "audio" if m.audio else "document"
     st["busy"] = True
-    try:
-        file = await obj.get_file()
-        data = bytes(await file.download_as_bytearray())
-        filename = getattr(obj, "file_name", None) or ("customer-video.mp4" if m.video else "customer-audio.bin" if m.audio else "customer-file.bin")
-        kind = "video" if m.video else "audio" if m.audio else "document"
-        await mirror_log(uid, "customer", kind, m.caption or f"[{kind} upload]", obj.file_id)
-        updates = await mst.mirror_send_media(str(uid), data, m.caption or "", filename)
-        st["busy"] = False
-        st["last_activity"] = asyncio.get_running_loop().time()
-        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
-        return await deliver_mst_mirror(ctx.bot, uid, updates)
-    except Exception:
-        st["busy"] = False
-        log.exception("Customer service media relay failed")
-        await mirror_queue_finish(ctx.bot, uid, "failed")
-        await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
-        await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
-        return await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
+    await m.reply_text("⚡ File mil gayi. Upload aur provider processing background mein chal rahi hai; response isi chat mein aayega.")
+    spawn(mirror_process_media(ctx.bot, uid, m, obj, kind))
+
 
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
@@ -1476,30 +1514,16 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         st = STATE[uid]
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
+        obj = m.photo[-1]
         st["busy"] = True
-        try:
-            file = await m.photo[-1].get_file()
-            data = bytes(await file.download_as_bytearray())
-            await mirror_log(uid, "customer", "photo", m.caption or "[customer photo]", m.photo[-1].file_id)
-            updates = await mst.mirror_send_media(str(uid), data, m.caption or "", "customer-upload.jpg")
-            st["busy"] = False
-            st["last_activity"] = asyncio.get_running_loop().time()
-            await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
-            await deliver_mst_mirror(ctx.bot, uid, updates)
-        except Exception:
-            st["busy"] = False
-            log.exception("Customer services menu photo relay failed")
-            await mirror_queue_finish(ctx.bot, uid, "failed")
-            await db.execute("UPDATE dm_orders SET status='rejected',note='Due to technical glitch' WHERE id=(SELECT order_id FROM dm_mirror_queue WHERE user_id=$1)", uid)
-            await db.execute("INSERT INTO dm_events(order_id,text) SELECT order_id,'Rejected: Due to technical glitch' FROM dm_mirror_queue WHERE user_id=$1 AND order_id IS NOT NULL", uid)
-            await m.reply_text("❌ Order Services request reject ho gayi. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
+        await m.reply_text("⚡ Photo mil gayi. Provider ko background mein bhej raha hoon; response isi chat mein aayega.")
+        spawn(mirror_process_media(ctx.bot, uid, m, obj, "photo"))
     elif not await is_admin(uid):
         expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND (payment_stage='orphaned' OR (payment_qr_requested_at IS NOT NULL AND (payment_deadline_at IS NULL OR payment_deadline_at < now()))) ORDER BY id DESC LIMIT 1", uid)
         if expired:
             proof_id = await db.fetchval("INSERT INTO dm_late_payment_proofs(order_id,user_id,file_id) VALUES($1,$2,$3) RETURNING id", expired["id"], uid, m.photo[-1].file_id)
             await notify_admins(ctx.bot, "Late payment proof submitted for Order #{} | Proof #{}. Verify payment manually.".format(expired["id"], proof_id), Mk([[Btn("Verify proof", callback_data="a:latepay:{}:verify".format(proof_id)), Btn("Reject proof", callback_data="a:latepay:{}:reject".format(proof_id))]]))
             await m.reply_text("Order #{}: late payment proof admin ko bhej diya hai. Dobara payment mat karein.".format(expired["id"]))
-
 
 
 def brand_mst_reply(message):
