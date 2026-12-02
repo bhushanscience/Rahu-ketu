@@ -411,11 +411,19 @@ def _mst_activation_retryable(exc):
         "session_strings", "api_id", "api_hash", "not a telegram bot",
         "configured mst target", "same telegram account duplicate",
         "not authorized", "invalid session", "mst_bot must",
+        "authkeyduplicated", "userisblocked", "chatwriteforbidden",
+        "peeridinvalid", "username not occupied",
     )
-    return not any(marker in message for marker in permanent_markers)
+    if any(marker in message for marker in permanent_markers):
+        return False
+    if isinstance(exc, mst.MstError):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    return type(exc).__name__ in {"NetworkError", "TimedOut", "RetryAfter", "FloodWaitError"}
 
 
-async def _queue_provider_retry(bot, uid, exc):
+async def _queue_provider_retry(bot, uid, exc, notify_customer=True):
     uid = int(uid)
     retry_count = await db.fetchval(
         """UPDATE dm_mirror_queue
@@ -435,7 +443,7 @@ async def _queue_provider_retry(bot, uid, exc):
     STATE[uid] = {"s": "mst_waiting", "provider_retry": True}
     log.warning("MST request queued for automatic retry; customer=%s; attempt=%s; retry_in=%ss; error=%s",
                 uid, retry_count, delay, type(exc).__name__)
-    if int(retry_count) == 1:
+    if notify_customer and int(retry_count) == 1:
         try:
             await bot.send_message(
                 uid,
@@ -565,7 +573,7 @@ async def mirror_retry_after_action_error(bot, uid, exc):
         await mst.mirror_close(str(uid))
     except Exception:
         log.exception("MST cleanup after interrupted customer action was not confirmed for %s", uid)
-    queued = await _queue_provider_retry(bot, uid, exc)
+    queued = await _queue_provider_retry(bot, uid, exc, notify_customer=False)
     if not queued:
         return
     try:
