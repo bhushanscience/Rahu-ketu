@@ -47,9 +47,9 @@ Approve only if no material issue remains. Do not propose deployment.
 """
 
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)(api[_-]?key|token|password|secret)\\s*[:=]\\s*['\"]?[^\\s,'\"]+"),
-    re.compile(r"(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(r"(?i)(\\d{5,}:[A-Za-z0-9_-]{20,})"),
+    re.compile(r"(?i)(api[_-]?key|token|password|secret)\s*[:=]\s*['\"]?[^\s,'\"]+"),
+    re.compile(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"(?i)(\d{5,}:[A-Za-z0-9_-]{20,})"),
 )
 
 
@@ -130,15 +130,15 @@ async def run_engineering_cycle(
         raise zoner_ai.ZonerAIError("Groq API key is required for mandatory review")
 
     planning_prompt = (
-        "TASK:\\n" + task + "\\n\\nREPOSITORY CONTEXT:\\n" + context
+        "TASK:\n" + task + "\n\nREPOSITORY CONTEXT:\n" + context
     )
     plan = await _gemini_text(planning_prompt, PLANNER_INSTRUCTION)
 
     patch_prompt = (
-        "TASK:\\n" + task
-        + "\\n\\nAPPROVED PLAN:\\n" + _sanitize(plan, 9000)
-        + "\\n\\nREPOSITORY CONTEXT:\\n" + context
-        + ("\\n\\nEXISTING DIFF TO REVIEW/EXTEND:\\n" + existing_diff if existing_diff else "")
+        "TASK:\n" + task
+        + "\n\nAPPROVED PLAN:\n" + _sanitize(plan, 9000)
+        + "\n\nREPOSITORY CONTEXT:\n" + context
+        + ("\n\nEXISTING DIFF TO REVIEW/EXTEND:\n" + existing_diff if existing_diff else "")
     )
     patch = (await _gemini_text(patch_prompt, PATCH_INSTRUCTION)).strip()
     if patch == "INSUFFICIENT_CONTEXT" or not patch.startswith("diff --git "):
@@ -154,10 +154,10 @@ async def run_engineering_cycle(
         raise ValueError("Generated patch exceeds the configured size limit")
 
     review_prompt = (
-        "TASK:\\n" + task
-        + "\\n\\nPLAN:\\n" + _sanitize(plan, 9000)
-        + "\\n\\nREPOSITORY CONTEXT:\\n" + context
-        + "\\n\\nPATCH:\\n" + patch
+        "TASK:\n" + task
+        + "\n\nPLAN:\n" + _sanitize(plan, 9000)
+        + "\n\nREPOSITORY CONTEXT:\n" + context
+        + "\n\nPATCH:\n" + patch
     )
     raw_review = await _groq_text(review_prompt, REVIEW_INSTRUCTION)
     try:
