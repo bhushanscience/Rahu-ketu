@@ -1969,7 +1969,7 @@ async def run_accept(bot, oid):
         ON CONFLICT(order_id) DO UPDATE SET status='running',
         attempts=dm_mst_tasks.attempts+1, last_error=NULL, started_at=now(), updated_at=now()""", oid)
     try:
-        info = await mst.quote_order(str(oid), o["cart_link"], o["addr_link"])
+        info = await mst.quote_order(str(oid), o["cart_link"], o["addr_link"], quantity=int(o["qty"] or 1))
         raw_amount = str(info.get("amount") or "").replace(",", "").strip()
         if not raw_amount:
             raise mst.MstError("MST quotation did not contain a clear payable amount")
