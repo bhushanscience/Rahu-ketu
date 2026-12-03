@@ -1,6 +1,24 @@
 import asyncio
 
+import pytest
+
 from swiggy_palace import mst_userbot as mst
+
+ 
+@pytest.fixture(autouse=True)
+def isolate_mst_pool_state():
+    previous = (mst._pool, dict(mst._active), dict(mst._MIRROR_ACTIVE), list(mst._MIRROR_QUARANTINED))
+    mst._pool = None
+    mst._active.clear()
+    mst._MIRROR_ACTIVE.clear()
+    mst._MIRROR_QUARANTINED.clear()
+    yield
+    mst._pool, active, mirror_active, quarantined = previous
+    mst._active.clear()
+    mst._active.update(active)
+    mst._MIRROR_ACTIVE.clear()
+    mst._MIRROR_ACTIVE.update(mirror_active)
+    mst._MIRROR_QUARANTINED[:] = quarantined
 
 
 def test_pool_is_not_configured_when_no_sessions_initialized():
