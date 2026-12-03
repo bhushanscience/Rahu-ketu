@@ -142,6 +142,7 @@ def main_menu(uid: int) -> InlineKeyboardMarkup:
     rows = [
         [B("🛒 Shop Now", "u:shop", P)],
         [B("🍽️ Swiggy Order", "d:menu", S)],
+        [B("🌑 Central System", "d:admin", D)] if is_admin(uid) else [B("🆘 Support", "u:support", P)],
         [B("📦 My Orders", "u:orders", P), B("💳 Add Funds", "u:addfunds", S)],
         [B("🎁 Referral", "u:ref", S), B("👤 Profile", "u:profile", P)],
         [B("🆘 Support", "u:support", P), B("ℹ️ Help", "u:help", P)],
@@ -920,8 +921,7 @@ async def w_adm_add(update, context, extra):
     t = (update.message.text or "").strip()
     if not t.isdigit():
         return await update.message.reply_text("❌ Send a numeric user ID.", reply_markup=BACK_ADMIN)
-    await pool.execute("INSERT INTO admins(user_id) VALUES($1) ON CONFLICT DO NOTHING", int(t))
-    ADMINS.add(int(t))
+    await doremon.sync_admin(int(t), True, update.effective_user.id)
     await update.message.reply_text("✅ Admin added.", reply_markup=BACK_ADMIN)
 
 
@@ -929,8 +929,7 @@ async def w_adm_rm(update, context, extra):
     t = (update.message.text or "").strip()
     if not t.isdigit():
         return await update.message.reply_text("❌ Send a numeric user ID.", reply_markup=BACK_ADMIN)
-    await pool.execute("DELETE FROM admins WHERE user_id=$1", int(t))
-    ADMINS.discard(int(t))
+    await doremon.sync_admin(int(t), False, update.effective_user.id)
     await update.message.reply_text("✅ Admin removed.", reply_markup=BACK_ADMIN)
 
 
@@ -990,7 +989,7 @@ async def post_init(app: Application):
     ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
     await app.bot.set_my_commands([BotCommand("start", "Main menu"), BotCommand("swiggy", "Swiggy order menu"),
                                    BotCommand("admin", "Admin panel"), BotCommand("cancel", "Cancel current action")])
-    await doremon.initialize_shared(app, OWNER_ID)
+    await doremon.initialize_shared(app, OWNER_ID, ADMINS)
     log.info("Unified Rahu Ketu bot ready.")
 
 
