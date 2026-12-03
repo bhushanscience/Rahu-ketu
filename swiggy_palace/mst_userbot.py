@@ -534,8 +534,9 @@ _MIRROR_IDLE_SECONDS = 60
 
 
 class MstMirrorSession:
-    def __init__(self, client):
+    def __init__(self, client, target_bot=None):
         self.c = client
+        self.target_bot = (target_bot or MST_BOT).strip().lstrip('@')
         self.peer = None
         self.seen = {}
         self.lock = asyncio.Lock()
@@ -749,7 +750,7 @@ def _provider_home_visible(messages):
 
 async def _wait_for_provider_home(client, peer=None, timeout=20):
     """Verify the provider's actual latest home menu, independent of update fingerprints."""
-    target = peer or self.target_bot
+    target = peer or MST_BOT
     deadline = time.monotonic() + max(3, int(timeout))
     while time.monotonic() < deadline:
         messages = await client.get_messages(target, limit=12)
@@ -777,9 +778,9 @@ async def _recover_one_mirror_client(record):
     if not await client.is_user_authorized():
         raise MstError("Quarantined Telegram session is no longer authorized")
 
-    peer = await client.get_entity(self.target_bot)
+    peer = await client.get_entity(MST_BOT)
     if not getattr(peer, "bot", False):
-        raise MstError(f"Configured MST target @{self.target_bot} is not a Telegram bot")
+        raise MstError(f"Configured MST target @{MST_BOT} is not a Telegram bot")
 
     messages = await client.get_messages(peer, limit=12)
     if _provider_home_visible(messages):
@@ -871,14 +872,14 @@ async def mirror_start(user_key, wait_free=None):
     except Exception as start_exc:
         _MIRROR_ACTIVE.pop(key, None)
         try:
-            await client.send_message(session.peer or self.target_bot, "/cancel")
+            await client.send_message(session.peer or session.target_bot, "/cancel")
             if not await _wait_for_provider_home(client, peer=session.peer, timeout=20):
                 raise MstError("Provider home menu was not confirmed after partial-session cleanup")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
             _quarantine_mirror_client(client, cleanup_exc, user_key=key, reset_sent=True)
             raise MstError(
-                f"MST @{self.target_bot} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
+                f"MST @{session.target_bot} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
                 f"cleanup also failed: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:240]}. "
                 "Client quarantined for safety."
             ) from cleanup_exc
@@ -931,7 +932,7 @@ async def mirror_close(user_key):
             if session.timer:
                 session.timer.cancel()
             try:
-                await session.c.send_message(session.peer or self.target_bot, "/cancel")
+                await session.c.send_message(session.peer or session.target_bot, "/cancel")
                 if not await _wait_for_provider_home(session.c, peer=session.peer, timeout=20):
                     raise MstError("Provider home menu was not confirmed after session cleanup")
             except Exception as exc:
@@ -1087,7 +1088,7 @@ async def userbot_status():
     """Safe runtime capacity snapshot for the MST AI Manager; never exposes session data."""
     await init()
     return {
-        "provider_bot": "@" + self.target_bot,
+        "provider_bot": "@" + MST_BOT,
         "configured_sessions": len(SESSION_STRINGS),
         "idle_sessions": _pool.qsize() if _pool is not None else 0,
         "active_orders": len(_active),
