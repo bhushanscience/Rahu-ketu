@@ -183,14 +183,16 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🛒 Place Order", "📦 My Orders"],
-    ["🍽️ Order Services", "🎁 Offers"],
-    ["💬 Support", "⭐ Rate Us"],
-    ["💝 Tip", "📞 Contact"],
-    ["ℹ️ Help", "❌ Cancel"],
+    ["🍽️ Order Services", "🛍️ Instamart Order"],
+    ["🎁 Offers", "💬 Support"],
+    ["⭐ Rate Us", "💝 Tip"],
+    ["📞 Contact", "ℹ️ Help"],
+    ["❌ Cancel"],
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_field_placeholder="Choose an option")
 ACTION = {
     "🛒 Place Order": "new", "📦 My Orders": "mine", "🎁 Offers": "offer",
+    "🛍️ Instamart Order": "instamart",
     "💬 Support": "support", "⭐ Rate Us": "rate", "💝 Tip": "tip",
     "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror",
     "❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
@@ -974,6 +976,12 @@ async def menu_action(update, ctx, act):
         return await m.reply_text(
             waiting_copy.format(position=position),
             reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
+        )
+    if act == "instamart":
+        return await m.reply_text(
+            "🛍️ *Instamart Order*\\n\\nInstamart service is being configured. Please try again later.",
+            reply_markup=await menu_keyboard(),
+            parse_mode="Markdown",
         )
     if act == "mine":
         rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND interaction_type=$2 AND status=ANY($3) ORDER BY id DESC LIMIT 15", uid, "food_order", ["new","processing","awaiting_payment","active","completed","rejected","cancelled"])
