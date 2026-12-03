@@ -8,6 +8,7 @@ Audit date: 2026-12-03
 ## Runtime invariants
 
 - One Telegram Bot API token and one python-telegram-bot `Application`.
+- Legacy embedded/standalone Telegram poller entrypoints are disabled; only root `bot.py` may poll.
 - Root `bot.py` owns the only polling loop.
 - A PostgreSQL advisory lock prevents a second unified process using the same database from starting polling.
 - Doremon is an importable feature module. Its former standalone Application, webhook listener and polling entrypoint have been removed.
@@ -58,7 +59,7 @@ Audit date: 2026-12-03
 - Refund requests are recorded and reviewed by admins; approval does not automatically transfer money.
 - Auto-delivery skips customers with open support tickets.
 - MST: healthy sessions are isolated from quarantined sessions; no customer waitlist is created if no provider sessions were configured.
-- AI: Gemini/Groq/Refuseless failover with circuit breaker; AI cannot mark payments verified or perform privileged actions without the existing admin confirmation workflow.
+- AI: Gemini/Groq/Refuseless failover with circuit breaker; normal private customer messages reach ZoNer AI without `/ai`; AI cannot mark payments verified or perform privileged actions without the existing admin confirmation workflow.
 - Admins: Shop and Doremon admin allowlists are synchronized.
 - Optional dashboard: read-only, bearer-token protected, disabled by default, and hosted in the same process without a second Telegram poller.
 
@@ -66,7 +67,7 @@ Audit date: 2026-12-03
 
 - Unified runtime compile/import checks: Python 3.11 and 3.12.
 - Swiggy Palace CI: PostgreSQL-backed schema and feature tests.
-- Latest completed run at this audit point: 15 tests passed; schema idempotence, dashboard auth, AI failover/circuit breaker, MST pool readiness and shutdown are covered.
+- Latest completed run: 17 tests passed on Python 3.11 and 3.12; compile, unified import, schema idempotence, dashboard auth, AI failover/circuit breaker, MST pool readiness and shutdown are covered.
 - These are code/schema tests, not live Telegram, live MST-provider, payment, or production-host tests.
 
 ## Remaining release gates
