@@ -1835,7 +1835,14 @@ async def deliver_mst_mirror(bot, uid, updates):
 # ---------------- callbacks ----------------
 async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    try:
+        await q.answer()
+    except BadRequest as exc:
+        message = str(exc).lower()
+        if "query is too old" in message or "query id is invalid" in message:
+            log.info("Ignoring expired Doremon callback for user %s", q.from_user.id)
+            return
+        raise
     p = q.data.split(":")
     if p[0] == "d":
         p = p[1:]
