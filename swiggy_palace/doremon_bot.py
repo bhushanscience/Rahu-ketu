@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 from aiohttp import web
-from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Mk, ReplyKeyboardMarkup, Update, WebAppInfo
+from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Mk, ReplyKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -320,10 +320,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try: welcome = welcome.format(rating=avg,reviews=n)
     except Exception: pass
     await update.message.reply_text(welcome, reply_markup=await menu_keyboard(), parse_mode="Markdown")
-    await update.message.reply_text(
-        "🍔 Swiggy ko Telegram ke andar kholne ke liye neeche tap karein:",
-        reply_markup=Mk([[Btn("🍔 Swiggy kholo", web_app=WebAppInfo(url="https://www.swiggy.com"))]]),
-    )
+
 
 
 
