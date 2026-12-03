@@ -896,6 +896,13 @@ async def menu_action(update, ctx, act):
         STATE.pop(uid, None)
         ADMIN_PENDING.pop(uid, None)
         return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=await menu_keyboard())
+    if act == "instamart":
+        old_state = STATE.get(uid, {})
+        if old_state.get("s") == "mst_mirror": await mirror_queue_finish(ctx.bot, uid, "completed")
+        elif old_state.get("s") == "mst_waiting":
+            await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
+        STATE.pop(uid, None)
+        return await instamart_start(ctx.bot, uid)
     old = STATE.get(uid, {})
     if old.get("s") == "mst_mirror" and act == "mst_mirror":
         return await m.reply_text("🍽️ Aapka Order Services session already active hai.")
@@ -1505,6 +1512,16 @@ async def user_input(update, ctx, uid, t):
         await notify_admins(ctx.bot, f"🎫 Support #{tid} | Customer {uid}:\n{t}", Mk([[Btn("↩️ Open Chat", callback_data=f"p:ticket:{tid}"), Btn("🔒 Close", callback_data=f"a:tcl:{tid}")]]))
         await m.reply_text(await setting("copy_ticket_received", "✅ Aapka message support team ko mil gaya hai. Reply isi chat mein aayega."))
         await support_ai_reply(ctx.bot, tid, uid, t)
+        return
+    if s == "instamart_mirror":
+        if t == "⬅️ Main Menu":
+            await instamart.mirror_close(str(uid)); STATE.pop(uid, None)
+            return await m.reply_text("Main menu open hai.", reply_markup=await menu_keyboard())
+        if st.get("busy"): return await m.reply_text("⏳ Instamart request process ho rahi hai.")
+        choice = st.get("mirror_map", {}).get(t)
+        st["busy"] = True
+        await m.reply_text("⚡ Instamart request bhej di hai; response yahin aayega.")
+        spawn(instamart_process_action(ctx.bot, uid, t, choice))
         return
     if s == "mst_mirror" and not st.get("busy"):
         await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
