@@ -431,49 +431,8 @@ def _mst_activation_retryable(exc):
 
 
 async def _queue_provider_retry(bot, uid, exc, notify_customer=True):
-    uid = int(uid)
-    retry_count = await db.fetchval(
-        """UPDATE dm_mirror_queue
-           SET status='waiting',activated_at=NULL,last_activity_at=now(),
-               provider_retry=TRUE,retry_count=retry_count+1,
-               next_retry_at=now(),last_error=$2
-           WHERE user_id=$1 AND status IN ('active','waiting') RETURNING retry_count""",
-        uid, f"{type(exc).__name__}: {str(exc)[:400]}",
-    )
-    if retry_count is None:
-        return False
-    delay = min(300, 15 * (2 ** min(max(int(retry_count) - 1, 0), 4)))
-    await db.execute(
-        "UPDATE dm_mirror_queue SET next_retry_at=now()+($2::int * interval '1 second') WHERE user_id=$1 AND status='waiting'",
-        uid, delay,
-    )
-    STATE[uid] = {"s": "mst_waiting", "provider_retry": True}
-    log.warning("MST request queued for automatic retry; customer=%s; attempt=%s; retry_in=%ss; error=%s",
-                uid, retry_count, delay, type(exc).__name__)
-    if notify_customer and int(retry_count) == 1:
-        try:
-            await bot.send_message(
-                uid,
-                "⏳ Your order is being processed. Please wait; we will send the next update in this chat. Please do not submit the same request again.",
-                reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
-            )
-        except Exception:
-            log.warning("Could not notify customer %s about automatic MST retry", uid)
-    try:
-        status = await mst.userbot_status()
-        quarantine_count = int(status.get("quarantined_mirror_sessions", 0))
-        verified = True
-    except Exception:
-        quarantine_count, verified = 0, False
-        log.exception("MST status unavailable while retrying customer %s", uid)
-    if quarantine_count > 0 or not verified:
-        alerted = await db.fetchval(
-            "UPDATE dm_mirror_queue SET retry_alerted=TRUE WHERE user_id=$1 AND retry_alerted=FALSE RETURNING TRUE",
-            uid,
-        )
-        if alerted:
-            await notify_admins(bot, f"⚠️ MST request {uid} automatic recovery queue mein hai. Quarantined clients: {quarantine_count}. Uncertain client verify hone tak pool mein nahi aayega.")
-    return True
+    """Legacy entry point: never queue a customer for provider recovery."""
+    return await _requeue_mirror_request(bot, uid, exc)
 
 
 def _mst_cleanup_unconfirmed(exc):
@@ -545,21 +504,17 @@ async def mirror_queue_start(bot, uid):
         await deliver_mst_mirror(bot, uid, updates)
         return True
     except Exception as exc:
-        # Preserve the customer/order in the waiting queue while the client recovers.
+        # Do not retain a customer while an MST client is reset or quarantined.
         cleanup_error = None
         try:
             await mst.mirror_close(str(uid))
         except Exception as close_exc:
             cleanup_error = close_exc
-            log.exception("MST startup cleanup after activation error was not confirmed for %s", uid)
-        if cleanup_error is not None or _mst_cleanup_unconfirmed(exc):
-            await _requeue_mirror_request(bot, uid, cleanup_error or exc)
-            await mirror_queue_promote(bot)
-            await mirror_queue_broadcast(bot)
-            return False
-        if _mst_activation_retryable(exc):
-            if await _queue_provider_retry(bot, uid, exc):
-                return False
+            log.exception("MST startup cleanup failed; client will remain isolated for admin action")
+        await _requeue_mirror_request(bot, uid, cleanup_error or exc)
+        await mirror_queue_promote(bot)
+        await mirror_queue_broadcast(bot)
+        return False
         if uid not in STATE:
             return False
         STATE.pop(uid, None)
@@ -591,9 +546,6 @@ async def mirror_queue_broadcast(bot):
 
 
 async def mirror_queue_promote(bot):
-    # Do not claim a queue slot while every provider client is in recovery.
-    if not getattr(mst, "mirror_pool_available", lambda: True)():
-        return
     async with db.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
@@ -601,11 +553,11 @@ async def mirror_queue_promote(bot):
             if active is not None:
                 return
             nxt = await conn.fetchrow(
-                """SELECT user_id,(next_retry_at IS NULL OR next_retry_at<=now()) AS ready
-                   FROM dm_mirror_queue WHERE status='waiting'
+                """SELECT user_id FROM dm_mirror_queue WHERE status='waiting'
+                   AND provider_retry=FALSE
                    ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1"""
             )
-            if not nxt or not nxt["ready"]:
+            if not nxt:
                 return
             uid = int(nxt["user_id"])
             await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", uid)
@@ -655,18 +607,9 @@ async def mirror_retry_after_action_error(bot, uid, exc):
         await mirror_queue_promote(bot)
         await mirror_queue_broadcast(bot)
         return
-    queued = await _queue_provider_retry(bot, uid, exc, notify_customer=False)
-    if not queued:
-        return
-    try:
-        await bot.send_message(
-            uid,
-            "⚠️ Provider connection interrupt hui. Safety ke liye last action automatically repeat nahi kiya gaya, taaki duplicate request na bane. Session reconnect ho raha hai; menu wapas aane par current status check karein.",
-            reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
-        )
-    except Exception:
-        log.warning("Could not notify customer %s about interrupted MST action", uid)
+    await _requeue_mirror_request(bot, uid, exc)
     await mirror_queue_promote(bot)
+    await mirror_queue_broadcast(bot)
 
 
 async def mirror_process_customer_action(bot, uid, text, choice):
@@ -776,13 +719,8 @@ async def mirror_queue_watchdog(bot):
                     except Exception:
                         pass
                 elif str(uid) not in getattr(mst, "_MIRROR_ACTIVE", {}) and str(uid) not in getattr(mst, "_MIRROR_CLOSING", set()):
-                    quarantined = bool(getattr(mst, "mirror_is_quarantined", lambda user_key: False)(uid))
-                    if quarantined:
-                        log.warning("MST mirror lease disappeared with a recovering provider client; retaining customer %s in queue", uid)
-                        await _requeue_mirror_request(bot, uid, "MST mirror lease disappeared and provider cleanup could not be confirmed")
-                    else:
-                        log.warning("MST mirror lease disappeared for customer %s; scheduling bounded provider retry", uid)
-                        await _queue_provider_retry(bot, uid, RuntimeError("MST mirror lease disappeared; provider state is being recovered"))
+                    log.warning("MST mirror lease disappeared for customer %s; releasing customer slot", uid)
+                    await _requeue_mirror_request(bot, uid, "MST mirror lease disappeared; client isolated")
                     await mirror_queue_promote(bot)
                     await mirror_queue_broadcast(bot)
             await mirror_queue_promote(bot)
