@@ -336,7 +336,7 @@ async def mirror_queue_join(uid, name):
             # has not reached its next polling tick yet.
             if row and row["status"] == "waiting":
                 stale = await conn.fetchval(
-                    "SELECT provider_retry=FALSE AND last_activity_at <= now()-interval '45 seconds' FROM dm_mirror_queue WHERE user_id=$1",
+                    "SELECT last_activity_at <= now()-interval '45 seconds' FROM dm_mirror_queue WHERE user_id=$1",
                     uid,
                 )
                 if stale:
@@ -393,7 +393,7 @@ async def mirror_queue_position(uid):
     row = await db.fetchrow("SELECT status,joined_at,last_activity_at,provider_retry FROM dm_mirror_queue WHERE user_id=$1", uid)
     if not row:
         return None, None
-    if row["status"] == "waiting" and not row["provider_retry"] and row["last_activity_at"] is not None:
+    if row["status"] == "waiting" and row["last_activity_at"] is not None:
         expired = await db.fetchval(
             "SELECT $1::timestamptz <= now()-interval '45 seconds'",
             row["last_activity_at"],
@@ -554,7 +554,6 @@ async def mirror_queue_promote(bot):
                 return
             nxt = await conn.fetchrow(
                 """SELECT user_id FROM dm_mirror_queue WHERE status='waiting'
-                   AND provider_retry=FALSE
                    ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1"""
             )
             if not nxt:
@@ -678,7 +677,7 @@ async def mirror_queue_watchdog(bot):
             # Waiting leases expire 45 seconds after the customer's last activity.
             expired_waiters = await db.fetch(
                 "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() "
-                "WHERE status='waiting' AND provider_retry=FALSE AND last_activity_at <= now()-interval '45 seconds' "
+                "WHERE status='waiting' AND last_activity_at <= now()-interval '45 seconds' "
                 "RETURNING user_id"
             )
             for expired in expired_waiters:
@@ -2775,7 +2774,7 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5, statement_cache_size=0)
     await db.execute(SCHEMA)
-    await db.execute("UPDATE dm_mirror_queue SET status='waiting',activated_at=NULL,provider_retry=TRUE,next_retry_at=now(),last_activity_at=now(),last_error='Service restarted; provider session will be revalidated' WHERE status='active'")
+    await db.execute("UPDATE dm_mirror_queue SET status='failed',ended_at=now(),activated_at=NULL,provider_retry=FALSE,next_retry_at=NULL,last_error='Service restarted; previous active slot released' WHERE status='active'")
     await tg_ai_control.init(db)
     for owner_id in OWNER_IDS:
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
