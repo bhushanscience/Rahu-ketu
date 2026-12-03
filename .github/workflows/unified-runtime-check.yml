@@ -1,0 +1,40 @@
+name: Unified runtime checks
+
+on:
+  push:
+    branches: [unified-master]
+    paths:
+      - "bot.py"
+      - "requirements.txt"
+      - "swiggy_palace/**"
+      - ".github/workflows/unified-runtime-check.yml"
+  pull_request:
+    branches: [unified-master]
+
+jobs:
+  compile-and-import:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Compile unified bot and feature modules
+        run: python -m compileall -q bot.py swiggy_palace
+      - name: Import-check the unified runtime
+        env:
+          BOT_TOKEN: "123456:TEST_TOKEN"
+          DATABASE_URL: "postgresql://test:test@127.0.0.1:5432/test"
+          OWNER_ID: "1"
+          API_ID: "1"
+          API_HASH: "test"
+          SESSION_STRINGS: ""
+        run: |
+          python -c "import bot; from swiggy_palace import doremon_bot, mst_userbot, zoner_ai, tg_ai_control_adapter; print('UNIFIED_IMPORT_OK')"
