@@ -372,6 +372,10 @@ async def refresh(q, oid):
 # ---------------- customer: start + menu ----------------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
+    if not await is_admin(u.id):
+        blocked, reason = await is_customer_blocked(u.id)
+        if blocked:
+            return await update.effective_message.reply_text("Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"))
     previous = STATE.get(u.id, {}).get("s")
     if previous == "mst_mirror":
         await mirror_queue_finish(ctx.bot, u.id, "cancelled")
@@ -1961,6 +1965,10 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if p[0] == "d":
         p = p[1:]
     if p and p[0] == "menu":
+        if not await is_admin(q.from_user.id):
+            blocked, reason = await is_customer_blocked(q.from_user.id)
+            if blocked:
+                return await q.message.reply_text("Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"))
         return await q.message.reply_text("🍽️ SWIGGY PALACE\nApna option chunein:", reply_markup=await menu_keyboard())
     if p and p[0] == "admin":
         if not await is_admin(q.from_user.id):
@@ -3011,7 +3019,7 @@ async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(actor) or len(ctx.args) < 2 or not ctx.args[0].isdigit():
         return await update.effective_message.reply_text("Admin format: /block USER_ID reason")
     target = int(ctx.args[0])
-    if target in OWNER_IDS:
+    if target in OWNER_IDS or await is_admin(target):
         return await update.effective_message.reply_text("Owner/admin account ko block nahi kar sakte.")
     reason = " ".join(ctx.args[1:]).strip()[:500]
     await db.execute("INSERT INTO dm_users(id) VALUES($1) ON CONFLICT(id) DO NOTHING", target)
@@ -3022,10 +3030,13 @@ async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
            WHERE id=$1 RETURNING restriction_count,blocked_until""",
         target, reason,
     )
-    await ctx.bot.send_message(
-        target,
-        f"Your account is temporarily restricted. Reason: {reason}. Restriction ends at {row['blocked_until'].isoformat()}.",
-    )
+    try:
+        await ctx.bot.send_message(
+            target,
+            f"Your account is temporarily restricted. Reason: {reason}. Restriction ends at {row['blocked_until'].isoformat()}.",
+        )
+    except Exception:
+        pass
     return await update.effective_message.reply_text(
         f"User {target} restricted for escalation level {row['restriction_count']}; ends {row['blocked_until']}."
     )
@@ -3051,6 +3062,10 @@ async def cmd_unblock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_cancelorder(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    if user and not await is_admin(user.id):
+        blocked, reason = await is_customer_blocked(user.id)
+        if blocked:
+            return await update.effective_message.reply_text("Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"))
     if not user or len(ctx.args) < 2 or not ctx.args[0].isdigit():
         return await update.effective_message.reply_text("Format: /cancelorder ORDER_ID reason")
     order_id = int(ctx.args[0])
@@ -3075,6 +3090,10 @@ async def cmd_cancelorder(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_tip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    if user and not await is_admin(user.id):
+        blocked, reason = await is_customer_blocked(user.id)
+        if blocked:
+            return await update.effective_message.reply_text("Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"))
     if not user or len(ctx.args) != 2 or not all(x.isdigit() for x in ctx.args):
         return await update.effective_message.reply_text("Format: /tip ORDER_ID AMOUNT")
     order_id, amount = map(int, ctx.args)
@@ -3100,6 +3119,10 @@ async def cmd_tip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_rate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    if user and not await is_admin(user.id):
+        blocked, reason = await is_customer_blocked(user.id)
+        if blocked:
+            return await update.effective_message.reply_text("Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"))
     if not user or len(ctx.args) < 2 or not ctx.args[0].isdigit() or not ctx.args[1].isdigit():
         return await update.effective_message.reply_text("Format: /rate ORDER_ID 1-5 [feedback]")
     order_id, stars = int(ctx.args[0]), int(ctx.args[1])
@@ -3124,6 +3147,10 @@ async def cmd_rate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_refund(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    if user and not await is_admin(user.id):
+        blocked, reason = await is_customer_blocked(user.id)
+        if blocked:
+            return await update.effective_message.reply_text("Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"))
     if not user or len(ctx.args) < 2 or not ctx.args[0].isdigit():
         return await update.effective_message.reply_text("Format: /refund ORDER_ID reason")
     order_id = int(ctx.args[0])
