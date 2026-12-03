@@ -66,6 +66,10 @@ CUSTOMER_AI_LAST = {}  # user_id -> monotonic timestamp for customer AI rate lim
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dm_users(id BIGINT PRIMARY KEY, name TEXT, joined TIMESTAMPTZ DEFAULT now());
+ALTER TABLE dm_users ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dm_users ADD COLUMN IF NOT EXISTS blocked_until TIMESTAMPTZ;
+ALTER TABLE dm_users ADD COLUMN IF NOT EXISTS block_reason TEXT;
+ALTER TABLE dm_users ADD COLUMN IF NOT EXISTS restriction_count INT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS dm_orders(
  id SERIAL PRIMARY KEY, user_id BIGINT, cart_link TEXT, addr_link TEXT, qty INT DEFAULT 1,
  priority INT DEFAULT 0, status TEXT DEFAULT 'new', price FLOAT8, charge FLOAT8 DEFAULT 0,
@@ -128,6 +132,30 @@ ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS public_stage TEXT NOT NULL 
 CREATE TABLE IF NOT EXISTS dm_order_interactions(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, user_id BIGINT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('customer','provider','system','admin')), kind TEXT NOT NULL DEFAULT 'text', body TEXT, file_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS dm_order_interactions_order_idx ON dm_order_interactions(order_id,created_at);
 CREATE TABLE IF NOT EXISTS dm_order_rider_history(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, rider_number TEXT, tracking_url TEXT, verified BOOLEAN NOT NULL DEFAULT FALSE, updated_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_cancel_requests(
+    id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL, reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','approved_for_manual_review','rejected')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), reviewed_by BIGINT, reviewed_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS dm_cancel_one_pending_idx ON dm_cancel_requests(order_id)
+    WHERE status='pending';
+CREATE TABLE IF NOT EXISTS dm_tip_requests(
+    id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL, amount NUMERIC(12,2) NOT NULL CHECK(amount > 0),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), reviewed_by BIGINT, reviewed_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS dm_tip_one_pending_idx ON dm_tip_requests(order_id)
+    WHERE status='pending';
+CREATE TABLE IF NOT EXISTS dm_order_reviews(
+    id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL, stars INT NOT NULL CHECK(stars BETWEEN 1 AND 5),
+    feedback TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','approved','rejected')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), reviewed_by BIGINT, reviewed_at TIMESTAMPTZ,
+    UNIQUE(order_id,user_id)
+);
 CREATE TABLE IF NOT EXISTS dm_refund_requests(
     id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE,
     user_id BIGINT NOT NULL, reason TEXT NOT NULL,
