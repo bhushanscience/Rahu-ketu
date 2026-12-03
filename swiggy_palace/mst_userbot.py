@@ -398,12 +398,19 @@ async def init():
     _ensure_mirror_recovery_task()
 
 
+def _client_is_quarantined(client):
+    return any(record.get("client") is client for record in _MIRROR_QUARANTINED)
+
+
 def _release(key):
-    s = _active.pop(key, None)
-    if s:
-        if s.timer:
-            s.timer.cancel()
-        _pool.put_nowait(s.c)
+    session = _active.pop(key, None)
+    if session:
+        if session.timer:
+            session.timer.cancel()
+        # A failed cleanup must never put an uncertain provider session back
+        # into the healthy pool; only the recovery worker may release it.
+        if _pool is not None and not _client_is_quarantined(session.c):
+            _pool.put_nowait(session.c)
 
 
 async def quote_order(order_key, group_link, address_link, quantity=1, wait_free=MST_QUEUE_WAIT_SECONDS):
@@ -420,7 +427,8 @@ async def quote_order(order_key, group_link, address_link, quantity=1, wait_free
         info = await session.create_quote(group_link, address_link, quantity)
     except Exception:
         await session.cancel()
-        _pool.put_nowait(client)
+        if _pool is not None and not _client_is_quarantined(client):
+            _pool.put_nowait(client)
         raise
     _active[order_key] = session
     session.timer = asyncio.get_event_loop().call_later(
@@ -450,7 +458,8 @@ async def start_order(order_key, group_link, address_link, quantity=1, wait_free
         info = await s.create(group_link, address_link, quantity)
     except Exception:
         await s.cancel()
-        _pool.put_nowait(client)
+        if _pool is not None and not _client_is_quarantined(client):
+            _pool.put_nowait(client)
         raise
     _active[order_key] = s
     s.timer = asyncio.get_event_loop().call_later(
@@ -467,9 +476,15 @@ async def confirm_payment(order_key, timeout=None):
     if res.get("ok"):
         _release(order_key)
     elif res.get("error") == "expired":
-        # An expired QR no longer owns the serialized MST slot.
-        await s.cancel()
-        _release(order_key)
+        # Release only after the provider confirms reset. Otherwise keep the
+        # uncertain client quarantined for the recovery worker.
+        cancelled = await s.cancel()
+        if cancelled:
+            _release(order_key)
+        else:
+            if s.timer:
+                s.timer.cancel()
+            _active.pop(order_key, None)
     return res
 
 
