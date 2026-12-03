@@ -2439,6 +2439,7 @@ async def panel_kb():
         [B(f"🆕 New ({c.get('new', 0)})", "p:list:new"), B(f"⏳ Pending ({pend})", "p:list:awaiting_payment")],
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
+        [B("💸 Refund Requests", "p:refunds")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
         [B("🎧 Support Control", "p:support")],
         [B("🛵 Rider Manager", "p:riders")],
