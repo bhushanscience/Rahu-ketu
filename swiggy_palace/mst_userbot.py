@@ -591,7 +591,7 @@ class MstMirrorSession:
         quiet_until = None
         updates = []
         while time.monotonic() < end:
-            messages = await self.c.get_messages(self.peer or MST_BOT, limit=20)
+            messages = await self.c.get_messages(self.peer or self.target_bot, limit=20)
             for msg in reversed(messages):
                 if msg.out or getattr(msg, "action", None):
                     continue
@@ -638,7 +638,7 @@ class MstMirrorSession:
         return updates
 
     async def start(self):
-        base = await self.c.get_messages(self.peer or MST_BOT, limit=20)
+        base = await self.c.get_messages(self.peer or self.target_bot, limit=20)
         for msg in base:
             buttons = []
             for row in msg.buttons or []:
@@ -659,9 +659,9 @@ class MstMirrorSession:
         # Resolve the configured username before sending so a typo, missing
         # access, or invalid peer fails explicitly instead of silently creating
         # an empty "active" mirror session.
-        self.peer = await self.c.get_entity(MST_BOT)
+        self.peer = await self.c.get_entity(self.target_bot)
         if not getattr(self.peer, "bot", False):
-            raise MstError(f"Configured MST target @{MST_BOT} is not a Telegram bot")
+            raise MstError(f"Configured MST target @{self.target_bot} is not a Telegram bot")
         # Retry startup if the provider is slow or temporarily misses the first
         # /start. Keep retries bounded to avoid flooding or creating endless sessions.
         retries = max(1, min(5, int(os.environ.get("MST_START_RETRIES", "3"))))
@@ -673,7 +673,7 @@ class MstMirrorSession:
                 if updates:
                     return updates
                 last_error = MstError(
-                    f"@{MST_BOT} ne /start attempt {attempt}/{retries} par reply nahi diya."
+                    f"@{self.target_bot} ne /start attempt {attempt}/{retries} par reply nahi diya."
                 )
             except Exception as exc:
                 last_error = exc
@@ -684,7 +684,7 @@ class MstMirrorSession:
             if attempt < retries:
                 await asyncio.sleep(min(8, 2 ** attempt))
         raise MstError(
-            f"@{MST_BOT} ne {retries} bounded /start attempts ke baad bhi reply nahi diya. "
+            f"@{self.target_bot} ne {retries} bounded /start attempts ke baad bhi reply nahi diya. "
             "Request retry limit tak bheji gayi; provider unavailable ho sakta hai."
         ) from last_error
 
@@ -693,7 +693,7 @@ class MstMirrorSession:
         if not value or len(value) > 3500:
             raise MstError("Message 1–3500 characters ka hona chahiye")
         async with self.lock:
-            await self.c.send_message(self.peer or MST_BOT, value)
+            await self.c.send_message(self.peer or self.target_bot, value)
             return await self._collect(timeout=10)
 
     async def send_media(self, data, caption="", filename="upload.jpg"):
@@ -702,12 +702,12 @@ class MstMirrorSession:
         async with self.lock:
             stream = io.BytesIO(data)
             stream.name = filename[:100]
-            await self.c.send_file(self.peer or MST_BOT, stream, caption=str(caption or "")[:900])
+            await self.c.send_file(self.peer or self.target_bot, stream, caption=str(caption or "")[:900])
             return await self._collect(timeout=12)
 
     async def click(self, message_id, row, col):
         async with self.lock:
-            msg = await self.c.get_messages(self.peer or MST_BOT, ids=int(message_id))
+            msg = await self.c.get_messages(self.peer or self.target_bot, ids=int(message_id))
             rows = getattr(msg, "buttons", None) if msg else None
             if not rows or int(row) < 0 or int(row) >= len(rows):
                 raise MstError("Menu option ab available nahi hai; latest menu use karein")
@@ -748,7 +748,7 @@ def _provider_home_visible(messages):
 
 async def _wait_for_provider_home(client, peer=None, timeout=20):
     """Verify the provider's actual latest home menu, independent of update fingerprints."""
-    target = peer or MST_BOT
+    target = peer or self.target_bot
     deadline = time.monotonic() + max(3, int(timeout))
     while time.monotonic() < deadline:
         messages = await client.get_messages(target, limit=12)
@@ -776,9 +776,9 @@ async def _recover_one_mirror_client(record):
     if not await client.is_user_authorized():
         raise MstError("Quarantined Telegram session is no longer authorized")
 
-    peer = await client.get_entity(MST_BOT)
+    peer = await client.get_entity(self.target_bot)
     if not getattr(peer, "bot", False):
-        raise MstError(f"Configured MST target @{MST_BOT} is not a Telegram bot")
+        raise MstError(f"Configured MST target @{self.target_bot} is not a Telegram bot")
 
     messages = await client.get_messages(peer, limit=12)
     if _provider_home_visible(messages):
@@ -870,14 +870,14 @@ async def mirror_start(user_key, wait_free=None):
     except Exception as start_exc:
         _MIRROR_ACTIVE.pop(key, None)
         try:
-            await client.send_message(session.peer or MST_BOT, "/cancel")
+            await client.send_message(session.peer or self.target_bot, "/cancel")
             if not await _wait_for_provider_home(client, peer=session.peer, timeout=20):
                 raise MstError("Provider home menu was not confirmed after partial-session cleanup")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
             _quarantine_mirror_client(client, cleanup_exc, user_key=key, reset_sent=True)
             raise MstError(
-                f"MST @{MST_BOT} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
+                f"MST @{self.target_bot} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
                 f"cleanup also failed: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:240]}. "
                 "Client quarantined for safety."
             ) from cleanup_exc
@@ -930,7 +930,7 @@ async def mirror_close(user_key):
             if session.timer:
                 session.timer.cancel()
             try:
-                await session.c.send_message(session.peer or MST_BOT, "/cancel")
+                await session.c.send_message(session.peer or self.target_bot, "/cancel")
                 if not await _wait_for_provider_home(session.c, peer=session.peer, timeout=20):
                     raise MstError("Provider home menu was not confirmed after session cleanup")
             except Exception as exc:
@@ -1086,7 +1086,7 @@ async def userbot_status():
     """Safe runtime capacity snapshot for the MST AI Manager; never exposes session data."""
     await init()
     return {
-        "provider_bot": "@" + MST_BOT,
+        "provider_bot": "@" + self.target_bot,
         "configured_sessions": len(SESSION_STRINGS),
         "idle_sessions": _pool.qsize() if _pool is not None else 0,
         "active_orders": len(_active),
