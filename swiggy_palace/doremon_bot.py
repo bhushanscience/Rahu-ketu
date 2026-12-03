@@ -126,6 +126,14 @@ ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS public_stage TEXT NOT NULL 
 CREATE TABLE IF NOT EXISTS dm_order_interactions(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, user_id BIGINT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('customer','provider','system','admin')), kind TEXT NOT NULL DEFAULT 'text', body TEXT, file_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS dm_order_interactions_order_idx ON dm_order_interactions(order_id,created_at);
 CREATE TABLE IF NOT EXISTS dm_order_rider_history(id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE, rider_number TEXT, tracking_url TEXT, verified BOOLEAN NOT NULL DEFAULT FALSE, updated_by BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_refund_requests(
+    id BIGSERIAL PRIMARY KEY, order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL, reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved_for_manual_processing','rejected')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), reviewed_by BIGINT, reviewed_at TIMESTAMPTZ, admin_note TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS dm_refund_one_pending_idx ON dm_refund_requests(order_id)
+    WHERE status IN ('pending','approved_for_manual_processing');
 CREATE TABLE IF NOT EXISTS dm_late_payment_proofs(id BIGSERIAL PRIMARY KEY,order_id INT NOT NULL REFERENCES dm_orders(id) ON DELETE CASCADE,user_id BIGINT NOT NULL,file_id TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','verified','rejected')),submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),reviewed_by BIGINT,reviewed_at TIMESTAMPTZ,note TEXT);
 UPDATE dm_orders o SET customer_name=u.name FROM dm_users u WHERE o.user_id=u.id AND o.customer_name IS NULL;
 CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at);
@@ -1921,6 +1929,25 @@ async def admin_cb(q, ctx, p):
     act = p[1]
     bot = ctx.bot
     aid = q.from_user.id
+    if act == "refund":
+        refund_id = int(p[2])
+        decision = p[3] if len(p) > 3 else "reject"
+        request = await db.fetchrow("SELECT * FROM dm_refund_requests WHERE id=$1", refund_id)
+        if not request or request["status"] != "pending":
+            return await q.message.reply_text("Refund request already reviewed or missing.")
+        status = "approved_for_manual_processing" if decision == "approve" else "rejected"
+        await db.execute(
+            "UPDATE dm_refund_requests SET status=$2,reviewed_by=$3,reviewed_at=now() WHERE id=$1",
+            refund_id, status, aid,
+        )
+        message = (
+            f"💸 Order #{request['order_id']}: refund request admin ne approve ki hai. "
+            "Refund manually process hoga; payment status verify hone tak dobara payment na karein."
+            if decision == "approve" else
+            f"Order #{request['order_id']}: refund request approve nahi hui. Details ke liye Support se baat karein."
+        )
+        await bot.send_message(request["user_id"], message)
+        return await q.message.reply_text(f"Refund request #{refund_id} {status}. Koi automatic payment transfer nahi hua.")
     if act == "latepay":
         proof_id = int(p[2])
         decision = p[3] if len(p) > 3 else "reject"
@@ -2432,6 +2459,31 @@ async def panel_cb(q, ctx, p):
     aid = q.from_user.id
     if act == "tgai":
         return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
+    if act == "refunds":
+        rows = await db.fetch(
+            "SELECT id,order_id,user_id,reason,created_at FROM dm_refund_requests WHERE status='pending' ORDER BY created_at LIMIT 30"
+        )
+        if not rows:
+            return await q.message.reply_text("Koi pending refund request nahi hai.", reply_markup=await panel_kb())
+        buttons = [
+            [Btn(f"#{r['id']} · Order #{r['order_id']} · {r['user_id']}", callback_data=f"p:refunddetail:{r['id']}")]
+            for r in rows
+        ]
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text("💸 PENDING REFUND REQUESTS", reply_markup=Mk(buttons))
+    if act == "refunddetail":
+        refund_id = int(p[2])
+        row = await db.fetchrow("SELECT * FROM dm_refund_requests WHERE id=$1", refund_id)
+        if not row:
+            return await q.message.reply_text("Refund request nahi mili.")
+        return await q.message.reply_text(
+            f"Refund request #{refund_id}\nOrder: #{row['order_id']}\nCustomer: {row['user_id']}\nReason: {row['reason']}",
+            reply_markup=Mk([
+                [Btn("✅ Approve for manual processing", callback_data=f"a:refund:{refund_id}:approve")],
+                [Btn("❌ Reject", callback_data=f"a:refund:{refund_id}:reject")],
+                [Btn("⬅️ Back", callback_data="p:refunds")],
+            ]),
+        )
     if act == "queuestatus":
         active = await db.fetchrow("SELECT user_id,customer_name,public_stage FROM dm_mirror_queue WHERE status='active' LIMIT 1")
         waiting = await db.fetch("SELECT user_id,customer_name FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
@@ -2755,6 +2807,42 @@ async def panel_cb(q, ctx, p):
         return await q.message.reply_document(f)
 
 
+
+async def cmd_refund(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or len(ctx.args) < 2 or not ctx.args[0].isdigit():
+        return await update.effective_message.reply_text("Format: /refund ORDER_ID reason")
+    order_id = int(ctx.args[0])
+    reason = " ".join(ctx.args[1:]).strip()[:1000]
+    row = await db.fetchrow(
+        "SELECT id,status,payment_qr_requested_at FROM dm_orders "
+        "WHERE id=$1 AND user_id=$2 AND interaction_type='food_order'",
+        order_id, user.id,
+    )
+    if not row:
+        return await update.effective_message.reply_text("Aapka order ID nahi mila.")
+    if not row["payment_qr_requested_at"]:
+        return await update.effective_message.reply_text("Is order ke liye payment QR issue hone ka record nahi hai; Support se contact karein.")
+    existing = await db.fetchrow(
+        "SELECT id,status FROM dm_refund_requests WHERE order_id=$1 AND status IN ('pending','approved_for_manual_processing')",
+        order_id,
+    )
+    if existing:
+        return await update.effective_message.reply_text(f"Refund request #{existing['id']} already {existing['status']} hai.")
+    request = await db.fetchrow(
+        "INSERT INTO dm_refund_requests(order_id,user_id,reason) VALUES($1,$2,$3) RETURNING id",
+        order_id, user.id, reason,
+    )
+    await notify_admins(
+        ctx.bot,
+        f"💸 Refund request #{request['id']} | Order #{order_id} | Customer {user.id}\nReason: {reason}",
+        Mk([[Btn("Review request", callback_data=f"p:refunddetail:{request['id']}")]]),
+    )
+    return await update.effective_message.reply_text(
+        f"✅ Refund request #{request['id']} admin ko bhej di. Approval aur manual processing ke bina refund complete nahi hoga."
+    )
+
+
 async def cmd_order(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update.effective_user.id) or not ctx.args or not ctx.args[0].isdigit():
         return
@@ -3020,6 +3108,7 @@ async def initialize_shared(application: Application, root_owner_id: int, root_a
             log.warning("MST userbot initialization deferred: %s", type(exc).__name__)
         application.add_handler(CommandHandler("swiggy", start), group=1)
         application.add_handler(CommandHandler("o", cmd_order), group=1)
+        application.add_handler(CommandHandler("refund", cmd_refund), group=1)
         application.add_handler(CommandHandler("central", central_command), group=1)
         application.add_handler(CommandHandler("summary", central_command), group=1)
         application.add_handler(CommandHandler("groups", central_command), group=1)
