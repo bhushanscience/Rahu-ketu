@@ -1308,12 +1308,17 @@ async def send_typing_action(peer_id, seconds=2):
 
 async def shutdown():
     """Stop the recovery loop and disconnect pooled Telethon clients cleanly."""
-    global _pool, _MIRROR_RECOVERY_TASK
+    global _pool, _MIRROR_RECOVERY_TASK, _CENTRAL_REFRESH_TASK
     task = _MIRROR_RECOVERY_TASK
     _MIRROR_RECOVERY_TASK = None
     if task:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+    refresh_task = _CENTRAL_REFRESH_TASK
+    _CENTRAL_REFRESH_TASK = None
+    if refresh_task:
+        refresh_task.cancel()
+        await asyncio.gather(refresh_task, return_exceptions=True)
     clients = []
     if _pool is not None:
         while not _pool.empty():
