@@ -30,6 +30,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import mst_userbot as mst
+import instamart_mirror as instamart
 import zoner_ai
 import tg_ai_control_adapter as tg_ai_control
 
@@ -126,7 +127,8 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🛒 Place Order", "📦 My Orders"],
-    ["🍽️ Order Services", "🎁 Offers"],
+    ["🍽️ Order Services", "🛍️ Instamart Order"],
+    ["🎁 Offers", "💬 Support"],
     ["💬 Support", "⭐ Rate Us"],
     ["💝 Tip", "📞 Contact"],
     ["ℹ️ Help", "❌ Cancel"],
@@ -135,7 +137,7 @@ KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_f
 ACTION = {
     "🛒 Place Order": "new", "📦 My Orders": "mine", "🎁 Offers": "offer",
     "💬 Support": "support", "⭐ Rate Us": "rate", "💝 Tip": "tip",
-    "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror",
+    "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🛍️ Instamart Order": "instamart",
     "❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
