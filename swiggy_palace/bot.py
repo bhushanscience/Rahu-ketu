@@ -378,8 +378,8 @@ async def stop_embedded_bot(telegram_app):
     await telegram_app.shutdown()
 
 def main():
-    app = build_application()
-    app.run_polling(drop_pending_updates=False)
+    raise RuntimeError("Legacy Telegram runtime disabled. Start only the unified bot with: python bot.py")
 
 if __name__ == "__main__":
     raise SystemExit("Legacy Telegram runtime disabled. Start only the unified bot with: python bot.py")
+
