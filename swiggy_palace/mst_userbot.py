@@ -766,6 +766,7 @@ def mirror_pool_available():
 
 
 async def _recover_one_mirror_client(record):
+    """Recover a provider client without ever assigning an uncertain session to a customer."""
     client = record["client"]
     if not client.is_connected():
         await client.connect()
@@ -777,12 +778,33 @@ async def _recover_one_mirror_client(record):
         raise MstError(f"Configured MST target @{MST_BOT} is not a Telegram bot")
 
     messages = await client.get_messages(peer, limit=12)
-    if not _provider_home_visible(messages):
-        # This client is exclusively leased to the failed mirror session.
-        # /cancel is a bounded reset attempt, not an order/payment action.
+    if _provider_home_visible(messages):
+        return True
+
+    # First try to exit any partial provider flow. If /cancel is ignored or
+    # leaves the bot in a stale state, /start explicitly requests its root menu.
+    try:
         await client.send_message(peer, "/cancel")
-        if not await _wait_for_provider_home(client, peer=peer, timeout=4):
-            raise MstError("Provider main menu was not confirmed after recovery reset")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("MST recovery /cancel did not send: %s", type(exc).__name__)
+    if await _wait_for_provider_home(client, peer=peer, timeout=8):
+        return True
+
+    try:
+        await client.send_message(peer, "/start")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("MST recovery /start did not send: %s", type(exc).__name__)
+    if not await _wait_for_provider_home(client, peer=peer, timeout=20):
+        latest = await client.get_messages(peer, limit=3)
+        last_incoming = next(
+            ((m.message or "").strip().replace("\\n", " ")[:180]
+             for m in latest if not getattr(m, "out", False)),
+            "no incoming provider reply",
+        )
+        raise MstError(
+            "Provider home menu still not confirmed after /cancel and /start; "
+            f"latest provider reply: {last_incoming}"
+        )
     return True
 
 
