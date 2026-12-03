@@ -365,15 +365,10 @@ def build_application():
     return app
 
 async def start_embedded_bot():
-    telegram_app = build_application()
-    await telegram_app.initialize()
-    await post_init(telegram_app)
-    if telegram_app.updater is None:
-        raise RuntimeError("Telegram updater is unavailable")
-    await telegram_app.updater.start_polling(drop_pending_updates=False)
-    await telegram_app.start()
-    log.info("Doremoon Swiggy Telegram polling started")
-    return telegram_app
+    raise RuntimeError(
+        "Legacy Swiggy Palace Telegram runtime is disabled. "
+        "All Telegram updates must be handled by the unified root bot.py Application."
+    )
 
 async def stop_embedded_bot(telegram_app):
     if telegram_app.updater and telegram_app.updater.running:
