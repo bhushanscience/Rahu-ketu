@@ -3478,7 +3478,10 @@ async def should_handle_text(update: Update) -> bool:
     canonical.update({"orderservices", "orderservice", "adminpanel", "ownerpanel", "central", "summary"})
     if normalized in canonical:
         return True
-    return await is_admin(uid)
+    if await is_admin(uid):
+        return True
+    blocked, _reason = await is_customer_blocked(uid)
+    return blocked
 
 
 def should_handle_media(update: Update) -> bool:
