@@ -359,7 +359,7 @@ class MstSession:
 _pool = None
 _active = {}
 _MST_CLIENTS_BY_ID = {}
-_MST_BLOCKED_ACCOUNTS = {x.strip() for x in os.environ.get("MST_BLOCKED_ACCOUNTS", "").split(",") if x.strip()}
+_MST_BLOCKED_ACCOUNTS = {x.strip() if x.strip().startswith("tg-") else "tg-" + x.strip() for x in os.environ.get("MST_BLOCKED_ACCOUNTS", "").split(",") if x.strip()}
 _MIRROR_RECOVERY_TASK = None
 _MIRROR_RECOVERY_LOCK = None
 _MIRROR_RECOVERY_INTERVAL = min(5, max(1, int(os.environ.get("MST_MIRROR_RECOVERY_INTERVAL", "5"))))
