@@ -387,4 +387,4 @@ def main():
     app.run_polling(drop_pending_updates=False)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit("Legacy Telegram runtime disabled. Start only the unified bot with: python bot.py")
