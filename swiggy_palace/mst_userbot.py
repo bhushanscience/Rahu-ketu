@@ -779,8 +779,8 @@ async def _recover_one_mirror_client(record):
     messages = await client.get_messages(peer, limit=12)
     if not _provider_home_visible(messages):
         # This client is exclusively leased to the failed mirror session.
-        # Retry the requested /start reset and verify the provider home before reuse.
-        await client.send_message(peer, "/start")
+        # /cancel is a bounded reset attempt, not an order/payment action.
+        await client.send_message(peer, "/cancel")
         if not await _wait_for_provider_home(client, peer=peer, timeout=4):
             raise MstError("Provider main menu was not confirmed after recovery reset")
     return True
@@ -861,9 +861,9 @@ async def mirror_start(user_key, wait_free=None):
     except Exception as start_exc:
         _MIRROR_ACTIVE.pop(key, None)
         try:
-            await client.send_message(session.peer or MST_BOT, "/start")
+            await client.send_message(session.peer or MST_BOT, "/cancel")
             if not await _wait_for_provider_home(client, peer=session.peer, timeout=20):
-                raise MstError("Provider home menu was not confirmed after partial-session /start reset")
+                raise MstError("Provider home menu was not confirmed after partial-session cleanup")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
             _quarantine_mirror_client(client, cleanup_exc, user_key=key)
@@ -921,11 +921,9 @@ async def mirror_close(user_key):
             if session.timer:
                 session.timer.cancel()
             try:
-                # Customer inactivity/exit: reset MST Agent to its /start home flow.
-                # The customer slot is released by the caller after this reset attempt.
-                await session.c.send_message(session.peer or MST_BOT, "/start")
+                await session.c.send_message(session.peer or MST_BOT, "/cancel")
                 if not await _wait_for_provider_home(session.c, peer=session.peer, timeout=20):
-                    raise MstError("Provider home menu was not confirmed after /start reset")
+                    raise MstError("Provider home menu was not confirmed after session cleanup")
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)
                 _quarantine_mirror_client(session.c, exc, user_key=key)
