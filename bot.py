@@ -1000,8 +1000,12 @@ async def post_init(app: Application):
     try:
         await pool.execute(SCHEMA)
         ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
-        await app.bot.set_my_commands([BotCommand("start", "Main menu"), BotCommand("swiggy", "Swiggy order menu"),
-                                       BotCommand("admin", "Admin panel"), BotCommand("cancel", "Cancel current action")])
+        await app.bot.set_my_commands([
+            BotCommand("start", "Main menu"), BotCommand("swiggy", "Swiggy order menu"),
+            BotCommand("refund", "Request order refund"), BotCommand("cancelorder", "Request order cancellation"),
+            BotCommand("rate", "Rate a completed order"), BotCommand("tip", "Request a tip"),
+            BotCommand("admin", "Admin panel"), BotCommand("cancel", "Cancel current action"),
+        ])
         await doremon.initialize_shared(app, OWNER_ID, ADMINS)
         log.info("Unified Rahu Ketu bot ready; single-poller lock acquired.")
     except Exception:
