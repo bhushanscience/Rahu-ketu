@@ -1815,6 +1815,10 @@ async def admin_input(update, ctx, pend, t):
 async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
+    if not await is_admin(uid):
+        blocked, reason = await is_customer_blocked(uid)
+        if blocked:
+            return await m.reply_text("Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"))
     st = STATE.get(uid, {})
     if st.get("s") != "mst_mirror":
         return
@@ -1961,6 +1965,10 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             log.info("Ignoring expired Doremon callback for user %s", q.from_user.id)
             return
         raise
+    if not await is_admin(q.from_user.id):
+        blocked, reason = await is_customer_blocked(q.from_user.id)
+        if blocked:
+            return await q.message.reply_text("Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"))
     p = q.data.split(":")
     if p[0] == "d":
         p = p[1:]
