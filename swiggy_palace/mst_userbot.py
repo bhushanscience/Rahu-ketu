@@ -765,6 +765,19 @@ def mirror_pool_available():
     return _pool is not None and not _pool.empty()
 
 
+def mirror_pool_configured():
+    """Whether any real provider capacity exists, including leased or recovering clients."""
+    return bool(
+        _pool is not None
+        and (
+            not _pool.empty()
+            or _active
+            or _MIRROR_ACTIVE
+            or _MIRROR_QUARANTINED
+        )
+    )
+
+
 async def _recover_one_mirror_client(record):
     client = record["client"]
     if not client.is_connected():
