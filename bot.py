@@ -144,7 +144,6 @@ async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str, pro
 def main_menu(uid: int) -> InlineKeyboardMarkup:
     rows = [
         [B("🛒 Shop Now", "u:shop", P)],
-        [B("🍽️ Swiggy Order", "d:menu", S)],
         [B("📦 My Orders", "u:orders", P), B("💳 Add Funds", "u:addfunds", S)],
         [B("🎁 Referral", "u:ref", S), B("👤 Profile", "u:profile", P)],
         [B("🆘 Support", "u:support", P), B("ℹ️ Help", "u:help", P)],
