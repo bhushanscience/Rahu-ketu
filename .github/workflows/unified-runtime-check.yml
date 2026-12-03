@@ -12,9 +12,24 @@ on:
     branches: [unified-master]
 
 jobs:
-  compile-and-import:
+  compile-import-and-tests:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: unified_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d unified_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
@@ -22,19 +37,35 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install runtime dependencies
+      - name: Install unified runtime and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt -r swiggy_palace/requirements.txt pytest pytest-asyncio
       - name: Compile unified bot and feature modules
         run: python -m compileall -q bot.py swiggy_palace
       - name: Import-check the unified runtime
         env:
           BOT_TOKEN: "123456:TEST_TOKEN"
-          DATABASE_URL: "postgresql://test:test@127.0.0.1:5432/test"
+          TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN"
+          DATABASE_URL: "postgresql://test:test@127.0.0.1:5432/unified_test"
           OWNER_ID: "1"
+          OWNER_TELEGRAM_ID: "1"
+          ADMIN_IDS: "1"
           API_ID: "1"
           API_HASH: "test"
           SESSION_STRINGS: ""
         run: |
           python -c "import bot; from swiggy_palace import doremon_bot, mst_userbot, zoner_ai, tg_ai_control_adapter; print('UNIFIED_IMPORT_OK')"
+      - name: Run Swiggy Palace and unified feature tests
+        env:
+          BOT_TOKEN: "123456:TEST_TOKEN"
+          TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN"
+          DATABASE_URL: "postgresql://test:test@127.0.0.1:5432/unified_test"
+          OWNER_ID: "1"
+          OWNER_TELEGRAM_ID: "1"
+          ADMIN_IDS: "1"
+          API_ID: "1"
+          API_HASH: "test"
+          SESSION_STRINGS: ""
+          ADMIN_API_TOKEN: "ci-test-token"
+        run: pytest -q swiggy_palace/tests
