@@ -928,7 +928,12 @@ async def w_adm_rm(update, context, extra):
     t = (update.message.text or "").strip()
     if not t.isdigit():
         return await update.message.reply_text("❌ Send a numeric user ID.", reply_markup=BACK_ADMIN)
-    await doremon.sync_admin(int(t), False, update.effective_user.id)
+    target = int(t)
+    if target == OWNER_ID:
+        return await update.message.reply_text("❌ Owner ko admin list se remove nahi kar sakte.", reply_markup=BACK_ADMIN)
+    removed = await doremon.sync_admin(target, False, update.effective_user.id)
+    if not removed:
+        return await update.message.reply_text("Ye ID additional admin list me nahi mili.", reply_markup=BACK_ADMIN)
     await update.message.reply_text("✅ Admin removed.", reply_markup=BACK_ADMIN)
 
 
