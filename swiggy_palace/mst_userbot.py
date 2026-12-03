@@ -1319,7 +1319,11 @@ async def shutdown():
         while not _pool.empty():
             clients.append(_pool.get_nowait())
     clients.extend(session.c for session in list(_active.values()))
+    clients.extend(session.c for session in list(_MIRROR_ACTIVE.values()))
+    clients.extend(record.get("client") for record in list(_MIRROR_QUARANTINED) if record.get("client") is not None)
     _active.clear()
+    _MIRROR_ACTIVE.clear()
+    _MIRROR_QUARANTINED.clear()
     _pool = None
     for client in clients:
         try:
