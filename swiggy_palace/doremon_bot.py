@@ -534,6 +534,60 @@ async def _requeue_mirror_request(bot, uid, reason):
     return order_id
 
 
+async def instamart_start(bot, uid):
+    STATE[uid] = {"s": "instamart_mirror", "busy": True, "mirror_map": {}}
+    try:
+        updates = await instamart.mirror_start(str(uid))
+        if STATE.get(uid, {}).get("s") != "instamart_mirror":
+            await instamart.mirror_close(str(uid)); return
+        STATE[uid]["busy"] = False
+        await bot.send_message(uid, "🛍️ Instamart connection ready.")
+        await deliver_instamart_mirror(bot, uid, updates)
+    except Exception:
+        STATE.pop(uid, None)
+        log.exception("Instamart mirror startup failed")
+        await bot.send_message(uid, "⚠️ Instamart abhi connect nahi ho saka. Thodi der baad try karein.", reply_markup=await menu_keyboard())
+
+async def deliver_instamart_mirror(bot, uid, updates):
+    st = STATE.get(uid)
+    if not st or st.get("s") != "instamart_mirror": return
+    latest, mid = [], None
+    for item in (updates or [])[:10]:
+        body, media = (item.get("text") or "").strip(), item.get("media")
+        if media:
+            if item.get("media_kind") == "photo": await bot.send_photo(uid, media, caption=body[:900])
+            else: await bot.send_document(uid, media, caption=body[:900])
+        elif body: await bot.send_message(uid, body[:3900], disable_web_page_preview=False)
+        if item.get("buttons"): latest, mid = item["buttons"], int(item["message_id"])
+    if latest:
+        keyboard, mapping = [], {}
+        for row in latest[:8]:
+            labels = []
+            for b in row[:4]:
+                label = (b.get("text") or "Continue").strip()[:60]
+                if label:
+                    labels.append(label)
+                    mapping[label] = {"message_id": mid, "row": int(b.get("row",0)), "col": int(b.get("col",0)), "url": b.get("url")}
+            if labels: keyboard.append(labels)
+        keyboard.append(["⬅️ Main Menu"])
+        st["mirror_map"] = mapping
+        await bot.send_message(uid, "🛍️ Instamart • Options", reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True))
+
+async def instamart_process_action(bot, uid, text, choice):
+    try:
+        if choice and choice.get("url"):
+            await bot.send_message(uid, str(choice["url"]), disable_web_page_preview=True)
+            STATE.get(uid, {})["busy"] = False; return
+        if choice: updates = await instamart.mirror_click(str(uid), choice["message_id"], choice["row"], choice["col"])
+        else: updates = await instamart.mirror_send(str(uid), text)
+        if STATE.get(uid, {}).get("s") == "instamart_mirror":
+            STATE[uid]["busy"] = False
+            await deliver_instamart_mirror(bot, uid, updates)
+    except Exception:
+        log.exception("Instamart mirror action failed")
+        if uid in STATE: STATE[uid]["busy"] = False
+        await bot.send_message(uid, "⚠️ Instamart response nahi mila. Dobara try karein.")
+
 async def mirror_queue_start(bot, uid):
     uid = int(uid)
     STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
