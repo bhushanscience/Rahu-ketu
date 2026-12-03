@@ -1959,6 +1959,46 @@ async def admin_cb(q, ctx, p):
     act = p[1]
     bot = ctx.bot
     aid = q.from_user.id
+    if act == "cancelreq":
+        request_id, decision = int(p[2]), p[3]
+        row = await db.fetchrow("SELECT * FROM dm_cancel_requests WHERE id=$1 AND status='pending'", request_id)
+        if not row:
+            return await q.message.reply_text("Cancellation request already reviewed or missing.")
+        order_row = await db.fetchrow("SELECT * FROM dm_orders WHERE id=$1", row["order_id"])
+        if decision == "approve" and order_row and order_row["status"] in ("new", "processing", "awaiting_payment") and not order_row["payment_qr_requested_at"]:
+            await db.execute("UPDATE dm_orders SET status='cancelled' WHERE id=$1", row["order_id"])
+            await event(row["order_id"], f"Customer cancellation approved by admin {aid}")
+            status = "approved"
+            customer_message = f"Order #{row['order_id']} cancellation approve ho gayi hai."
+        elif decision == "approve":
+            status = "approved_for_manual_review"
+            customer_message = f"Order #{row['order_id']} cancellation request admin review ke liye approve hui hai. Payment/fulfilment status manually verify hoga."
+        else:
+            status = "rejected"
+            customer_message = f"Order #{row['order_id']} cancellation request approve nahi hui. Help ke liye Support use karein."
+        await db.execute("UPDATE dm_cancel_requests SET status=$2,reviewed_by=$3,reviewed_at=now() WHERE id=$1", request_id, status, aid)
+        await bot.send_message(row["user_id"], customer_message)
+        return await q.message.reply_text(f"Cancellation request #{request_id}: {status}")
+    if act == "tipreq":
+        request_id, decision = int(p[2]), p[3]
+        row = await db.fetchrow("SELECT * FROM dm_tip_requests WHERE id=$1 AND status='pending'", request_id)
+        if not row:
+            return await q.message.reply_text("Tip request already reviewed or missing.")
+        status = "approved" if decision == "approve" else "rejected"
+        await db.execute("UPDATE dm_tip_requests SET status=$2,reviewed_by=$3,reviewed_at=now() WHERE id=$1", request_id, status, aid)
+        await bot.send_message(row["user_id"], f"Tip request for Order #{row['order_id']} {status}. Koi automatic payment transfer nahi hua.")
+        return await q.message.reply_text(f"Tip request #{request_id}: {status}")
+    if act == "review":
+        review_id, decision = int(p[2]), p[3]
+        row = await db.fetchrow("SELECT * FROM dm_order_reviews WHERE id=$1 AND status='pending'", review_id)
+        if not row:
+            return await q.message.reply_text("Review already moderated or missing.")
+        status = "approved" if decision == "approve" else "rejected"
+        await db.execute("UPDATE dm_order_reviews SET status=$2,reviewed_by=$3,reviewed_at=now() WHERE id=$1", review_id, status, aid)
+        if status == "approved":
+            await db.execute("INSERT INTO dm_reviews(user_id,stars) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET stars=$2,ts=now()", row["user_id"], row["stars"])
+        await bot.send_message(row["user_id"], f"Order #{row['order_id']} review {status}.")
+        return await q.message.reply_text(f"Review #{review_id}: {status}")
     if act == "refund":
         refund_id = int(p[2])
         decision = p[3] if len(p) > 3 else "reject"
@@ -2470,6 +2510,8 @@ async def panel_kb():
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("💸 Refund Requests", "p:refunds")],
+        [B("🛑 Cancel Requests", "p:cancelrequests"), B("💝 Tip Requests", "p:tiprequests")],
+        [B("⭐ Review Moderation", "p:reviews")],
         [B("📊 Web Dashboard", "p:dashboard")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
         [B("🎧 Support Control", "p:support")],
@@ -2549,6 +2591,54 @@ async def panel_cb(q, ctx, p):
             port = os.environ.get("DASHBOARD_PORT", "8765")
             url = f"http://127.0.0.1:{port}/"
         return await q.message.reply_text("📊 Read-only admin dashboard:\n" + url)
+    if act == "cancelrequests":
+        rows = await db.fetch("SELECT id,order_id,user_id,reason FROM dm_cancel_requests WHERE status='pending' ORDER BY created_at LIMIT 30")
+        buttons = [[Btn(f"#{r['id']} · Order #{r['order_id']} · {r['user_id']}", callback_data=f"p:cancelreqdetail:{r['id']}")] for r in rows]
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text("🛑 PENDING CANCELLATION REQUESTS" if rows else "No pending cancellation requests.", reply_markup=Mk(buttons))
+    if act == "cancelreqdetail":
+        row = await db.fetchrow("SELECT * FROM dm_cancel_requests WHERE id=$1", int(p[2]))
+        if not row:
+            return await q.message.reply_text("Cancellation request nahi mili.")
+        return await q.message.reply_text(
+            f"Cancel request #{row['id']} · Order #{row['order_id']} · Customer {row['user_id']}\nReason: {row['reason']}",
+            reply_markup=Mk([
+                [Btn("✅ Approve", callback_data=f"a:cancelreq:{row['id']}:approve"), Btn("❌ Reject", callback_data=f"a:cancelreq:{row['id']}:reject")],
+                [Btn("⬅️ Back", callback_data="p:cancelrequests")],
+            ]),
+        )
+    if act == "tiprequests":
+        rows = await db.fetch("SELECT id,order_id,user_id,amount FROM dm_tip_requests WHERE status='pending' ORDER BY created_at LIMIT 30")
+        buttons = [[Btn(f"#{r['id']} · Order #{r['order_id']} · ₹{r['amount']}", callback_data=f"p:tipdetail:{r['id']}")] for r in rows]
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text("💝 PENDING TIP REQUESTS" if rows else "No pending tip requests.", reply_markup=Mk(buttons))
+    if act == "tipdetail":
+        row = await db.fetchrow("SELECT * FROM dm_tip_requests WHERE id=$1", int(p[2]))
+        if not row:
+            return await q.message.reply_text("Tip request nahi mili.")
+        return await q.message.reply_text(
+            f"Tip request #{row['id']} · Order #{row['order_id']} · Customer {row['user_id']} · ₹{row['amount']}",
+            reply_markup=Mk([
+                [Btn("✅ Approve", callback_data=f"a:tipreq:{row['id']}:approve"), Btn("❌ Reject", callback_data=f"a:tipreq:{row['id']}:reject")],
+                [Btn("⬅️ Back", callback_data="p:tiprequests")],
+            ]),
+        )
+    if act == "reviews":
+        rows = await db.fetch("SELECT id,order_id,user_id,stars,feedback FROM dm_order_reviews WHERE status='pending' ORDER BY created_at LIMIT 30")
+        buttons = [[Btn(f"#{r['id']} · Order #{r['order_id']} · ⭐{r['stars']}", callback_data=f"p:reviewdetail:{r['id']}")] for r in rows]
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text("⭐ PENDING REVIEW MODERATION" if rows else "No pending reviews.", reply_markup=Mk(buttons))
+    if act == "reviewdetail":
+        row = await db.fetchrow("SELECT * FROM dm_order_reviews WHERE id=$1", int(p[2]))
+        if not row:
+            return await q.message.reply_text("Review nahi mili.")
+        return await q.message.reply_text(
+            f"Review #{row['id']} · Order #{row['order_id']} · Customer {row['user_id']}\nStars: {row['stars']}\nFeedback: {row['feedback'] or '-'}",
+            reply_markup=Mk([
+                [Btn("✅ Publish", callback_data=f"a:review:{row['id']}:approve"), Btn("❌ Reject", callback_data=f"a:review:{row['id']}:reject")],
+                [Btn("⬅️ Back", callback_data="p:reviews")],
+            ]),
+        )
     if act == "refunds":
         rows = await db.fetch(
             "SELECT id,order_id,user_id,reason,created_at FROM dm_refund_requests WHERE status='pending' ORDER BY created_at LIMIT 30"
@@ -2896,6 +2986,79 @@ async def panel_cb(q, ctx, p):
         f.name = "orders.csv"
         return await q.message.reply_document(f)
 
+
+
+async def cmd_cancelorder(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or len(ctx.args) < 2 or not ctx.args[0].isdigit():
+        return await update.effective_message.reply_text("Format: /cancelorder ORDER_ID reason")
+    order_id = int(ctx.args[0])
+    reason = " ".join(ctx.args[1:]).strip()[:1000]
+    row = await db.fetchrow(
+        "SELECT id,status,payment_qr_requested_at FROM dm_orders WHERE id=$1 AND user_id=$2 AND interaction_type='food_order'",
+        order_id, user.id,
+    )
+    if not row or row["status"] not in ("new", "processing", "awaiting_payment", "active"):
+        return await update.effective_message.reply_text("Is order ke liye cancellation request available nahi hai.")
+    existing = await db.fetchrow("SELECT id FROM dm_cancel_requests WHERE order_id=$1 AND status='pending'", order_id)
+    if existing:
+        return await update.effective_message.reply_text(f"Cancellation request #{existing['id']} already pending hai.")
+    request = await db.fetchrow(
+        "INSERT INTO dm_cancel_requests(order_id,user_id,reason) VALUES($1,$2,$3) RETURNING id",
+        order_id, user.id, reason,
+    )
+    await notify_admins(ctx.bot, f"🛑 Cancellation request #{request['id']} · Order #{order_id} · Customer {user.id}\\nReason: {reason}",
+        Mk([[Btn("Review cancellation", callback_data=f"p:cancelreqdetail:{request['id']}")]]))
+    return await update.effective_message.reply_text(f"Cancellation request #{request['id']} admin ko bhej di.")
+
+
+async def cmd_tip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or len(ctx.args) != 2 or not all(x.isdigit() for x in ctx.args):
+        return await update.effective_message.reply_text("Format: /tip ORDER_ID AMOUNT")
+    order_id, amount = map(int, ctx.args)
+    if not 1 <= amount <= 100000:
+        return await update.effective_message.reply_text("Tip amount ₹1–₹100000 ke beech hona chahiye.")
+    row = await db.fetchrow(
+        "SELECT id,status FROM dm_orders WHERE id=$1 AND user_id=$2 AND interaction_type='food_order'",
+        order_id, user.id,
+    )
+    if not row or row["status"] not in ("active", "completed"):
+        return await update.effective_message.reply_text("Tip request sirf active/completed order ke liye available hai.")
+    existing = await db.fetchrow("SELECT id FROM dm_tip_requests WHERE order_id=$1 AND status='pending'", order_id)
+    if existing:
+        return await update.effective_message.reply_text(f"Tip request #{existing['id']} already pending hai.")
+    request = await db.fetchrow(
+        "INSERT INTO dm_tip_requests(order_id,user_id,amount) VALUES($1,$2,$3) RETURNING id",
+        order_id, user.id, amount,
+    )
+    await notify_admins(ctx.bot, f"💝 Tip request #{request['id']} · Order #{order_id} · ₹{amount} · Customer {user.id}",
+        Mk([[Btn("Review tip", callback_data=f"p:tipdetail:{request['id']}")]]))
+    return await update.effective_message.reply_text(f"Tip request #{request['id']} admin ko bhej di. Payment manually coordinate hoga.")
+
+
+async def cmd_rate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or len(ctx.args) < 2 or not ctx.args[0].isdigit() or not ctx.args[1].isdigit():
+        return await update.effective_message.reply_text("Format: /rate ORDER_ID 1-5 [feedback]")
+    order_id, stars = int(ctx.args[0]), int(ctx.args[1])
+    feedback = " ".join(ctx.args[2:]).strip()[:1000]
+    if not 1 <= stars <= 5:
+        return await update.effective_message.reply_text("Rating 1 se 5 stars ke beech hona chahiye.")
+    row = await db.fetchrow(
+        "SELECT id,status FROM dm_orders WHERE id=$1 AND user_id=$2 AND interaction_type='food_order'",
+        order_id, user.id,
+    )
+    if not row or row["status"] != "completed":
+        return await update.effective_message.reply_text("Rating sirf completed order ke liye available hai.")
+    review = await db.fetchrow(
+        "INSERT INTO dm_order_reviews(order_id,user_id,stars,feedback) VALUES($1,$2,$3,$4) "
+        "ON CONFLICT(order_id,user_id) DO UPDATE SET stars=$3,feedback=$4,status='pending',created_at=now() RETURNING id",
+        order_id, user.id, stars, feedback,
+    )
+    await notify_admins(ctx.bot, f"⭐ Review #{review['id']} · Order #{order_id} · {stars}/5\\n{feedback or '(no written feedback)'}",
+        Mk([[Btn("Moderate review", callback_data=f"p:reviewdetail:{review['id']}")]]))
+    return await update.effective_message.reply_text("Thanks! Review moderation ke liye admin ko bhej di.")
 
 
 async def cmd_refund(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3314,6 +3477,9 @@ async def initialize_shared(application: Application, root_owner_id: int, root_a
         application.add_handler(CommandHandler("swiggy", start), group=1)
         application.add_handler(CommandHandler("o", cmd_order), group=1)
         application.add_handler(CommandHandler("refund", cmd_refund), group=1)
+        application.add_handler(CommandHandler("cancelorder", cmd_cancelorder), group=1)
+        application.add_handler(CommandHandler("tip", cmd_tip), group=1)
+        application.add_handler(CommandHandler("rate", cmd_rate), group=1)
         application.add_handler(CommandHandler("central", central_command), group=1)
         application.add_handler(CommandHandler("summary", central_command), group=1)
         application.add_handler(CommandHandler("groups", central_command), group=1)
