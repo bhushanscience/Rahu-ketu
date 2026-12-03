@@ -44,6 +44,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("zoner")
 
 pool: asyncpg.Pool = None  # set in post_init
+POLLING_LOCK_CONN: asyncpg.Connection | None = None
+# Stable PostgreSQL advisory-lock key shared by all unified bot instances.
+POLLING_LOCK_ID = 72620261203
 ADMINS: set[int] = set()
 
 # colours: primary = blue, success = green, danger = red  (Bot API 9.4+)
