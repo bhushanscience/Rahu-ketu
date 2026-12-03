@@ -979,7 +979,7 @@ async def menu_action(update, ctx, act):
         )
     if act == "instamart":
         return await m.reply_text(
-            "🛍️ *Instamart Order*\\n\\nInstamart service is being configured. Please try again later.",
+            "🛍️ *Instamart Order*\n\nInstamart service is being configured. Please try again later.",
             reply_markup=await menu_keyboard(),
             parse_mode="Markdown",
         )
