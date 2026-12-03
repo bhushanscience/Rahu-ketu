@@ -915,6 +915,17 @@ async def menu_action(update, ctx, act):
         return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
                                   reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
     if act == "support":
+        existing_ticket = await db.fetchrow(
+            "SELECT id FROM dm_tickets WHERE user_id=$1 AND status='open' ORDER BY id DESC LIMIT 1",
+            uid,
+        )
+        if existing_ticket:
+            tid = int(existing_ticket["id"])
+            STATE[uid] = {"s": "support_ticket", "ticket_id": tid}
+            return await m.reply_text(
+                f"🎫 Aapka Support Ticket #{tid} pehle se open hai. Apna message yahin bhejein.",
+                reply_markup=Mk([[Btn("🔒 Ticket band karo", callback_data=f"u:tclose:{tid}")]]),
+            )
         tid = await db.fetchval("INSERT INTO dm_tickets(user_id) VALUES($1) RETURNING id", uid)
         await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'system','Support ticket opened')", tid, uid)
         await notify_admins(ctx.bot, f"🎫 Naya support request #{tid} from {uid}")
@@ -1537,6 +1548,16 @@ async def user_input(update, ctx, uid, t):
         if not t.isdigit() or not (1 <= int(t) <= 999):
             return await m.reply_text("Number bhejo, jaise 1")
         STATE.pop(uid)
+        active_order = await db.fetchval(
+            "SELECT id FROM dm_orders WHERE user_id=$1 AND interaction_type='food_order' "
+            "AND status IN ('new','processing','awaiting_payment','active') ORDER BY id DESC LIMIT 1",
+            uid,
+        )
+        if active_order:
+            return await m.reply_text(
+                f"⚠️ Aapka Order #{active_order} abhi active hai. Pehle uska process complete hone dein ya Support se contact karein.",
+                reply_markup=await menu_keyboard(),
+            )
         dup = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')",
                                 uid, st["cart"])
         if dup:
