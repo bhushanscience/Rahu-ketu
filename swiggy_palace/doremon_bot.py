@@ -1652,7 +1652,7 @@ async def admin_input(update, ctx, pend, t):
         target = int(t)
         if target in OWNER_IDS:
             return await m.reply_text("Ye user already owner hai.")
-        await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING", target, m.from_user.id)
+        await sync_admin(target, True, m.from_user.id)
         return await m.reply_text("✅ Admin add ho gaya: " + str(target), reply_markup=await panel_kb())
     if kind == "adminremove":
         if not await is_owner(m.from_user.id):
@@ -1662,8 +1662,8 @@ async def admin_input(update, ctx, pend, t):
         target = int(t)
         if target in OWNER_IDS:
             return await m.reply_text("Owner ko remove nahi kiya ja sakta.")
-        result = await db.execute("DELETE FROM dm_admins WHERE user_id=$1", target)
-        return await m.reply_text("✅ Admin remove ho gaya." if result.endswith("1") else "Ye ID additional admin list me nahi mili.", reply_markup=await panel_kb())
+        result = await sync_admin(target, False, m.from_user.id)
+        return await m.reply_text("✅ Admin remove ho gaya." if result else "Ye ID additional admin list me nahi mili.", reply_markup=await panel_kb())
     if kind == "rider_update":
         parts = [x.strip() for x in t.split("|", 1)]
         if len(parts) != 2 or not parts[0] or (parts[1] != "-" and not parts[1].startswith(("https://", "http://"))):
@@ -1885,6 +1885,10 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         p = p[1:]
     if p and p[0] == "menu":
         return await q.message.reply_text("🍽️ SWIGGY PALACE\nApna option chunein:", reply_markup=await menu_keyboard())
+    if p and p[0] == "admin":
+        if not await is_admin(q.from_user.id):
+            return await q.message.reply_text("Sirf admin ke liye.")
+        return await q.message.reply_text("🌑 ZONER OWNER PANEL", reply_markup=await panel_kb())
     if p[0] in ("a", "p"):
         if not await is_admin(q.from_user.id):
             return await q.message.reply_text("Sirf admin ke liye.")
@@ -2941,7 +2945,26 @@ async def shared_voice_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await on_voice(update, ctx)
 
 
-async def initialize_shared(application: Application, root_owner_id: int):
+async def sync_admin(user_id: int, active: bool, actor_id: int = 0):
+    """Keep Shop and Doremon admin access in one shared allowlist."""
+    uid = int(user_id)
+    if uid in OWNER_IDS:
+        return False
+    root = __import__("sys").modules.get("bot")
+    if active:
+        await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING", uid, int(actor_id or uid))
+        await db.execute("INSERT INTO admins(user_id) VALUES($1) ON CONFLICT(user_id) DO NOTHING", uid)
+        if root is not None:
+            root.ADMINS.add(uid)
+        return True
+    result = await db.execute("DELETE FROM dm_admins WHERE user_id=$1", uid)
+    await db.execute("DELETE FROM admins WHERE user_id=$1", uid)
+    if root is not None:
+        root.ADMINS.discard(uid)
+    return result.endswith("1")
+
+
+async def initialize_shared(application: Application, root_owner_id: int, root_admin_ids=None):
     """Attach Doremon handlers to the root Application; never start another poller/webhook."""
     global db
     if db is not None:
@@ -2957,6 +2980,8 @@ async def initialize_shared(application: Application, root_owner_id: int):
         await db.execute(SCHEMA)
         OWNER_IDS.add(int(root_owner_id))
         await tg_ai_control.init(db)
+        for admin_id in set(root_admin_ids or ()):
+            await sync_admin(int(admin_id), True, int(root_owner_id))
         for owner_id in OWNER_IDS:
             await db.execute(
                 "INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING",
