@@ -351,7 +351,7 @@ class MstSession:
             return True
         except Exception as exc:
             active_key = next((k for k, v in _active.items() if v is self), None)
-            _quarantine_mirror_client(self.c, exc, user_key=active_key)
+            _quarantine_mirror_client(self.c, exc, user_key=active_key, reset_sent=True)
             return False
 
 
@@ -720,15 +720,19 @@ class MstMirrorSession:
             return await self._collect(timeout=10)
 
 
-def _quarantine_mirror_client(client, reason, user_key=None):
+def _quarantine_mirror_client(client, reason, user_key=None, reset_sent=False):
     """Keep an uncertain client out of circulation until recovery verifies provider state."""
-    if any(item.get("client") is client for item in _MIRROR_QUARANTINED):
+    existing = next((item for item in _MIRROR_QUARANTINED if item.get("client") is client), None)
+    if existing:
+        existing["reset_sent"] = bool(existing.get("reset_sent") or reset_sent)
         return
     _MIRROR_QUARANTINED.append({
         "client": client,
         "reason": str(reason)[:240],
         "user_key": str(user_key) if user_key is not None else None,
         "attempts": 0,
+        # A reset is issued at most once for this quarantine lifecycle.
+        "reset_sent": bool(reset_sent),
         "next_attempt": time.monotonic() + _MIRROR_RECOVERY_INTERVAL,
     })
 
@@ -777,12 +781,17 @@ async def _recover_one_mirror_client(record):
         raise MstError(f"Configured MST target @{MST_BOT} is not a Telegram bot")
 
     messages = await client.get_messages(peer, limit=12)
-    if not _provider_home_visible(messages):
-        # This client is exclusively leased to the failed mirror session.
-        # /cancel is a bounded reset attempt, not an order/payment action.
+    if _provider_home_visible(messages):
+        return True
+
+    # Issue exactly one reset command for this quarantine lifecycle. Later
+    # recovery passes only verify the provider menu; they never resend /cancel.
+    if not record.get("reset_sent", False):
+        record["reset_sent"] = True
         await client.send_message(peer, "/cancel")
-        if not await _wait_for_provider_home(client, peer=peer, timeout=4):
-            raise MstError("Provider main menu was not confirmed after recovery reset")
+
+    if not await _wait_for_provider_home(client, peer=peer, timeout=4):
+        raise MstError("Provider main menu was not confirmed after the one-time recovery reset")
     return True
 
 
@@ -866,7 +875,7 @@ async def mirror_start(user_key, wait_free=None):
                 raise MstError("Provider home menu was not confirmed after partial-session cleanup")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
-            _quarantine_mirror_client(client, cleanup_exc, user_key=key)
+            _quarantine_mirror_client(client, cleanup_exc, user_key=key, reset_sent=True)
             raise MstError(
                 f"MST @{MST_BOT} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
                 f"cleanup also failed: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:240]}. "
@@ -926,7 +935,7 @@ async def mirror_close(user_key):
                     raise MstError("Provider home menu was not confirmed after session cleanup")
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)
-                _quarantine_mirror_client(session.c, exc, user_key=key)
+                _quarantine_mirror_client(session.c, exc, user_key=key, reset_sent=True)
                 raise MstError("Provider session cleanup unconfirmed; client quarantined and will be retried by recovery worker") from exc
             _MIRROR_ACTIVE.pop(key, None)
             if _pool is not None:
