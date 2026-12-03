@@ -100,8 +100,9 @@ def _urls(msg):
 
 
 class MstSession:
-    def __init__(self, client):
+    def __init__(self, client, target_bot=None):
         self.c = client
+        self.target_bot = (target_bot or MST_BOT).strip().lstrip('@')
         self.qr_msg_id = None
         self.quote_msg_id = None
         self.quote_text = ""
