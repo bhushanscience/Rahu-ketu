@@ -747,9 +747,25 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         fn = USER_ACTIONS.get(action)
     if fn:
-        await fn(update, context, args)
+        try:
+            await fn(update, context, args)
+        except BadRequest as e:
+            # Telegram callback queries expire quickly. A stale button press
+            # must not crash the update handler or interrupt the bot.
+            message = str(e).lower()
+            if "query is too old" in message or "query id is invalid" in message:
+                log.info("Ignoring expired callback query for user %s", uid)
+                return
+            raise
     else:
-        await q.answer()
+        try:
+            await q.answer()
+        except BadRequest as e:
+            message = str(e).lower()
+            if "query is too old" in message or "query id is invalid" in message:
+                log.info("Ignoring expired unknown callback query for user %s", uid)
+                return
+            raise
 
 
 # --------------------------------------------------------------------------- #
