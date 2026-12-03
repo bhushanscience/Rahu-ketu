@@ -889,6 +889,8 @@ async def menu_action(update, ctx, act):
         old = STATE.get(uid, {})
         if old.get("s") == "mst_mirror":
             await mirror_queue_finish(ctx.bot, uid, "cancelled")
+        elif old.get("s") == "instamart_mirror":
+            await instamart.mirror_close(str(uid))
         elif old.get("s") == "mst_waiting":
             await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'", uid)
             STATE.pop(uid, None)
@@ -1768,7 +1770,7 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
     st = STATE.get(uid, {})
-    if st.get("s") != "mst_mirror":
+    if st.get("s") not in ("mst_mirror", "instamart_mirror"):
         return
     if st.get("busy"):
         return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
@@ -1778,7 +1780,10 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kind = "video" if m.video else "audio" if m.audio else "document"
     st["busy"] = True
     await m.reply_text("⚡ File mil gayi. Upload aur provider processing background mein chal rahi hai; response isi chat mein aayega.")
-    spawn(mirror_process_media(ctx.bot, uid, m, obj, kind))
+    if st.get("s") == "instamart_mirror":
+        spawn(instamart_process_media(ctx.bot, uid, m, obj))
+    else:
+        spawn(mirror_process_media(ctx.bot, uid, m, obj, kind))
 
 
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1788,14 +1793,15 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ADMIN_PENDING.pop(uid)
         await put_setting("palace_qr", m.photo[-1].file_id)
         await m.reply_text("✅ Palace QR save ho gaya.")
-    elif STATE.get(uid, {}).get("s") == "mst_mirror":
+    elif STATE.get(uid, {}).get("s") in ("mst_mirror", "instamart_mirror"):
         st = STATE[uid]
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
         obj = m.photo[-1]
         st["busy"] = True
         await m.reply_text("⚡ Photo mil gayi. Provider ko background mein bhej raha hoon; response isi chat mein aayega.")
-        spawn(mirror_process_media(ctx.bot, uid, m, obj, "photo"))
+        if st.get("s") == "instamart_mirror": spawn(instamart_process_media(ctx.bot, uid, m, obj))
+        else: spawn(mirror_process_media(ctx.bot, uid, m, obj, "photo"))
     elif not await is_admin(uid):
         expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND (payment_stage='orphaned' OR (payment_qr_requested_at IS NOT NULL AND (payment_deadline_at IS NULL OR payment_deadline_at < now()))) ORDER BY id DESC LIMIT 1", uid)
         if expired:
