@@ -588,6 +588,19 @@ async def instamart_process_action(bot, uid, text, choice):
         if uid in STATE: STATE[uid]["busy"] = False
         await bot.send_message(uid, "⚠️ Instamart response nahi mila. Dobara try karein.")
 
+async def instamart_process_media(bot, uid, message, obj):
+    try:
+        file = await obj.get_file()
+        data = bytes(await file.download_as_bytearray())
+        updates = await instamart.mirror_send_media(str(uid), data, message.caption or "", getattr(obj, "file_name", None) or "customer-upload.bin")
+        if STATE.get(uid, {}).get("s") == "instamart_mirror":
+            STATE[uid]["busy"] = False
+            await deliver_instamart_mirror(bot, uid, updates)
+    except Exception:
+        log.exception("Instamart media relay failed")
+        if uid in STATE: STATE[uid]["busy"] = False
+        await bot.send_message(uid, "⚠️ File Instamart tak nahi pahunchi. Dobara try karein.")
+
 async def mirror_queue_start(bot, uid):
     uid = int(uid)
     STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
