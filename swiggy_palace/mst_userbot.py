@@ -358,6 +358,8 @@ class MstSession:
 # ---------------- account pool + public functions ----------------
 _pool = None
 _active = {}
+_MST_CLIENTS_BY_ID = {}
+_MST_BLOCKED_ACCOUNTS = {x.strip() for x in os.environ.get("MST_BLOCKED_ACCOUNTS", "").split(",") if x.strip()}
 _MIRROR_RECOVERY_TASK = None
 _MIRROR_RECOVERY_LOCK = None
 _MIRROR_RECOVERY_INTERVAL = min(5, max(1, int(os.environ.get("MST_MIRROR_RECOVERY_INTERVAL", "5"))))
@@ -365,7 +367,7 @@ _MIRROR_RECOVERY_MAX_WAIT = max(60, int(os.environ.get("MST_MIRROR_RECOVERY_MAX_
 
 
 async def init():
-    global _pool
+    global _pool, _MST_CLIENTS_BY_ID
     if _pool is not None:
         _ensure_mirror_recovery_task()
         return
@@ -373,9 +375,12 @@ async def init():
         raise RuntimeError("SESSION_STRINGS khali hai (python mst_userbot.py login se banao)")
     q = asyncio.Queue()
     seen_accounts = set()
+    connected = []
+    _MST_CLIENTS_BY_ID = {}
     for session_string in SESSION_STRINGS:
         c = TelegramClient(StringSession(session_string), API_ID, API_HASH)
         await c.connect()
+        connected.append(c)
         if not await c.is_user_authorized():
             await c.disconnect()
             raise RuntimeError("Ek session string valid nahi hai, dubara login karo")
@@ -393,7 +398,13 @@ async def init():
                 "alag authorized account session use karo."
             )
         seen_accounts.add(me.id)
-        q.put_nowait(c)
+        account_id = "tg-" + str(me.id)
+        c._mst_account_id = account_id
+        _MST_CLIENTS_BY_ID[account_id] = c
+        if account_id not in _MST_BLOCKED_ACCOUNTS:
+            q.put_nowait(c)
+        else:
+            await c.disconnect()
     _pool = q
     _ensure_mirror_recovery_task()
 
@@ -1101,6 +1112,61 @@ async def central_snapshot(limit=100):
     return await _CENTRAL_REFRESH_TASK
 
 
+async def pause_account(account_id):
+    """Pause one idle provider account without interrupting an active order/session."""
+    await init()
+    account_id = str(account_id)
+    client = _MST_CLIENTS_BY_ID.get(account_id)
+    if client is None:
+        raise MstError("MST account ID runtime me nahi mila.")
+    if any(session.c is client for session in _active.values()) or any(session.c is client for session in _MIRROR_ACTIVE.values()):
+        raise MstError("Is account par active order/session hai; complete hone ke baad pause karein.")
+    if _client_is_quarantined(client):
+        raise MstError("Quarantined account ko pause nahi kar sakte; pehle recovery complete hone dein.")
+    if account_id in _MST_BLOCKED_ACCOUNTS:
+        return True
+    if _pool is None:
+        raise MstError("MST pool initialized nahi hai.")
+    retained, found = [], False
+    while not _pool.empty():
+        item = _pool.get_nowait()
+        if item is client:
+            found = True
+        else:
+            retained.append(item)
+    for item in retained:
+        _pool.put_nowait(item)
+    if not found:
+        raise MstError("Account abhi kisi background request me leased hai; thodi der baad pause karein.")
+    _MST_BLOCKED_ACCOUNTS.add(account_id)
+    try:
+        await client.disconnect()
+    except Exception:
+        log.exception("Could not disconnect paused MST account %s", account_id)
+    return True
+
+
+async def unpause_account(account_id):
+    """Reconnect and return a previously paused account exactly once."""
+    await init()
+    account_id = str(account_id)
+    client = _MST_CLIENTS_BY_ID.get(account_id)
+    if client is None:
+        raise MstError("MST account ID runtime me nahi mila.")
+    if account_id not in _MST_BLOCKED_ACCOUNTS:
+        return True
+    if any(session.c is client for session in _active.values()) or any(session.c is client for session in _MIRROR_ACTIVE.values()):
+        raise MstError("Account par active session hai; pehle settle karein.")
+    if not client.is_connected():
+        await client.connect()
+    if not await client.is_user_authorized():
+        raise MstError("Telegram account authorized nahi hai.")
+    _MST_BLOCKED_ACCOUNTS.discard(account_id)
+    if _pool is not None and not any(item is client for item in list(_pool._queue)):
+        _pool.put_nowait(client)
+    return True
+
+
 async def userbot_status():
     """Safe runtime capacity snapshot for the MST AI Manager; never exposes session data."""
     await init()
@@ -1115,6 +1181,19 @@ async def userbot_status():
         "parallel_order_capacity": min(MAX_PARALLEL_ORDER_TARGET, len(SESSION_STRINGS)),
         "queue_wait_seconds": MST_QUEUE_WAIT_SECONDS,
         "mirror_start_wait_seconds": MST_MIRROR_START_WAIT_SECONDS,
+        "accounts": [
+            {
+                "account_id": account_id,
+                "status": (
+                    "paused" if account_id in _MST_BLOCKED_ACCOUNTS else
+                    "quarantined" if _client_is_quarantined(client) else
+                    "active" if any(session.c is client for session in _active.values()) or any(session.c is client for session in _MIRROR_ACTIVE.values()) else
+                    "idle" if _pool is not None and any(item is client for item in list(_pool._queue)) else
+                    "leased"
+                ),
+            }
+            for account_id, client in _MST_CLIENTS_BY_ID.items()
+        ],
     }
 
 
@@ -1308,7 +1387,7 @@ async def send_typing_action(peer_id, seconds=2):
 
 async def shutdown():
     """Stop the recovery loop and disconnect pooled Telethon clients cleanly."""
-    global _pool, _MIRROR_RECOVERY_TASK, _CENTRAL_REFRESH_TASK
+    global _pool, _MIRROR_RECOVERY_TASK, _CENTRAL_REFRESH_TASK, _MST_CLIENTS_BY_ID
     task = _MIRROR_RECOVERY_TASK
     _MIRROR_RECOVERY_TASK = None
     if task:
@@ -1330,6 +1409,7 @@ async def shutdown():
     _MIRROR_ACTIVE.clear()
     _MIRROR_QUARANTINED.clear()
     _pool = None
+    _MST_CLIENTS_BY_ID = {}
     for client in clients:
         try:
             await client.disconnect()
