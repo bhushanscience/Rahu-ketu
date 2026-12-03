@@ -473,7 +473,7 @@ async def _requeue_mirror_request(bot, uid, reason):
     try:
         await bot.send_message(
             uid,
-            "⚠️ MST session reset ho raha hai. Aapka current slot release kar diya gaya hai; next customer ki baari process hogi. Aap baad mein Order Services dobara start kar sakte hain.",
+            "⚠️ Abhi Order Services available nahi hai. Aapka current slot release kar diya gaya hai; next customer ki baari process hogi. Kripya baad mein dobara try karein.",
             reply_markup=await menu_keyboard(),
         )
     except Exception:
