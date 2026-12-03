@@ -987,19 +987,46 @@ async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
 
 # --------------------------------------------------------------------------- #
 async def post_init(app: Application):
-    global pool
+    global pool, POLLING_LOCK_CONN
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
-    await pool.execute(SCHEMA)
-    ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
-    await app.bot.set_my_commands([BotCommand("start", "Main menu"), BotCommand("swiggy", "Swiggy order menu"),
-                                   BotCommand("admin", "Admin panel"), BotCommand("cancel", "Cancel current action")])
-    await doremon.initialize_shared(app, OWNER_ID, ADMINS)
-    log.info("Unified Rahu Ketu bot ready.")
+    POLLING_LOCK_CONN = await pool.acquire()
+    locked = await POLLING_LOCK_CONN.fetchval("SELECT pg_try_advisory_lock($1)", POLLING_LOCK_ID)
+    if not locked:
+        await pool.release(POLLING_LOCK_CONN)
+        POLLING_LOCK_CONN = None
+        await pool.close()
+        pool = None
+        raise RuntimeError("Another unified Rahu Ketu bot process already owns this database polling lock.")
+    try:
+        await pool.execute(SCHEMA)
+        ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
+        await app.bot.set_my_commands([BotCommand("start", "Main menu"), BotCommand("swiggy", "Swiggy order menu"),
+                                       BotCommand("admin", "Admin panel"), BotCommand("cancel", "Cancel current action")])
+        await doremon.initialize_shared(app, OWNER_ID, ADMINS)
+        log.info("Unified Rahu Ketu bot ready; single-poller lock acquired.")
+    except Exception:
+        await POLLING_LOCK_CONN.execute("SELECT pg_advisory_unlock($1)", POLLING_LOCK_ID)
+        await pool.release(POLLING_LOCK_CONN)
+        POLLING_LOCK_CONN = None
+        await pool.close()
+        pool = None
+        raise
 
 
 async def post_shutdown(app: Application):
-    await doremon.shutdown_shared()
-    await pool.close()
+    global pool, POLLING_LOCK_CONN
+    try:
+        await doremon.shutdown_shared()
+    finally:
+        if POLLING_LOCK_CONN is not None:
+            try:
+                await POLLING_LOCK_CONN.execute("SELECT pg_advisory_unlock($1)", POLLING_LOCK_ID)
+            finally:
+                await pool.release(POLLING_LOCK_CONN)
+                POLLING_LOCK_CONN = None
+        if pool is not None:
+            await pool.close()
+            pool = None
 
 
 def main():
