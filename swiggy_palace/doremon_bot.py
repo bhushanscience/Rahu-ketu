@@ -30,6 +30,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import mst_userbot as mst
+import instamart_mirror as instamart
 import zoner_ai
 import tg_ai_control_adapter as tg_ai_control
 
@@ -126,16 +127,17 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🛒 Place Order", "📦 My Orders"],
-    ["🍽️ Order Services", "🎁 Offers"],
-    ["💬 Support", "⭐ Rate Us"],
-    ["💝 Tip", "📞 Contact"],
-    ["ℹ️ Help", "❌ Cancel"],
+    ["🍽️ Order Services", "🛍️ Instamart Order"],
+    ["🎁 Offers", "💬 Support"],
+    ["⭐ Rate Us", "💝 Tip"],
+    ["📞 Contact", "ℹ️ Help"],
+    ["❌ Cancel"],
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_field_placeholder="Choose an option")
 ACTION = {
     "🛒 Place Order": "new", "📦 My Orders": "mine", "🎁 Offers": "offer",
     "💬 Support": "support", "⭐ Rate Us": "rate", "💝 Tip": "tip",
-    "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror",
+    "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🛍️ Instamart Order": "instamart",
     "❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
@@ -532,6 +534,73 @@ async def _requeue_mirror_request(bot, uid, reason):
     return order_id
 
 
+async def instamart_start(bot, uid):
+    STATE[uid] = {"s": "instamart_mirror", "busy": True, "mirror_map": {}}
+    try:
+        updates = await instamart.mirror_start(str(uid))
+        if STATE.get(uid, {}).get("s") != "instamart_mirror":
+            await instamart.mirror_close(str(uid)); return
+        STATE[uid]["busy"] = False
+        await bot.send_message(uid, "🛍️ Instamart connection ready.")
+        await deliver_instamart_mirror(bot, uid, updates)
+    except Exception:
+        STATE.pop(uid, None)
+        log.exception("Instamart mirror startup failed")
+        await bot.send_message(uid, "⚠️ Instamart abhi connect nahi ho saka. Thodi der baad try karein.", reply_markup=await menu_keyboard())
+
+async def deliver_instamart_mirror(bot, uid, updates):
+    st = STATE.get(uid)
+    if not st or st.get("s") != "instamart_mirror": return
+    latest, mid = [], None
+    for item in (updates or [])[:10]:
+        body, media = (item.get("text") or "").strip(), item.get("media")
+        if media:
+            if item.get("media_kind") == "photo": await bot.send_photo(uid, media, caption=body[:900])
+            else: await bot.send_document(uid, media, caption=body[:900])
+        elif body: await bot.send_message(uid, body[:3900], disable_web_page_preview=False)
+        if item.get("buttons"): latest, mid = item["buttons"], int(item["message_id"])
+    if latest:
+        keyboard, mapping = [], {}
+        for row in latest[:8]:
+            labels = []
+            for b in row[:4]:
+                label = (b.get("text") or "Continue").strip()[:60]
+                if label:
+                    labels.append(label)
+                    mapping[label] = {"message_id": mid, "row": int(b.get("row",0)), "col": int(b.get("col",0)), "url": b.get("url")}
+            if labels: keyboard.append(labels)
+        keyboard.append(["⬅️ Main Menu"])
+        st["mirror_map"] = mapping
+        await bot.send_message(uid, "🛍️ Instamart • Options", reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True))
+
+async def instamart_process_action(bot, uid, text, choice):
+    try:
+        if choice and choice.get("url"):
+            await bot.send_message(uid, str(choice["url"]), disable_web_page_preview=True)
+            STATE.get(uid, {})["busy"] = False; return
+        if choice: updates = await instamart.mirror_click(str(uid), choice["message_id"], choice["row"], choice["col"])
+        else: updates = await instamart.mirror_send(str(uid), text)
+        if STATE.get(uid, {}).get("s") == "instamart_mirror":
+            STATE[uid]["busy"] = False
+            await deliver_instamart_mirror(bot, uid, updates)
+    except Exception:
+        log.exception("Instamart mirror action failed")
+        if uid in STATE: STATE[uid]["busy"] = False
+        await bot.send_message(uid, "⚠️ Instamart response nahi mila. Dobara try karein.")
+
+async def instamart_process_media(bot, uid, message, obj):
+    try:
+        file = await obj.get_file()
+        data = bytes(await file.download_as_bytearray())
+        updates = await instamart.mirror_send_media(str(uid), data, message.caption or "", getattr(obj, "file_name", None) or "customer-upload.bin")
+        if STATE.get(uid, {}).get("s") == "instamart_mirror":
+            STATE[uid]["busy"] = False
+            await deliver_instamart_mirror(bot, uid, updates)
+    except Exception:
+        log.exception("Instamart media relay failed")
+        if uid in STATE: STATE[uid]["busy"] = False
+        await bot.send_message(uid, "⚠️ File Instamart tak nahi pahunchi. Dobara try karein.")
+
 async def mirror_queue_start(bot, uid):
     uid = int(uid)
     STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
@@ -833,6 +902,8 @@ async def menu_action(update, ctx, act):
         old = STATE.get(uid, {})
         if old.get("s") == "mst_mirror":
             await mirror_queue_finish(ctx.bot, uid, "cancelled")
+        elif old.get("s") == "instamart_mirror":
+            await instamart.mirror_close(str(uid))
         elif old.get("s") == "mst_waiting":
             await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'", uid)
             STATE.pop(uid, None)
@@ -840,6 +911,13 @@ async def menu_action(update, ctx, act):
         STATE.pop(uid, None)
         ADMIN_PENDING.pop(uid, None)
         return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=await menu_keyboard())
+    if act == "instamart":
+        old_state = STATE.get(uid, {})
+        if old_state.get("s") == "mst_mirror": await mirror_queue_finish(ctx.bot, uid, "completed")
+        elif old_state.get("s") == "mst_waiting":
+            await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
+        STATE.pop(uid, None)
+        return await instamart_start(ctx.bot, uid)
     old = STATE.get(uid, {})
     if old.get("s") == "mst_mirror" and act == "mst_mirror":
         return await m.reply_text("🍽️ Aapka Order Services session already active hai.")
@@ -1450,6 +1528,16 @@ async def user_input(update, ctx, uid, t):
         await m.reply_text(await setting("copy_ticket_received", "✅ Aapka message support team ko mil gaya hai. Reply isi chat mein aayega."))
         await support_ai_reply(ctx.bot, tid, uid, t)
         return
+    if s == "instamart_mirror":
+        if t == "⬅️ Main Menu":
+            await instamart.mirror_close(str(uid)); STATE.pop(uid, None)
+            return await m.reply_text("Main menu open hai.", reply_markup=await menu_keyboard())
+        if st.get("busy"): return await m.reply_text("⏳ Instamart request process ho rahi hai.")
+        choice = st.get("mirror_map", {}).get(t)
+        st["busy"] = True
+        await m.reply_text("⚡ Instamart request bhej di hai; response yahin aayega.")
+        spawn(instamart_process_action(ctx.bot, uid, t, choice))
+        return
     if s == "mst_mirror" and not st.get("busy"):
         await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
     if s == "mst_waiting":
@@ -1695,7 +1783,7 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
     st = STATE.get(uid, {})
-    if st.get("s") != "mst_mirror":
+    if st.get("s") not in ("mst_mirror", "instamart_mirror"):
         return
     if st.get("busy"):
         return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
@@ -1705,7 +1793,10 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kind = "video" if m.video else "audio" if m.audio else "document"
     st["busy"] = True
     await m.reply_text("⚡ File mil gayi. Upload aur provider processing background mein chal rahi hai; response isi chat mein aayega.")
-    spawn(mirror_process_media(ctx.bot, uid, m, obj, kind))
+    if st.get("s") == "instamart_mirror":
+        spawn(instamart_process_media(ctx.bot, uid, m, obj))
+    else:
+        spawn(mirror_process_media(ctx.bot, uid, m, obj, kind))
 
 
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1715,14 +1806,15 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ADMIN_PENDING.pop(uid)
         await put_setting("palace_qr", m.photo[-1].file_id)
         await m.reply_text("✅ Palace QR save ho gaya.")
-    elif STATE.get(uid, {}).get("s") == "mst_mirror":
+    elif STATE.get(uid, {}).get("s") in ("mst_mirror", "instamart_mirror"):
         st = STATE[uid]
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
         obj = m.photo[-1]
         st["busy"] = True
         await m.reply_text("⚡ Photo mil gayi. Provider ko background mein bhej raha hoon; response isi chat mein aayega.")
-        spawn(mirror_process_media(ctx.bot, uid, m, obj, "photo"))
+        if st.get("s") == "instamart_mirror": spawn(instamart_process_media(ctx.bot, uid, m, obj))
+        else: spawn(mirror_process_media(ctx.bot, uid, m, obj, "photo"))
     elif not await is_admin(uid):
         expired = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status='rejected' AND (payment_stage='orphaned' OR (payment_qr_requested_at IS NOT NULL AND (payment_deadline_at IS NULL OR payment_deadline_at < now()))) ORDER BY id DESC LIMIT 1", uid)
         if expired:
