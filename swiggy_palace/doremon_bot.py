@@ -3628,4 +3628,4 @@ async def shutdown_shared():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit("This module is part of the unified runtime. Start only with: python bot.py")
