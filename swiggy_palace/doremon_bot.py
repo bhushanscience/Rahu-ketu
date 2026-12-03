@@ -1483,6 +1483,13 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
     t = (m.text or "").strip()
+    if not await is_admin(uid):
+        blocked, reason = await is_customer_blocked(uid)
+        if blocked:
+            return await m.reply_text(
+                "Aapka account temporarily restricted hai. Reason: " + str(reason or "policy review"),
+                reply_markup=await menu_keyboard(),
+            )
     if await is_admin(uid) and uid not in ADMIN_PENDING and uid not in STATE:
         low = t.lower()
         if low in ("central", "central system", "summary", "all summary", "sabhi bots ka status batao", "sabhi ka summary"):
@@ -1526,12 +1533,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if await zoner_confirm_pending(update, ctx.bot, t):
             return
         return await zoner_handle(update, t)
-    # Customer-facing AI is intentionally ticket-scoped. Unmatched messages
-    # must not start an AI-managed conversation outside Support.
-    return await m.reply_text(
-        "ℹ️ Swagger Support sirf Support Ticket ke andar reply karta hai. Madad ke liye Support option chunein.",
-        reply_markup=await menu_keyboard(),
-    )
+    # ZoNer AI handles ordinary private customer chat as well as ticket
+    # support. Order/payment changes remain read-only and are escalated.
+    return await zoner_customer_reply(update, ctx, t)
 
 
 async def user_input(update, ctx, uid, t):
@@ -3488,8 +3492,10 @@ async def should_handle_text(update: Update) -> bool:
         return True
     if await is_admin(uid):
         return True
-    blocked, _reason = await is_customer_blocked(uid)
-    return blocked
+    # The unified bot owns all remaining private text. This lets normal
+    # customer chat reach ZoNer AI without requiring an /ai command while
+    # preserving Shop's explicit pending-input flow in the root handler.
+    return True
 
 
 def should_handle_media(update: Update) -> bool:
