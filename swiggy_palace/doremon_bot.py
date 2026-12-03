@@ -2442,6 +2442,7 @@ async def panel_kb():
         [B(f"⚙️ Active ({c.get('active', 0)})", "p:list:active"), B(f"✅ Completed ({c.get('completed', 0)})", "p:list:completed")],
         [B(f"❌ Rejected ({c.get('rejected', 0)})", "p:list:rejected"), B(f"🎫 Tickets ({t})", "p:tickets")],
         [B("💸 Refund Requests", "p:refunds")],
+        [B("📊 Web Dashboard", "p:dashboard")],
         [B("👥 Customers", "p:cust"), B("📊 Reports", "p:report")],
         [B("🎧 Support Control", "p:support")],
         [B("🛵 Rider Manager", "p:riders")],
@@ -3251,6 +3252,7 @@ async def initialize_shared(application: Application, root_owner_id: int, root_a
         spawn(tgai_maintenance_worker())
         log.info("Doremon handlers attached to unified Telegram Application")
     except Exception:
+        await stop_optional_dashboard()
         await db.close()
         db = None
         raise
