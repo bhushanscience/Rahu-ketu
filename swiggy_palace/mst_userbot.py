@@ -861,9 +861,9 @@ async def mirror_start(user_key, wait_free=None):
     except Exception as start_exc:
         _MIRROR_ACTIVE.pop(key, None)
         try:
-            await client.send_message(session.peer or MST_BOT, "/cancel")
+            await client.send_message(session.peer or MST_BOT, "/start")
             if not await _wait_for_provider_home(client, peer=session.peer, timeout=20):
-                raise MstError("Provider home menu was not confirmed after partial-session cleanup")
+                raise MstError("Provider home menu was not confirmed after partial-session /start reset")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
             _quarantine_mirror_client(client, cleanup_exc, user_key=key)
