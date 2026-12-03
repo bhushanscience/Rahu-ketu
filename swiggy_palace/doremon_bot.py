@@ -2496,9 +2496,19 @@ async def panel_cb(q, ctx, p):
         try:
             if action == "pause":
                 await mst.pause_account(account_id)
+                await db.execute(
+                    "INSERT INTO dm_settings(key,value) VALUES('mst_blocked_accounts',$1) "
+                    "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                    ",".join(sorted(mst._MST_BLOCKED_ACCOUNTS)),
+                )
                 message = f"Account {account_id} pause ho gaya."
             elif action == "resume":
                 await mst.unpause_account(account_id)
+                await db.execute(
+                    "INSERT INTO dm_settings(key,value) VALUES('mst_blocked_accounts',$1) "
+                    "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                    ",".join(sorted(mst._MST_BLOCKED_ACCOUNTS)),
+                )
                 message = f"Account {account_id} unpause ho gaya."
             else:
                 return await q.message.reply_text("Unknown MST account action.")
@@ -3252,6 +3262,9 @@ async def initialize_shared(application: Application, root_owner_id: int, root_a
         await db.execute(SCHEMA)
         OWNER_IDS.add(int(root_owner_id))
         await tg_ai_control.init(db)
+        saved_blocked = await db.fetchval("SELECT value FROM dm_settings WHERE key='mst_blocked_accounts'")
+        if saved_blocked:
+            mst._MST_BLOCKED_ACCOUNTS.update(x.strip() for x in str(saved_blocked).split(",") if x.strip())
         await start_optional_dashboard()
         for admin_id in set(root_admin_ids or ()):
             await sync_admin(int(admin_id), True, int(root_owner_id))
