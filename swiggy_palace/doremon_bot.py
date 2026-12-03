@@ -302,6 +302,24 @@ async def is_owner(user_id):
     return int(user_id) in OWNER_IDS
 
 
+async def is_customer_blocked(uid):
+    row = await db.fetchrow(
+        "SELECT is_blocked,blocked_until,block_reason FROM dm_users WHERE id=$1",
+        int(uid),
+    )
+    if not row or not row["is_blocked"]:
+        return False, None
+    if row["blocked_until"] is not None:
+        expired = await db.fetchval("SELECT $1::timestamptz <= now()", row["blocked_until"])
+        if expired:
+            await db.execute(
+                "UPDATE dm_users SET is_blocked=FALSE,blocked_until=NULL,block_reason=NULL WHERE id=$1",
+                int(uid),
+            )
+            return False, None
+    return True, row["block_reason"]
+
+
 async def is_admin(user_id):
     uid = int(user_id)
     if uid in OWNER_IDS:
@@ -2988,6 +3006,49 @@ async def panel_cb(q, ctx, p):
 
 
 
+async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    actor = update.effective_user.id
+    if not await is_admin(actor) or len(ctx.args) < 2 or not ctx.args[0].isdigit():
+        return await update.effective_message.reply_text("Admin format: /block USER_ID reason")
+    target = int(ctx.args[0])
+    if target in OWNER_IDS:
+        return await update.effective_message.reply_text("Owner/admin account ko block nahi kar sakte.")
+    reason = " ".join(ctx.args[1:]).strip()[:500]
+    await db.execute("INSERT INTO dm_users(id) VALUES($1) ON CONFLICT(id) DO NOTHING", target)
+    row = await db.fetchrow(
+        """UPDATE dm_users
+           SET restriction_count=restriction_count+1,is_blocked=TRUE,block_reason=$2,
+               blocked_until=now()+make_interval(mins => LEAST(480,(15*power(2,LEAST(restriction_count,5)))::int))
+           WHERE id=$1 RETURNING restriction_count,blocked_until""",
+        target, reason,
+    )
+    await ctx.bot.send_message(
+        target,
+        f"Your account is temporarily restricted. Reason: {reason}. Restriction ends at {row['blocked_until'].isoformat()}.",
+    )
+    return await update.effective_message.reply_text(
+        f"User {target} restricted for escalation level {row['restriction_count']}; ends {row['blocked_until']}."
+    )
+
+
+async def cmd_unblock(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    actor = update.effective_user.id
+    if not await is_admin(actor) or not ctx.args or not ctx.args[0].isdigit():
+        return await update.effective_message.reply_text("Admin format: /unblock USER_ID")
+    target = int(ctx.args[0])
+    result = await db.execute(
+        "UPDATE dm_users SET is_blocked=FALSE,blocked_until=NULL,block_reason=NULL WHERE id=$1 AND is_blocked=TRUE",
+        target,
+    )
+    if not result.endswith("1"):
+        return await update.effective_message.reply_text("User restricted list mein nahi mila.")
+    try:
+        await ctx.bot.send_message(target, "Your temporary restriction has been lifted.")
+    except Exception:
+        pass
+    return await update.effective_message.reply_text(f"User {target} unblocked.")
+
+
 async def cmd_cancelorder(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user or len(ctx.args) < 2 or not ctx.args[0].isdigit():
@@ -3478,6 +3539,8 @@ async def initialize_shared(application: Application, root_owner_id: int, root_a
         application.add_handler(CommandHandler("o", cmd_order), group=1)
         application.add_handler(CommandHandler("refund", cmd_refund), group=1)
         application.add_handler(CommandHandler("cancelorder", cmd_cancelorder), group=1)
+        application.add_handler(CommandHandler("block", cmd_block), group=1)
+        application.add_handler(CommandHandler("unblock", cmd_unblock), group=1)
         application.add_handler(CommandHandler("tip", cmd_tip), group=1)
         application.add_handler(CommandHandler("rate", cmd_rate), group=1)
         application.add_handler(CommandHandler("central", central_command), group=1)
