@@ -1711,33 +1711,7 @@ async def post_init(app):
 
 
 def main(serve_health=True):
-    if serve_health:
-        threading.Thread(target=health_server, daemon=True).start()
-    if threading.current_thread() is not threading.main_thread():
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-    app = Application.builder().token(BOT_TOKEN).defaults(Defaults(parse_mode=ParseMode.HTML)).post_init(post_init).build()
-    app.add_handler(CommandHandler("start", start))
-    for name, fn in [("order", c_order), ("find", c_find), ("price", c_price), ("note", c_note), ("priority", c_priority),
-                     ("assign", c_assign), ("refund", c_refund), ("done", c_done), ("tickets", c_tickets), ("close", c_close),
-                     ("broadcast", c_broadcast), ("setoffer", c_setoffer), ("setwelcome", c_setwelcome),
-                     ("setcontact", c_setcontact), ("setcharge", c_setcharge), ("stats", c_stats), ("report", c_report),
-                     ("export", c_export), ("backup", c_backup), ("addadmin", c_addadmin), ("removeadmin", c_rmadmin),
-                     ("logs", c_logs), ("admin", admin_panel),
-                     ("reviews", c_reviews), ("delreview", c_delreview)]:
-        app.add_handler(CommandHandler(name, fn))
-    app.add_handler(TypeHandler(Update, gate), group=-1)
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("cancel", do_cancel))
-    app.add_handler(MessageHandler(MenuFilter(), menu_router))
-    app.add_handler(MessageHandler(filters.Document.FileExtension("json") & filters.CaptionRegex(r"^/restore"), do_restore))
-    app.add_handler(CallbackQueryHandler(cb))
-    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.IMAGE | filters.CONTACT) & ~filters.COMMAND, on_msg))
-    app.add_error_handler(on_error)
-    app.job_queue.run_repeating(auto_deliver, interval=60, first=30)
-    app.job_queue.run_repeating(maintenance, interval=3600, first=120)
-    app.job_queue.run_repeating(focus_expiry_job, interval=30, first=30)
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, stop_signals=None)
+    raise RuntimeError("Legacy Telegram runtime disabled. Start only the unified bot with: python bot.py")
 
 
 if __name__ == "__main__":
