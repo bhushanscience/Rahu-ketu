@@ -129,9 +129,9 @@ MENU = [
     ["🛒 Place Order", "📦 My Orders"],
     ["🍽️ Order Services", "🛍️ Instamart Order"],
     ["🎁 Offers", "💬 Support"],
-    ["💬 Support", "⭐ Rate Us"],
-    ["💝 Tip", "📞 Contact"],
-    ["ℹ️ Help", "❌ Cancel"],
+    ["⭐ Rate Us", "💝 Tip"],
+    ["📞 Contact", "ℹ️ Help"],
+    ["❌ Cancel"],
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_field_placeholder="Choose an option")
 ACTION = {
