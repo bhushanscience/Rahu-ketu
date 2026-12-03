@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import asyncpg
+from aiohttp import web
 from telegram import InlineKeyboardButton as _TelegramButton, InlineKeyboardMarkup as Mk, ReplyKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
@@ -58,6 +59,7 @@ db: asyncpg.Pool = None
 STATE = {}           # customer ka chalu step
 ADMIN_PENDING = {}   # admin ka agla text kis kaam ke liye hai
 TASKS = set()
+_dashboard_runner = None
 VERIFYING = set()
 AI_PENDING = {}  # admin_id -> action awaiting explicit confirmation
 CUSTOMER_AI_LAST = {}  # user_id -> monotonic timestamp for customer AI rate limiting
@@ -2460,6 +2462,12 @@ async def panel_cb(q, ctx, p):
     aid = q.from_user.id
     if act == "tgai":
         return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
+    if act == "dashboard":
+        url = os.environ.get("DASHBOARD_PUBLIC_URL", "").strip()
+        if not url:
+            port = os.environ.get("DASHBOARD_PORT", "8765")
+            url = f"http://127.0.0.1:{port}/"
+        return await q.message.reply_text("📊 Read-only admin dashboard:\n" + url)
     if act == "refunds":
         rows = await db.fetch(
             "SELECT id,order_id,user_id,reason,created_at FROM dm_refund_requests WHERE status='pending' ORDER BY created_at LIMIT 30"
@@ -3012,6 +3020,117 @@ async def tgai_maintenance_worker():
             log.exception("TG AI Control retention cleanup failed")
 
 
+
+# ---------------- optional read-only admin dashboard ----------------
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rahu Ketu Admin Dashboard</title><style>
+:root{color-scheme:dark}body{font:15px system-ui;background:#10131b;color:#eef2ff;margin:0;padding:20px}
+main{max-width:1100px;margin:auto}h1{font-size:22px}.card{background:#1b2230;border:1px solid #30394b;border-radius:12px;padding:14px;margin:10px 0}
+input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #46536a;background:#202a3b;color:#fff}
+button{cursor:pointer}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px;border-bottom:1px solid #30394b;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.muted{color:#9aa9c2}
+</style></head><body><main><h1>🌑 Rahu Ketu · Admin Dashboard</h1>
+<div class="card"><label>Admin access token <input id="token" type="password" autocomplete="current-password" placeholder="Dashboard token"></label>
+<button id="connect">Connect / Refresh</button><span id="status" class="muted"></span></div>
+<section id="summary" class="grid"></section><div class="card"><h2>Recent Swiggy Orders</h2><div style="overflow:auto"><table><thead><tr><th>Order</th><th>Customer</th><th>Status</th><th>Qty</th><th>Amount</th><th>Created</th></tr></thead><tbody id="orders"></tbody></table></div></div>
+<div class="card"><h2>Pending Refund Requests</h2><div id="refunds" class="muted">Connect to load.</div></div></main>
+<script>
+let auth="";
+async function api(path){const r=await fetch(path,{headers:{Authorization:"Bearer "+auth}});if(!r.ok)throw new Error("Access/API error "+r.status);return r.json()}
+function cell(row,value){const td=document.createElement("td");td.textContent=value??"-";row.appendChild(td)}
+async function load(){auth=document.getElementById("token").value;const status=document.getElementById("status");status.textContent="Loading…";
+try{const [summary,orders,refunds]=await Promise.all([api("/api/dashboard"),api("/api/orders"),api("/api/refunds")]);
+const root=document.getElementById("summary");root.replaceChildren();for(const [k,v] of Object.entries(summary)){const box=document.createElement("div");box.className="card";const label=document.createElement("div");label.className="muted";label.textContent=k.replaceAll("_"," ");const val=document.createElement("strong");val.textContent=String(v);box.append(label,val);root.append(box)}
+const body=document.getElementById("orders");body.replaceChildren();for(const o of orders){const tr=document.createElement("tr");cell(tr,"#"+o.id);cell(tr,o.customer_name||o.user_id);cell(tr,o.status);cell(tr,o.qty);cell(tr,o.price==null?"-":"₹"+o.price);cell(tr,o.created_at);body.append(tr)}
+const rf=document.getElementById("refunds");rf.replaceChildren();if(!refunds.length){rf.textContent="No pending requests"}else for(const item of refunds){const p=document.createElement("p");p.textContent="#"+item.id+" · Order #"+item.order_id+" · "+item.user_id+" · "+item.reason;rf.append(p)}
+status.textContent="Connected · read-only view";
+}catch(e){status.textContent=e.message}}
+document.getElementById("connect").addEventListener("click",load);
+</script></body></html>"""
+
+
+@web.middleware
+async def dashboard_auth(request, handler):
+    if request.path.startswith("/api/"):
+        token = os.environ.get("DASHBOARD_ADMIN_TOKEN", "")
+        supplied = request.headers.get("Authorization", "")
+        if not token:
+            return web.json_response({"error": "Dashboard token is not configured"}, status=503)
+        if not hmac.compare_digest(supplied, "Bearer " + token):
+            return web.json_response({"error": "Admin authentication required"}, status=401)
+    return await handler(request)
+
+
+async def dashboard_home(_request):
+    return web.Response(text=DASHBOARD_HTML, content_type="text/html")
+
+
+async def dashboard_health(_request):
+    return web.json_response({"ok": True, "service": "unified-rahuketu"})
+
+
+async def dashboard_summary(_request):
+    rows = await db.fetch("SELECT status,COUNT(*)::int AS count FROM dm_orders GROUP BY status")
+    summary = {str(r["status"]): int(r["count"]) for r in rows}
+    summary["open_tickets"] = int(await db.fetchval("SELECT COUNT(*) FROM dm_tickets WHERE status='open'") or 0)
+    summary["pending_refunds"] = int(await db.fetchval("SELECT COUNT(*) FROM dm_refund_requests WHERE status='pending'") or 0)
+    summary["quarantined_mst_clients"] = len(getattr(mst, "_MIRROR_QUARANTINED", []))
+    return web.json_response(summary)
+
+
+async def dashboard_orders(_request):
+    rows = await db.fetch(
+        """SELECT id,user_id,customer_name,status,qty,price,charge,created_at
+           FROM dm_orders WHERE interaction_type='food_order' ORDER BY id DESC LIMIT 100"""
+    )
+    return web.json_response([
+        {**dict(r), "created_at": r["created_at"].isoformat() if r["created_at"] else None}
+        for r in rows
+    ])
+
+
+async def dashboard_refunds(_request):
+    rows = await db.fetch(
+        "SELECT id,order_id,user_id,reason,created_at FROM dm_refund_requests "
+        "WHERE status='pending' ORDER BY created_at LIMIT 50"
+    )
+    return web.json_response([
+        {**dict(r), "created_at": r["created_at"].isoformat() if r["created_at"] else None}
+        for r in rows
+    ])
+
+
+async def start_optional_dashboard():
+    global _dashboard_runner
+    enabled = os.environ.get("DASHBOARD_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled:
+        return
+    if not os.environ.get("DASHBOARD_ADMIN_TOKEN", "").strip():
+        raise RuntimeError("DASHBOARD_ENABLED requires DASHBOARD_ADMIN_TOKEN")
+    app = web.Application(middlewares=[dashboard_auth])
+    app.router.add_get("/", dashboard_home)
+    app.router.add_get("/health", dashboard_health)
+    app.router.add_get("/api/dashboard", dashboard_summary)
+    app.router.add_get("/api/orders", dashboard_orders)
+    app.router.add_get("/api/refunds", dashboard_refunds)
+    _dashboard_runner = web.AppRunner(app, access_log=None)
+    await _dashboard_runner.setup()
+    host = os.environ.get("DASHBOARD_HOST", "127.0.0.1")
+    port = max(1024, min(65535, int(os.environ.get("DASHBOARD_PORT", "8765"))))
+    site = web.TCPSite(_dashboard_runner, host, port)
+    await site.start()
+    log.info("Optional read-only admin dashboard listening on %s:%s", host, port)
+
+
+async def stop_optional_dashboard():
+    global _dashboard_runner
+    if _dashboard_runner is not None:
+        await _dashboard_runner.cleanup()
+        _dashboard_runner = None
+
+
+
 # ---------------- shared unified runtime integration ----------------
 async def should_handle_text(update: Update) -> bool:
     """Route only Doremon-owned conversations/menu actions; leave Shop inputs alone."""
@@ -3090,6 +3209,7 @@ async def initialize_shared(application: Application, root_owner_id: int, root_a
         await db.execute(SCHEMA)
         OWNER_IDS.add(int(root_owner_id))
         await tg_ai_control.init(db)
+        await start_optional_dashboard()
         for admin_id in set(root_admin_ids or ()):
             await sync_admin(int(admin_id), True, int(root_owner_id))
         for owner_id in OWNER_IDS:
@@ -3138,6 +3258,7 @@ async def initialize_shared(application: Application, root_owner_id: int, root_a
 
 async def shutdown_shared():
     global db
+    await stop_optional_dashboard()
     tasks = list(TASKS)
     for task in tasks:
         task.cancel()
