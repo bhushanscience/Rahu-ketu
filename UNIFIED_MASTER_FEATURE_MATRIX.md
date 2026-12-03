@@ -58,7 +58,7 @@ Audit date: 2026-12-03
 - Late payment proofs are sent for manual reconciliation; rejected orders are not automatically reopened.
 - Refund requests are recorded and reviewed by admins; approval does not automatically transfer money.
 - Auto-delivery skips customers with open support tickets.
-- MST: healthy sessions are isolated from quarantined sessions; no customer waitlist is created if no provider sessions were configured.
+- MST: healthy sessions are isolated from quarantined sessions; no customer waitlist is created if no provider sessions were configured; admin pause/unpause controls persist blocked accounts and are covered by tests.
 - AI: Gemini/Groq/Refuseless failover with circuit breaker; normal private customer messages reach ZoNer AI without `/ai`; AI cannot mark payments verified or perform privileged actions without the existing admin confirmation workflow.
 - Admins: Shop and Doremon admin allowlists are synchronized.
 - Optional dashboard: read-only, bearer-token protected, disabled by default, and hosted in the same process without a second Telegram poller.
@@ -67,13 +67,13 @@ Audit date: 2026-12-03
 
 - Unified runtime compile/import checks: Python 3.11 and 3.12.
 - Swiggy Palace CI: PostgreSQL-backed schema and feature tests.
-- Latest completed run: 17 tests passed on Python 3.11 and 3.12; compile, unified import, schema idempotence, dashboard auth, AI failover/circuit breaker, MST pool readiness and shutdown are covered.
+- Latest completed run: 19 tests passed on Python 3.11 and 3.12; compile, unified import, single-poller enforcement, schema idempotence, dashboard auth, AI failover/circuit breaker, MST pool readiness, account pause/unpause and shutdown are covered.
 - These are code/schema tests, not live Telegram, live MST-provider, payment, or production-host tests.
 
 ## Remaining release gates
 
 - Complete selective review of the legacy Swiggy Palace dashboard's write operations and any unique role-based permission behavior before porting them; current dashboard is read-only and the Telegram admin panel remains authoritative.
-- Finish account-specific MST pause/unpause controls from the hardening branch if they are required; current safety-critical quarantine and shutdown protections are integrated.
+- The legacy Swiggy Palace web dashboard's write APIs and any web-only role permissions are not ported; equivalent operational controls remain in the unified Telegram admin panel. The optional dashboard in this branch is read-only.
 - Run end-to-end Telegram tests with test bot credentials and a disposable PostgreSQL database; validate live MST behavior only in an explicitly approved test environment.
 - Prepare a migration/rollback checklist for the existing Termux database before production replacement.
 - Do not switch, stop, or deploy the running Termux bot until a separate explicit production-switch approval is given.
