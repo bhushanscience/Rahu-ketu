@@ -3522,17 +3522,22 @@ async def sync_admin(user_id: int, active: bool, actor_id: int = 0):
     uid = int(user_id)
     if uid in OWNER_IDS:
         return False
-    root = __import__("sys").modules.get("bot")
+    modules = __import__("sys").modules
+    # When launched as `python bot.py`, Python registers the entrypoint as
+    # __main__, not as an importable "bot" module. Support both execution modes
+    # so live admin changes reach the Shop permission cache immediately.
+    root = modules.get("bot") or modules.get("__main__")
+    root_admins = getattr(root, "ADMINS", None)
     if active:
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING", uid, int(actor_id or uid))
         await db.execute("INSERT INTO admins(user_id) VALUES($1) ON CONFLICT(user_id) DO NOTHING", uid)
-        if root is not None:
-            root.ADMINS.add(uid)
+        if isinstance(root_admins, set):
+            root_admins.add(uid)
         return True
     result = await db.execute("DELETE FROM dm_admins WHERE user_id=$1", uid)
     await db.execute("DELETE FROM admins WHERE user_id=$1", uid)
-    if root is not None:
-        root.ADMINS.discard(uid)
+    if isinstance(root_admins, set):
+        root_admins.discard(uid)
     return result.endswith("1")
 
 
