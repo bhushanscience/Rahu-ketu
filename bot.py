@@ -15,6 +15,8 @@ import time
 from decimal import Decimal, InvalidOperation
 from html import escape
 
+from swiggy_palace import doremon_bot as doremon
+
 import asyncpg
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
@@ -139,6 +141,7 @@ async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str, pro
 def main_menu(uid: int) -> InlineKeyboardMarkup:
     rows = [
         [B("🛒 Shop Now", "u:shop", P)],
+        [B("🍽️ Swiggy Order", "d:menu", S)],
         [B("📦 My Orders", "u:orders", P), B("💳 Add Funds", "u:addfunds", S)],
         [B("🎁 Referral", "u:ref", S), B("👤 Profile", "u:profile", P)],
         [B("🆘 Support", "u:support", P), B("ℹ️ Help", "u:help", P)],
@@ -736,6 +739,8 @@ async def a_freeb(update, context, args):
 # --------------------------------------------------------------------------- #
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    if q.data.startswith("d:"):
+        return await doremon.cb(update, context)
     scope, action, *args = q.data.split(":")
     uid = update.effective_user.id
     if scope == "a":
@@ -957,6 +962,10 @@ ADMIN_AWAIT = set(AWAIT) - {"topup_amount", "topup_shot"}
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     aw = context.user_data.pop("await", None)
     uid = update.effective_user.id
+    if not aw and await doremon.should_handle_text(update):
+        return
+    if not aw and doremon.should_handle_media(update):
+        return
     if not aw:
         return await update.message.reply_text("Use the menu 👇", reply_markup=main_menu(uid))
     kind, extra = aw
@@ -980,10 +989,12 @@ async def post_init(app: Application):
     ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
     await app.bot.set_my_commands([BotCommand("start", "Main menu"), BotCommand("admin", "Admin panel"),
                                    BotCommand("cancel", "Cancel current action")])
-    log.info("ZONER SHOP ready.")
+    await doremon.initialize_shared(app, OWNER_ID)
+    log.info("Unified Rahu Ketu bot ready.")
 
 
 async def post_shutdown(app: Application):
+    await doremon.shutdown_shared()
     await pool.close()
 
 
