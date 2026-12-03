@@ -7,6 +7,8 @@ import base64
 import json
 import os
 import random
+import time
+from dataclasses import dataclass
 
 import aiohttp
 
@@ -44,6 +46,20 @@ CUSTOMER_SYSTEM_INSTRUCTION = (
 AI_PROVIDER_STRATEGY = os.environ.get("AI_PROVIDER_STRATEGY", "both_equal").strip().lower()
 _PROVIDER_TURN = 0
 _PROVIDER_LOCK = asyncio.Lock()
+CIRCUIT_FAILURE_THRESHOLD = 3
+CIRCUIT_COOLDOWN_SECONDS = 60
+
+
+@dataclass
+class ProviderState:
+    failures: int = 0
+    open_until: float = 0.0
+    latency: float = 999.0
+    successes: int = 0
+
+
+_PROVIDER_STATES = {name: ProviderState() for name in ("gemini", "groq", "refuseless")}
+_PROVIDER_STATE_LOCK = asyncio.Lock()
 
 
 def _env_value(*names, default=""):
@@ -255,6 +271,35 @@ async def _refuseless(session, prompt, context, audio, mime_type, system_instruc
     return answer[:3800]
 
 
+async def _record_provider(name, started, success):
+    async with _PROVIDER_STATE_LOCK:
+        state = _PROVIDER_STATES[name]
+        elapsed = max(0.001, time.monotonic() - started)
+        state.latency = elapsed if state.latency >= 999 else state.latency * 0.7 + elapsed * 0.3
+        if success:
+            state.failures = 0
+            state.open_until = 0.0
+            state.successes += 1
+        else:
+            state.failures += 1
+            if state.failures >= CIRCUIT_FAILURE_THRESHOLD:
+                state.open_until = time.monotonic() + CIRCUIT_COOLDOWN_SECONDS
+
+
+def health_snapshot():
+    now = time.monotonic()
+    return {
+        name: {
+            "configured": bool(provider_status()[name]),
+            "available": state.open_until <= now,
+            "failures": state.failures,
+            "successes": state.successes,
+            "latency_seconds": round(state.latency, 3) if state.latency < 999 else None,
+        }
+        for name, state in _PROVIDER_STATES.items()
+    }
+
+
 async def ask(prompt="", *, context="", audio=None, mime_type="audio/ogg", system_instruction=SYSTEM_INSTRUCTION):
     if audio is not None and len(audio) > MAX_AUDIO_BYTES:
         raise ZonerAIError("Voice note 15 MB se badi hai; chhoti voice note bhejo.")
@@ -263,22 +308,31 @@ async def ask(prompt="", *, context="", audio=None, mime_type="audio/ogg", syste
 
     keys = provider_status()
     order = await _provider_order()
+    configured = [name for name in order if keys[name]]
+    if not configured:
+        raise ZonerAIError("AI keys configure nahi hain. GEMINI_API_KEY, GROQ_API_KEY ya REFUSELESS_API_KEY set karo.")
+    now = time.monotonic()
+    available = [name for name in configured if _PROVIDER_STATES[name].open_until <= now]
+    if not available:
+        # Permit one half-open probe to the provider whose cooldown expires first.
+        available = [min(configured, key=lambda name: _PROVIDER_STATES[name].open_until)]
     timeout = aiohttp.ClientTimeout(total=45, connect=10, sock_read=35)
     failures = []
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        for name in order:
-            if not keys[name]:
-                continue
+        for name in available:
+            started = time.monotonic()
             try:
                 if name == "gemini":
-                    return await _gemini(session, prompt, context, audio, mime_type, system_instruction)
-                if name == "groq":
-                    return await _groq(session, prompt, context, audio, mime_type, system_instruction)
-                return await _refuseless(session, prompt, context, audio, mime_type, system_instruction)
+                    answer = await _gemini(session, prompt, context, audio, mime_type, system_instruction)
+                elif name == "groq":
+                    answer = await _groq(session, prompt, context, audio, mime_type, system_instruction)
+                else:
+                    answer = await _refuseless(session, prompt, context, audio, mime_type, system_instruction)
+                await _record_provider(name, started, True)
+                return answer
             except Exception as exc:
+                await _record_provider(name, started, False)
                 failures.append(f"{name}: {type(exc).__name__}: {str(exc)[:180]}")
-    if not failures:
-        raise ZonerAIError("AI keys configure nahi hain. Render me GEMINI_API_KEY, GROQ_API_KEY ya REFUSELESS_API_KEY add karo.")
     raise ZonerAIError("Kisi bhi configured AI provider se response nahi mila. " + " | ".join(failures))
 
 
