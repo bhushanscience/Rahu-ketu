@@ -928,28 +928,7 @@ async def post_init(app):
 
 
 def main():
-    app = Application.builder().token(BOT_TOKEN).defaults(Defaults(parse_mode=ParseMode.HTML)).post_init(post_init).build()
-    T = filters.Text
-    app.add_handler(CommandHandler("start", start))
-    for name, fn in [("order", c_order), ("find", c_find), ("price", c_price), ("note", c_note), ("priority", c_priority),
-                     ("assign", c_assign), ("refund", c_refund), ("done", c_done), ("tickets", c_tickets), ("close", c_close),
-                     ("broadcast", c_broadcast), ("setoffer", c_setoffer), ("setwelcome", c_setwelcome),
-                     ("setcontact", c_setcontact), ("setcharge", c_setcharge), ("stats", c_stats), ("report", c_report),
-                     ("export", c_export), ("backup", c_backup), ("addadmin", c_addadmin), ("removeadmin", c_rmadmin),
-                     ("logs", c_logs), ("admin", admin_panel)]:
-        app.add_handler(CommandHandler(name, fn))
-    menu = {M_NEW: new_order, M_ORD: my_orders, M_OFFER: offer, M_HIST: history, M_SUP: support,
-            M_RATE: rate, M_TIP: tip, M_CONT: contact, M_ADM: admin_panel}
-    for label, fn in menu.items():
-        async def wrapped(update, ctx, fn=fn):
-            if fn is not new_order: ctx.user_data.clear()
-            await fn(update, ctx)
-        app.add_handler(MessageHandler(T([label]), wrapped))
-    app.add_handler(CallbackQueryHandler(cb))
-    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.IMAGE) & ~filters.COMMAND, on_msg))
-    app.add_error_handler(on_error)
-    app.job_queue.run_repeating(auto_deliver, interval=60, first=30)
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False, stop_signals=None)
+    raise RuntimeError("Legacy Telegram runtime disabled. Start only the unified bot with: python bot.py")
 
 
 if __name__ == "__main__":
