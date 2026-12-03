@@ -988,7 +988,8 @@ async def post_init(app: Application):
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
     await pool.execute(SCHEMA)
     ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
-    await app.bot.set_my_commands([BotCommand("start", "Main menu"), BotCommand("swiggy", "Swiggy order menu"),\n                                   BotCommand("admin", "Admin panel"), BotCommand("cancel", "Cancel current action")])
+    await app.bot.set_my_commands([BotCommand("start", "Main menu"), BotCommand("swiggy", "Swiggy order menu"),
+                                   BotCommand("admin", "Admin panel"), BotCommand("cancel", "Cancel current action")])
     await doremon.initialize_shared(app, OWNER_ID)
     log.info("Unified Rahu Ketu bot ready.")
 
