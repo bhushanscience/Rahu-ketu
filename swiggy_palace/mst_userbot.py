@@ -779,8 +779,8 @@ async def _recover_one_mirror_client(record):
     messages = await client.get_messages(peer, limit=12)
     if not _provider_home_visible(messages):
         # This client is exclusively leased to the failed mirror session.
-        # /cancel is a bounded reset attempt, not an order/payment action.
-        await client.send_message(peer, "/cancel")
+        # Retry the requested /start reset and verify the provider home before reuse.
+        await client.send_message(peer, "/start")
         if not await _wait_for_provider_home(client, peer=peer, timeout=4):
             raise MstError("Provider main menu was not confirmed after recovery reset")
     return True
@@ -921,9 +921,11 @@ async def mirror_close(user_key):
             if session.timer:
                 session.timer.cancel()
             try:
-                await session.c.send_message(session.peer or MST_BOT, "/cancel")
+                # Customer inactivity/exit: reset MST Agent to its /start home flow.
+                # The customer slot is released by the caller after this reset attempt.
+                await session.c.send_message(session.peer or MST_BOT, "/start")
                 if not await _wait_for_provider_home(session.c, peer=session.peer, timeout=20):
-                    raise MstError("Provider home menu was not confirmed after session cleanup")
+                    raise MstError("Provider home menu was not confirmed after /start reset")
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)
                 _quarantine_mirror_client(session.c, exc, user_key=key)
