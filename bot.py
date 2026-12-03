@@ -142,13 +142,12 @@ def main_menu(uid: int) -> InlineKeyboardMarkup:
     rows = [
         [B("🛒 Shop Now", "u:shop", P)],
         [B("🍽️ Swiggy Order", "d:menu", S)],
-        [B("🌑 Central System", "d:admin", D)] if is_admin(uid) else [B("🆘 Support", "u:support", P)],
         [B("📦 My Orders", "u:orders", P), B("💳 Add Funds", "u:addfunds", S)],
         [B("🎁 Referral", "u:ref", S), B("👤 Profile", "u:profile", P)],
         [B("🆘 Support", "u:support", P), B("ℹ️ Help", "u:help", P)],
     ]
     if is_admin(uid):
-        rows.append([B("🛠 Admin Panel", "a:panel", D)])
+        rows.append([B("🌑 Central System", "d:admin", D), B("🛠 Shop Admin", "a:panel", D)])
     return InlineKeyboardMarkup(rows)
 
 
