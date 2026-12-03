@@ -331,7 +331,14 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def mirror_queue_join(uid, name):
-    """Persist a single active MST mirror lease and FIFO waiting list."""
+    """Create a waiting entry only when a real MST provider pool exists."""
+    if not mst.mirror_pool_configured():
+        await db.execute(
+            "UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL "
+            "WHERE user_id=$1 AND status='waiting'",
+            int(uid),
+        )
+        return "unavailable", 0
     async with db.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
@@ -864,6 +871,11 @@ async def menu_action(update, ctx, act):
         if old.get("s") == "mst_mirror" and old.get("busy"):
             return await m.reply_text("⏳ Menu load ho raha hai, ek pal ruk jaiye.")
         status, position = await mirror_queue_join(uid, m.from_user.full_name)
+        if status == "unavailable":
+            return await m.reply_text(
+                "⚠️ Order Services abhi available nahi hai. Provider connection configure/restore hone ke baad dobara try karein ya Support se contact karein.",
+                reply_markup=await menu_keyboard(),
+            )
         if status == "blocked":
             await db.execute("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type,note) VALUES($1,$2,'rejected','service_session','Due to technical glitch')", uid, m.from_user.full_name[:80])
             await notify_admins(ctx.bot, f"⚠️ Order Services blocked for customer {uid}: provider safety lock is active.")
