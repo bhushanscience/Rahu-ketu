@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS dm_admins(user_id BIGINT PRIMARY KEY, added_by BIGINT
 CREATE TABLE IF NOT EXISTS dm_menu_items(key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled BOOLEAN NOT NULL DEFAULT TRUE,row_no INT NOT NULL,position INT NOT NULL);
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_name TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS customer_username TEXT;
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS cart_screenshot_file_id TEXT;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_deadline_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_qr_requested_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS payment_stage TEXT NOT NULL DEFAULT 'none';
@@ -1510,8 +1511,18 @@ async def user_input(update, ctx, uid, t):
         u = link(t, "onelink", "swiggy")
         if not u:
             return await m.reply_text("❌ Ye address link nahi lag raha. Dubara bhejo.")
-        STATE[uid] = {"s": "qty", "cart": st["cart"], "addr": u}
-        return await m.reply_text("🔢 Quantity kitni hai? (number bhejo, normal order ke liye 1)")
+        STATE[uid] = {"s": "cart_photo", "cart": st["cart"], "addr": u, "cart_screenshot_file_id": None}
+        return await m.reply_text("🔢 Quantity bhejo (normal order ke liye 1). Optional: pehle cart screenshot upload kar sakte ho; ya quantity seedha bhej do.")
+    if s == "cart_photo":
+        if t.strip().upper() == "SKIP":
+            STATE[uid]["s"] = "qty"
+            return await m.reply_text("🔢 Quantity kitni hai? (normal order ke liye 1)")
+        if t.isdigit():
+            STATE[uid]["s"] = "qty"
+            s = "qty"
+            st = STATE[uid]
+        else:
+            return await m.reply_text("Cart screenshot optional hai. Photo upload karein, SKIP likhein, ya quantity ka number seedha bhejein.")
     if s == "qty":
         if not t.isdigit() or not (1 <= int(t) <= 999):
             return await m.reply_text("Number bhejo, jaise 1")
@@ -1520,8 +1531,8 @@ async def user_input(update, ctx, uid, t):
                                 uid, st["cart"])
         if dup:
             return await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
-        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",
-                              uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username)
+        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,cart_screenshot_file_id) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *",
+                              uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st.get("cart_screenshot_file_id"))
         await event(o["id"], "Order bana")
         receive_mode = (await setting("order_receive_mode", "manual") or "manual").lower()
         if receive_mode == "auto" and o["quote_state"] not in ("quoted", "negotiating"):
@@ -1733,6 +1744,10 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ADMIN_PENDING.pop(uid)
         await put_setting("palace_qr", m.photo[-1].file_id)
         await m.reply_text("✅ Palace QR save ho gaya.")
+    elif STATE.get(uid, {}).get("s") == "cart_photo":
+        STATE[uid]["cart_screenshot_file_id"] = m.photo[-1].file_id
+        STATE[uid]["s"] = "qty"
+        await m.reply_text("📸 Cart screenshot receive ho gaya. Ab quantity bhejein (normal order ke liye 1).")
     elif STATE.get(uid, {}).get("s") == "mst_mirror":
         st = STATE[uid]
         if st.get("busy"):
