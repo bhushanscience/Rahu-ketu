@@ -972,6 +972,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if kind in ADMIN_AWAIT and not is_admin(uid):
         return
     await AWAIT[kind](update, context, extra)
+    raise ApplicationHandlerStop
 
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
