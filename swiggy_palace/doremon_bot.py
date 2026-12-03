@@ -2450,7 +2450,8 @@ async def panel_kb():
         [B("🛡 Manage Admins", "p:admins"), B("🧩 Menu Editor", "p:menulist")],
         [B("📝 Customer Texts", "p:copyedit")],
         [B("🧠 Central System", "p:central:all")],
-        [B("🍽️ Service Manager", "p:mst"), B("📢 Broadcast", "p:bcast")],
+        [B("🍽️ Service Manager", "p:mst"), B("👤 MST Accounts", "p:mstaccounts")],
+        [B("📢 Broadcast", "p:bcast")],
         [B("🎛 TG AI Control", "p:tgai:home")],
         [B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
@@ -2463,6 +2464,47 @@ async def panel_cb(q, ctx, p):
     aid = q.from_user.id
     if act == "tgai":
         return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
+    if act == "mstaccounts":
+        try:
+            status = await mst.userbot_status()
+        except Exception as exc:
+            return await q.message.reply_text("MST account status unavailable: " + str(exc)[:220], reply_markup=await panel_kb())
+        accounts = status.get("accounts", [])
+        if not accounts:
+            return await q.message.reply_text("Koi configured MST account available nahi hai.", reply_markup=await panel_kb())
+        buttons = []
+        for account in accounts[:30]:
+            account_id = account["account_id"]
+            state = account["status"]
+            action = "resume" if state == "paused" else "pause"
+            label = "▶️ Unpause" if state == "paused" else "⏸ Pause"
+            buttons.append([
+                Btn(f"{account_id} · {state}", callback_data="p:mstaccount:view:" + account_id),
+                Btn(label, callback_data="p:mstaccount:" + action + ":" + account_id),
+            ])
+        buttons.append([Btn("⬅️ Back", callback_data="p:back")])
+        return await q.message.reply_text(
+            f"👤 MST ACCOUNTS\nConfigured: {status['configured_sessions']} · Idle: {status['idle_sessions']} · Active: {status['active_orders']}\nPause sirf idle account par apply hoga.",
+            reply_markup=Mk(buttons),
+        )
+    if act == "mstaccount":
+        action, account_id = p[2], p[3]
+        if action == "view":
+            status = await mst.userbot_status()
+            item = next((x for x in status.get("accounts", []) if x["account_id"] == account_id), None)
+            return await q.message.reply_text(str(item or "Account status unavailable."), reply_markup=await panel_kb())
+        try:
+            if action == "pause":
+                await mst.pause_account(account_id)
+                message = f"Account {account_id} pause ho gaya."
+            elif action == "resume":
+                await mst.unpause_account(account_id)
+                message = f"Account {account_id} unpause ho gaya."
+            else:
+                return await q.message.reply_text("Unknown MST account action.")
+        except Exception as exc:
+            return await q.message.reply_text("MST account change nahi hua: " + str(exc)[:240])
+        return await q.message.reply_text(message, reply_markup=await panel_kb())
     if act == "dashboard":
         url = os.environ.get("DASHBOARD_PUBLIC_URL", "").strip()
         if not url:
