@@ -59,3 +59,31 @@ def test_recovering_quarantined_client_is_not_reported_as_empty_pool():
         assert mst.mirror_pool_configured() is True
     finally:
         mst._MIRROR_QUARANTINED.clear()
+
+
+def test_quarantined_client_is_not_returned_by_order_release():
+    class FakeSession:
+        timer = None
+        def __init__(self, client):
+            self.c = client
+
+    client = object()
+    mst._pool = asyncio.Queue()
+    mst._active["order-quarantined"] = FakeSession(client)
+    mst._MIRROR_QUARANTINED.append({"client": client, "user_key": "order-quarantined"})
+    mst._release("order-quarantined")
+    assert mst._pool.empty()
+    assert "order-quarantined" not in mst._active
+
+
+def test_healthy_client_is_returned_once_when_order_releases():
+    class FakeSession:
+        timer = None
+        def __init__(self, client):
+            self.c = client
+
+    client = object()
+    mst._pool = asyncio.Queue()
+    mst._active["order-healthy"] = FakeSession(client)
+    mst._release("order-healthy")
+    assert mst._pool.qsize() == 1
