@@ -292,6 +292,16 @@ async def notify_admins(bot, text, kb=None):
         except Exception:
             log.warning("admin %s ko message nahi gaya", a)
 
+async def notify_order_screenshot(bot, order_row):
+    file_id = order_row.get("cart_screenshot_file_id")
+    if not file_id:
+        return
+    for admin_id in await all_admin_ids():
+        try:
+            await bot.send_photo(admin_id, file_id, caption=f"📸 Cart screenshot · Order #{order_row['id']}")
+        except Exception:
+            log.warning("Cart screenshot for order %s could not be sent to admin %s", order_row["id"], admin_id)
+
 
 async def refresh(q, oid):
     o = await order(oid)
@@ -1550,6 +1560,7 @@ async def user_input(update, ctx, uid, t):
                     reply_markup=await menu_keyboard(),
                 )
         await notify_admins(ctx.bot, card(o), admin_kb(o))
+        await notify_order_screenshot(ctx.bot, o)
         if receive_mode == "auto" and o["quote_state"] in ("quoted", "negotiating"):
             customer_msg = f"✅ Order #{o['id']} mil gaya. Palace charge review/negotiation ke liye admin ko bhej diya hai."
         else:
