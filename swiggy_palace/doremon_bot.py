@@ -485,7 +485,7 @@ def _mst_cleanup_unconfirmed(exc):
 
 
 async def _requeue_mirror_request(bot, uid, reason):
-    """Keep the same customer/order waiting while the affected MST client recovers."""
+    """Release this customer's lease when its MST client needs recovery; never pin the customer to that client."""
     uid = int(uid)
     detail = str(reason or "MST session cleanup could not be confirmed")[:400]
     order_id = None
@@ -499,39 +499,31 @@ async def _requeue_mirror_request(bot, uid, reason):
                 order_id = int(row["order_id"])
             await conn.execute(
                 """UPDATE dm_mirror_queue
-                   SET status='waiting',ended_at=NULL,provider_retry=TRUE,
-                       next_retry_at=NULL,last_activity_at=now(),last_error=$2
+                   SET status='failed',ended_at=now(),provider_retry=FALSE,
+                       next_retry_at=NULL,last_error=$2
                    WHERE user_id=$1 AND status IN ('active','waiting','failed')""",
                 uid, detail,
             )
             if order_id is not None:
                 await conn.execute(
-                    """UPDATE dm_orders
-                       SET status='session',note='Waiting for MST provider recovery',done_at=NULL
-                       WHERE id=$1 AND status='rejected'
-                         AND note='Due to technical glitch'""",
-                    order_id,
-                )
-                await conn.execute(
                     "INSERT INTO dm_events(order_id,text) VALUES($1,$2)",
-                    order_id, "Kept in queue: MST provider session recovery pending; " + detail[:260],
+                    order_id, "Customer slot released; MST client isolated for recovery; " + detail[:240],
                 )
-    STATE[uid] = {"s": "mst_waiting", "busy": False}
-    log.warning("MST request retained in waiting queue during provider recovery; customer=%s order=%s", uid, order_id)
+    STATE.pop(uid, None)
+    log.warning("Released customer mirror slot while quarantined MST client recovers; customer=%s order=%s", uid, order_id)
     try:
         await bot.send_message(
             uid,
-            "⏳ Provider session recover ho raha hai. Aapki request queue mein safe hai; dobara request bhejne ki zaroorat nahi. Session ready hote hi aapki baari process hogi.",
+            "⚠️ MST session reset ho raha hai. Aapka current slot release kar diya gaya hai; next customer ki baari process hogi. Aap baad mein Order Services dobara start kar sakte hain.",
             reply_markup=await menu_keyboard(),
         )
     except Exception:
-        log.warning("Could not notify customer %s about MST recovery queue", uid)
+        log.warning("Could not notify customer %s that the mirror slot was released", uid)
     await notify_admins(
         bot,
-        f"⚠️ Customer {uid} ki Order Services request queue mein preserve hai. MST client recovery pending; customer reject/isolate nahi kiya gaya. Order: {order_id or 'N/A'}.",
+        f"⚠️ Customer {uid} ka Order Services slot release kar diya. MST client alag se recovery mein hai; customer ko recovery queue mein hold nahi kiya gaya. Order: {order_id or 'N/A'}.",
     )
     return order_id
-
 
 async def mirror_queue_start(bot, uid):
     uid = int(uid)
@@ -738,35 +730,7 @@ async def mirror_queue_watchdog(bot):
     alerted = set()
     while True:
         try:
-            # Restore only rows rejected by the previous cleanup-failure bug.
-            await db.execute(
-                """UPDATE dm_mirror_queue q
-                   SET status='waiting',ended_at=NULL,provider_retry=TRUE,
-                       next_retry_at=NULL,last_activity_at=now()
-                   WHERE q.status='failed'
-                     AND q.last_error ILIKE '%cleanup%'
-                     AND q.order_id IS NOT NULL
-                     AND EXISTS (
-                         SELECT 1 FROM dm_events e
-                         WHERE e.order_id=q.order_id
-                           AND e.text LIKE 'Rejected: MST session cleanup unconfirmed%'
-                     )"""
-            )
-            await db.execute(
-                """UPDATE dm_orders o
-                   SET status='session',note='Waiting for MST provider recovery',done_at=NULL
-                   WHERE o.status='rejected' AND o.note='Due to technical glitch'
-                     AND EXISTS (
-                         SELECT 1 FROM dm_mirror_queue q
-                         WHERE q.order_id=o.id AND q.status='waiting'
-                           AND q.provider_retry=TRUE
-                     )
-                     AND EXISTS (
-                         SELECT 1 FROM dm_events e
-                         WHERE e.order_id=o.id
-                           AND e.text LIKE 'Rejected: MST session cleanup unconfirmed%'
-                     )"""
-            )
+            # Customer leases are never restored to waiting solely because an MST client is quarantined.
             # Recovery-waiting rows are exempt from the normal idle waiter timeout.
             # Waiting leases expire 45 seconds after the customer's last activity.
             expired_waiters = await db.fetch(
