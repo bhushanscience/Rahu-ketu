@@ -87,3 +87,31 @@ def test_healthy_client_is_returned_once_when_order_releases():
     mst._active["order-healthy"] = FakeSession(client)
     mst._release("order-healthy")
     assert mst._pool.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_disconnects_idle_active_and_quarantined_clients():
+    class FakeClient:
+        def __init__(self):
+            self.connected = True
+        async def disconnect(self):
+            self.connected = False
+
+    class FakeSession:
+        timer = None
+        def __init__(self, client):
+            self.c = client
+
+    idle = FakeClient()
+    active = FakeClient()
+    mirror = FakeClient()
+    quarantined = FakeClient()
+    mst._pool = asyncio.Queue()
+    mst._pool.put_nowait(idle)
+    mst._active["order"] = FakeSession(active)
+    mst._MIRROR_ACTIVE["customer"] = FakeSession(mirror)
+    mst._MIRROR_QUARANTINED.append({"client": quarantined, "user_key": "customer"})
+    await mst.shutdown()
+    assert not any((idle.connected, active.connected, mirror.connected, quarantined.connected))
+    assert mst._pool is None
+    assert not mst._active and not mst._MIRROR_ACTIVE and not mst._MIRROR_QUARANTINED
