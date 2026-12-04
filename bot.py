@@ -1031,7 +1031,7 @@ AWAIT = {
     "adm_rm": w_adm_rm, "setqr": w_setqr, "setsupport": text_setter("support"),
     "setchannels": text_setter("channels"), "settext": text_setter("welcome"),
 }
-ADMIN_AWAIT = set(AWAIT) - {"topup_amount", "topup_shot"}
+ADMIN_AWAIT = set(AWAIT) - {"topup_amount", "topup_shot", "custom_qty"}
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
