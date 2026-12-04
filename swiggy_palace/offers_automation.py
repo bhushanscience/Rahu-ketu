@@ -22,6 +22,12 @@ SYSTEM_PROMPT = (
     "Write short Roman Hinglish. Do not include a link; the application supplies the original source link."
 )
 URL_RE = re.compile(r"https?://[^\s<>()]+", re.I)
+OFFICIAL_HOSTS = {
+    "amazon.in", "amzn.in", "amazon.com", "flipkart.com", "fkrt.it",
+    "myntra.com", "ajio.com", "meesho.com", "croma.com",
+    "reliancedigital.in", "tatacliq.com", "nykaa.com", "bigbasket.com",
+    "swiggy.com", "zomato.com", "jiomart.com", "vijaysales.com",
+}
 OFFER_HINTS = re.compile(
     r"\b(offer|deal|discount|off|coupon|sale|price|amazon|flipkart|myntra|ajio|"
     r"meesho|croma|reliance|buy|save|cashback|₹|rs\.?)\b", re.I
@@ -81,6 +87,13 @@ def _source_urls(message):
         if item.startswith(("http://", "https://")) and item not in cleaned:
             cleaned.append(item)
     return cleaned
+
+def _official_url(url):
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+        return any(host == domain or host.endswith("." + domain) for domain in OFFICIAL_HOSTS)
+    except Exception:
+        return False
 
 def _canonical_url(url):
     try:
@@ -159,7 +172,7 @@ class OfferAutomation:
         if not msg or not getattr(event, "is_group", False) or getattr(msg, "out", False):
             return
         source = (msg.message or msg.text or "").strip()
-        urls = _source_urls(msg)
+        urls = [u for u in _source_urls(msg) if _official_url(u)]
         if not source or not urls or not OFFER_HINTS.search(source):
             return
         async with self.sem:
@@ -170,7 +183,7 @@ class OfferAutomation:
             peer = await event.get_chat()
             chat_id = int(getattr(peer, "id", 0))
             chat_name = _clean(getattr(peer, "title", None) or getattr(peer, "username", None) or "Telegram group", 100)
-            fingerprint = hashlib.sha256((_canonical_url(link) + "|" + re.sub(r"\s+", " ", source).casefold()).encode("utf-8")).hexdigest()
+            fingerprint = hashlib.sha256(_canonical_url(link).encode("utf-8")).hexdigest()
             inserted = await self.db.fetchval(
                 """INSERT INTO dm_offer_posts(fingerprint,source_chat_id,source_chat_name,source_message_id,offer_text,status)
                    VALUES($1,$2,$3,$4,$5,'processing') ON CONFLICT(fingerprint) DO NOTHING RETURNING fingerprint""",

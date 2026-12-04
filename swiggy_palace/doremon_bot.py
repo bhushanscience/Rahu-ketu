@@ -3066,9 +3066,12 @@ async def main():
 
     try:
         await mst.init()
+    except Exception as e:
+        log.warning("MST userbot init nahi hua: %s", e)
+    try:
         await offers_automation.offers_automation.init(db, mst, zoner_ai, app.bot)
     except Exception as e:
-        log.warning("MST userbot / Offer Automation init nahi hua: %s", e)
+        log.exception("Offer Automation init nahi hua: %s", e)
 
     app.add_error_handler(telegram_error_handler)
     async with app:
