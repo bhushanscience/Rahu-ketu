@@ -178,45 +178,56 @@ class OfferAutomation:
     async def backfill_recent(self):
         """Catch up on recent offers from the already-authorized MST user sessions."""
         try:
-            clients = list(getattr(self.mst, "_ALL_CLIENTS", []) or [])
-            if not clients:
-                log.warning("Recent offer backfill skipped: no authorized MST session")
+            # MST sessions are shared with order and Central System workflows.
+            # Borrow the client from MST's pool so no second workflow issues RPCs
+            # on the same Telegram session at the same time.
+            await self.mst.init()
+            pool = getattr(self.mst, "_pool", None)
+            if pool is None:
+                log.warning("Recent offer backfill skipped: MST session pool unavailable")
                 return
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=8)
-            client = clients[0]
-            history = []
-            scanned_groups = 0
-            async for dialog in client.iter_dialogs(limit=500):
-                if not getattr(dialog, "is_group", False):
-                    continue
-                scanned_groups += 1
-                if scanned_groups > 100:
-                    break
-                entity = dialog.entity
-                try:
-                    async for msg in client.iter_messages(entity, limit=200):
-                        sent_at = getattr(msg, "date", None)
-                        if sent_at is not None:
-                            if sent_at.tzinfo is None:
-                                sent_at = sent_at.replace(tzinfo=timezone.utc)
-                            if sent_at < cutoff:
-                                break
-                        if getattr(msg, "out", False) or not (getattr(msg, "message", None) or ""):
-                            continue
-                        history.append((msg, entity))
-                except Exception as exc:
-                    log.warning("Offer history scan skipped one group (%s)", type(exc).__name__)
-            history.sort(
-                key=lambda item: getattr(item[0], "date", None) or datetime.min.replace(tzinfo=timezone.utc),
-                reverse=True,
-            )
-            for start in range(0, len(history), 20):
-                batch = history[start:start + 20]
-                await asyncio.gather(*(self._process(_HistoryEvent(msg, entity)) for msg, entity in batch))
-            log.info(
-                "Recent offer backfill finished; groups=%s messages=%s window=8h",
-                min(scanned_groups, 100), len(history),
-            )
+            try:
+                client = await asyncio.wait_for(pool.get(), timeout=20)
+            except asyncio.TimeoutError:
+                log.warning("Recent offer backfill deferred: MST session pool busy")
+                return
+            try:
+                cutoff = datetime.now(timezone.utc) - timedelta(hours=8)
+                history = []
+                scanned_groups = 0
+                async for dialog in client.iter_dialogs(limit=500):
+                    if not getattr(dialog, "is_group", False):
+                        continue
+                    scanned_groups += 1
+                    if scanned_groups > 100:
+                        break
+                    entity = dialog.entity
+                    try:
+                        async for msg in client.iter_messages(entity, limit=200):
+                            sent_at = getattr(msg, "date", None)
+                            if sent_at is not None:
+                                if sent_at.tzinfo is None:
+                                    sent_at = sent_at.replace(tzinfo=timezone.utc)
+                                if sent_at < cutoff:
+                                    break
+                            if getattr(msg, "out", False) or not (getattr(msg, "message", None) or ""):
+                                continue
+                            history.append((msg, entity))
+                    except Exception as exc:
+                        log.warning("Offer history scan skipped one group (%s)", type(exc).__name__)
+                history.sort(
+                    key=lambda item: getattr(item[0], "date", None) or datetime.min.replace(tzinfo=timezone.utc),
+                    reverse=True,
+                )
+                for start in range(0, len(history), 20):
+                    batch = history[start:start + 20]
+                    await asyncio.gather(*(self._process(_HistoryEvent(msg, entity)) for msg, entity in batch))
+                log.info(
+                    "Recent offer backfill finished; groups=%s messages=%s window=8h",
+                    min(scanned_groups, 100), len(history),
+                )
+            finally:
+                pool.put_nowait(client)
         except Exception:
             log.exception("Recent offer backfill failed")
 
