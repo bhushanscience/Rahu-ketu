@@ -92,6 +92,10 @@ CREATE TABLE IF NOT EXISTS payments(
 CREATE TABLE IF NOT EXISTS rewards(
   id SERIAL PRIMARY KEY, amount NUMERIC(12,2), users_count INT, by_admin BIGINT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS shop_wallet_transactions(
+  id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, amount NUMERIC(12,2) NOT NULL,
+  kind TEXT NOT NULL, reference TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS shop_wallet_tx_user ON shop_wallet_transactions(user_id,id DESC);
 """
 
 DEFAULTS = {
@@ -145,6 +149,7 @@ def main_menu(uid: int) -> InlineKeyboardMarkup:
     rows = [
         [B("🛒 Shop Now", "u:shop", P)],
         [B("📦 My Orders", "u:orders", P), B("💳 Add Funds", "u:addfunds", S)],
+        [B("💰 My Wallet", "u:wallet", S)],
         [B("🎁 Referral", "u:ref", S), B("👤 Profile", "u:profile", P)],
         [B("🆘 Support", "u:support", P), B("ℹ️ Help", "u:help", P)],
     ]
@@ -305,6 +310,8 @@ async def u_p(update, context, args):
     text = (f"<b>{escape(p['name'])}</b>\n{escape(p['description'] or '')}\n\n"
             f"💰 Price: <b>{money(p['price'])}</b>\n📦 In stock: <b>{n}</b>")
     kb = [[B(f"Buy {q}", f"u:buy:{pid}:{q}", S) for q in (1, 2, 5) if n >= q]]
+    if n > 0:
+        kb.append([B("🔢 Custom quantity", f"u:custom:{pid}", P)])
     kb.append([B("⬅️ Back", "u:shop", P)])
     await show(update, text, InlineKeyboardMarkup([r for r in kb if r]))
 
@@ -332,6 +339,7 @@ async def purchase(uid: int, pid: int, qty: int, free: bool = False):
                             oid, [r["id"] for r in rows])
             if total:
                 await c.execute("UPDATE users SET wallet=wallet-$1 WHERE user_id=$2", total, uid)
+                await c.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'purchase',$3)", uid, -total, f"Order #{oid}")
     return "ok", (oid, p["name"], [r["content"] for r in rows], total)
 
 
@@ -344,6 +352,19 @@ def delivery_text(oid, name, items, total) -> str:
 @uact
 async def u_buy(update, context, args):
     pid, qty = int(args[0]), int(args[1])
+    p = await pool.fetchrow("SELECT name,price FROM products WHERE id=$1 AND active", pid)
+    n = await pool.fetchval("SELECT COUNT(*) FROM stock WHERE product_id=$1 AND NOT sold", pid)
+    if not p or qty < 1 or qty > n:
+        return await show(update, "❌ Quantity is no longer available.", BACK_MENU)
+    total = p["price"] * qty
+    kb = InlineKeyboardMarkup([[B("✅ Confirm purchase", f"u:confirm:{pid}:{qty}", S)],
+                               [B("⬅️ Cancel", f"u:p:{pid}", P)]])
+    await show(update, f"🧾 <b>Purchase confirmation</b>\n\n{escape(p['name'])} × {qty}\nUnit price: {money(p['price'])}\nTotal: <b>{money(total)}</b>\n\nConfirm this purchase?", kb)
+
+
+@uact
+async def u_confirm(update, context, args):
+    pid, qty = int(args[0]), int(args[1])
     status, data = await purchase(update.effective_user.id, pid, qty)
     if status == "ok":
         return await show(update, delivery_text(*data), BACK_MENU)
@@ -352,6 +373,28 @@ async def u_buy(update, context, args):
         return await show(update, f"❌ Not enough balance. You need {money(data)}.", kb)
     msg = "❌ Not enough stock right now." if status == "stock" else "❌ Product unavailable."
     await show(update, msg, InlineKeyboardMarkup([[B("⬅️ Back", "u:shop", P)]]))
+
+
+@uact
+async def u_custom(update, context, args):
+    pid = int(args[0])
+    n = await pool.fetchval("SELECT COUNT(*) FROM stock WHERE product_id=$1 AND NOT sold", pid)
+    if n < 1:
+        return await show(update, "❌ Out of stock.", BACK_MENU)
+    await ask(update, context, "custom_qty", f"🔢 Enter quantity (1 to {min(n, 20)}):", pid)
+
+
+@uact
+async def u_wallet(update, context, args):
+    uid = update.effective_user.id
+    row = await pool.fetchrow("SELECT wallet FROM users WHERE user_id=$1", uid)
+    tx = await pool.fetch("SELECT amount,kind,reference,created_at FROM shop_wallet_transactions WHERE user_id=$1 ORDER BY id DESC LIMIT 15", uid)
+    lines = []
+    for x in tx:
+        sign = "➕" if x["amount"] > 0 else "➖"
+        lines.append(f"{sign} {money(abs(x['amount']))} • {escape(x['kind'])} • {escape(x['reference'] or '')} • {x['created_at']:%d %b %H:%M}")
+    body = "\n".join(lines) if lines else "No Shop wallet transactions recorded yet."
+    await show(update, f"💰 <b>My Wallet</b>\nBalance: <b>{money(row['wallet'])}</b>\n\n<b>Recent transactions</b>\n{body}", BACK_MENU)
 
 
 @uact
@@ -637,12 +680,14 @@ async def a_pay(update, context, args):
     uid, amount = row["user_id"], row["amount"]
     if decision == "ok":
         await pool.execute("UPDATE users SET wallet=wallet+$1 WHERE user_id=$2", amount, uid)
+        await pool.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'deposit',$3)", uid, amount, f"Payment #{pid}")
         ref = await pool.fetchval(
             "UPDATE users SET ref_paid=TRUE WHERE user_id=$1 AND NOT ref_paid AND referred_by IS NOT NULL "
             "RETURNING referred_by", uid)
         if ref:
             bonus = Decimal(await get_setting("ref_bonus"))
             await pool.execute("UPDATE users SET wallet=wallet+$1 WHERE user_id=$2", bonus, ref)
+            await pool.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'referral_bonus',$3)", ref, bonus, f"Referral for user {uid}")
             await safe_send(context.bot, ref, f"🎁 Referral bonus {money(bonus)} credited!")
         await safe_send(context.bot, uid, f"✅ Payment approved. {money(amount)} added to your wallet.")
     else:
@@ -800,6 +845,23 @@ async def w_topup_amount(update, context, extra):
         await update.message.reply_text(cap + "\n\n⚠️ QR not set yet, contact support.", parse_mode=HTML)
 
 
+async def w_custom_qty(update, context, pid):
+    raw = (update.message.text or "").strip()
+    if not raw.isdigit():
+        context.user_data["await"] = ("custom_qty", pid)
+        return await update.message.reply_text("Please send a whole number.")
+    qty = int(raw)
+    n = await pool.fetchval("SELECT COUNT(*) FROM stock WHERE product_id=$1 AND NOT sold", pid)
+    p = await pool.fetchrow("SELECT name,price FROM products WHERE id=$1 AND active", pid)
+    if not p or qty < 1 or qty > 20 or qty > n:
+        context.user_data["await"] = ("custom_qty", pid)
+        return await update.message.reply_text(f"Choose a quantity from 1 to {min(n,20)}.")
+    total = p["price"] * qty
+    kb = InlineKeyboardMarkup([[B("✅ Confirm purchase", f"u:confirm:{pid}:{qty}", S)],
+                               [B("⬅️ Cancel", f"u:p:{pid}", P)]])
+    await update.message.reply_text(f"🧾 <b>Purchase confirmation</b>\n\n{escape(p['name'])} × {qty}\nUnit price: {money(p['price'])}\nTotal: <b>{money(total)}</b>\n\nConfirm this purchase?", parse_mode=HTML, reply_markup=kb)
+
+
 async def w_topup_shot(update, context, amt):
     if not update.message.photo:
         context.user_data["await"] = ("topup_shot", amt)
@@ -824,6 +886,7 @@ async def w_editwallet(update, context, extra):
     except Exception:
         return await update.message.reply_text("❌ Failed (bad input, unknown user, or balance would go negative).",
                                                reply_markup=BACK_ADMIN)
+    await pool.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'admin_adjustment',$3)", int(uid_s), amt, f"Admin {update.effective_user.id}")
     await update.message.reply_text(f"✅ New balance: {money(new)}", reply_markup=BACK_ADMIN)
     await safe_send(context.bot, int(uid_s), f"💰 Your wallet was updated by admin. Balance: {money(new)}")
 
@@ -832,8 +895,12 @@ async def w_bulk(update, context, extra):
     amt = parse_amount(update.message.text or "")
     if not amt:
         return await update.message.reply_text("❌ Invalid amount.", reply_markup=BACK_ADMIN)
-    res = await pool.execute("UPDATE users SET wallet=wallet+$1 WHERE NOT banned", amt)
-    n = int(res.split()[-1])
+    rows = await pool.fetch("SELECT user_id FROM users WHERE NOT banned")
+    n = 0
+    for row in rows:
+        await pool.execute("UPDATE users SET wallet=wallet+$1 WHERE user_id=$2", amt, row["user_id"])
+        await pool.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'bulk_reward',$3)", row["user_id"], amt, f"Admin {update.effective_user.id}")
+        n += 1
     await pool.execute("INSERT INTO rewards(amount,users_count,by_admin) VALUES($1,$2,$3)",
                        amt, n, update.effective_user.id)
     await update.message.reply_text(f"🎁 Credited {money(amt)} to {n} users.", reply_markup=BACK_ADMIN)
@@ -864,7 +931,10 @@ async def w_stock(update, context, pid):
         text = data.decode("utf-8", errors="ignore")
     else:
         text = m.text or ""
-    items = [l.strip() for l in text.splitlines() if l.strip()]
+    if m.document:
+        items = [text.strip()] if text.strip() else []
+    else:
+        items = [part.strip() for part in __import__("re").split(r"\n\s*\n+", text.strip()) if part.strip()]
     if not items:
         return await m.reply_text("No items found.", reply_markup=BACK_ADMIN)
     await pool.executemany("INSERT INTO stock(product_id,content) VALUES($1,$2)", [(pid, i) for i in items])
@@ -957,7 +1027,7 @@ def text_setter(key):
 AWAIT = {
     "topup_amount": w_topup_amount, "topup_shot": w_topup_shot, "editwallet": w_editwallet,
     "bulk": w_bulk, "search": w_search, "stock": w_stock, "broadcast": w_broadcast,
-    "padd": w_padd, "pprice": w_pprice, "refset": w_refset, "adm_add": w_adm_add,
+    "padd": w_padd, "pprice": w_pprice, "refset": w_refset, "custom_qty": w_custom_qty, "adm_add": w_adm_add,
     "adm_rm": w_adm_rm, "setqr": w_setqr, "setsupport": text_setter("support"),
     "setchannels": text_setter("channels"), "settext": text_setter("welcome"),
 }
