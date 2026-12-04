@@ -34,6 +34,15 @@ OFFER_HINTS = re.compile(
     r"meesho|croma|reliance|buy|save|cashback|₹|rs\.?)\b", re.I
 )
 PRICE_RE = re.compile(r"(?:₹|rs\.?\s*)([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.I)
+OTP_SOURCE_RE = re.compile(r"\b(otp|one[ -]?time[ -]?(password|passcode)|sms[ -]?verification|otp[ -]?(service|group|channel|receive)|verification[ -]?(code|group|channel)|login[ -]?code)\b", re.I)
+OTP_MESSAGE_RE = re.compile(r"\b(otp|one[ -]?time[ -]?(password|passcode)|verification code|login code|authentication code|security code|enter the code|your code is)\b", re.I)
+
+
+def _is_otp_source(peer, source):
+    """Reject OTP-focused source chats and messages before offer processing."""
+    labels = " ".join(str(getattr(peer, attr, "") or "") for attr in ("title", "username", "first_name"))
+    return bool(OTP_SOURCE_RE.search(labels) or OTP_MESSAGE_RE.search(source or ""))
+
 
 # These are the 25 owner-approved casual styles. Fields that are unavailable disappear.
 def _render(i, p):
@@ -245,6 +254,10 @@ class OfferAutomation:
         if not msg or not getattr(event, "is_group", False) or getattr(msg, "out", False):
             return
         source = _message_text(msg).strip()
+        peer = await event.get_chat()
+        if _is_otp_source(peer, source):
+            log.info("Skipped OTP-related source chat/message %s", getattr(peer, "id", "unknown"))
+            return
         # Only allow approved shopping/store domains. This blocks Telegram
         # channel/group invites (t.me, telegram.me), social links and other
         # unofficial/unknown domains from being reposted.
@@ -256,7 +269,6 @@ class OfferAutomation:
             if not cfg or not cfg["enabled"]:
                 return
             link = urls[0]
-            peer = await event.get_chat()
             chat_id = int(getattr(peer, "id", 0))
             chat_name = _clean(getattr(peer, "title", None) or getattr(peer, "username", None) or "Telegram group", 100)
             fingerprint = hashlib.sha256(_canonical_url(link).encode("utf-8")).hexdigest()
