@@ -569,8 +569,6 @@ async def deliver_instamart_mirror(bot, uid, updates):
                     labels.append(label)
                     mapping[label] = {"message_id": mid, "row": int(b.get("row",0)), "col": int(b.get("col",0)), "url": b.get("url")}
             if labels: keyboard.append(labels)
-        if mini_app_url:
-            keyboard.append([KeyboardButton("🛍️ Open Swiggy Mini App", web_app=WebAppInfo(url=mini_app_url))])
         keyboard.append(["⬅️ Main Menu"])
         st["mirror_map"] = mapping
         await bot.send_message(uid, "🛍️ Instamart • Options", reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True))
@@ -1880,7 +1878,7 @@ async def deliver_mst_mirror(bot, uid, updates):
                 [[KeyboardButton("🛍️ Open Swiggy Mini App", web_app=WebAppInfo(url=mini_app_url))], ["⬅️ Main Menu"]],
                 resize_keyboard=True, is_persistent=True,
             )
-        return await bot.send_message(uid, "✨ SWIGGY PALACE UPDATE\\n━━━━━━━━━━━━━━━━━━━━\\nℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.", reply_markup=markup)
+        return await bot.send_message(uid, "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━\nℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.", reply_markup=markup)
     latest_buttons = []
     latest_button_message_id = None
     for item in updates[:8]:
@@ -1938,6 +1936,8 @@ async def deliver_mst_mirror(bot, uid, updates):
                 }
             if labels:
                 keyboard.append(labels)
+        if mini_app_url:
+            keyboard.append([KeyboardButton("🛍️ Open Swiggy Mini App", web_app=WebAppInfo(url=mini_app_url))])
         keyboard.append(["⬅️ Main Menu"])
         st["mirror_map"] = mapping
         await bot.send_message(
@@ -1946,7 +1946,7 @@ async def deliver_mst_mirror(bot, uid, updates):
         )
     elif mini_app_url:
         await bot.send_message(
-            uid, "✨ SWIGGY PALACE • OPTIONS\\n👇 Neeche se option chunein.",
+            uid, "✨ SWIGGY PALACE • OPTIONS\n👇 Neeche se option chunein.",
             reply_markup=ReplyKeyboardMarkup(
                 [[KeyboardButton("🛍️ Open Swiggy Mini App", web_app=WebAppInfo(url=mini_app_url))], ["⬅️ Main Menu"]],
                 resize_keyboard=True, is_persistent=True,
