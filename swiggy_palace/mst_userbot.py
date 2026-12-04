@@ -38,7 +38,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from telethon import TelegramClient, functions, types
+from telethon import TelegramClient, functions, types, events
 from telethon.sessions import StringSession
 
 API_ID = int(os.environ.get("API_ID", "0"))
@@ -358,6 +358,7 @@ class MstSession:
 
 # ---------------- account pool + public functions ----------------
 _pool = None
+_ALL_CLIENTS = []
 _active = {}
 _MIRROR_RECOVERY_TASK = None
 _MIRROR_RECOVERY_LOCK = None
@@ -373,6 +374,7 @@ async def init():
     if not SESSION_STRINGS:
         raise RuntimeError("SESSION_STRINGS khali hai (python mst_userbot.py login se banao)")
     q = asyncio.Queue()
+    _ALL_CLIENTS.clear()
     seen_accounts = set()
     for session_string in SESSION_STRINGS:
         c = TelegramClient(StringSession(session_string), API_ID, API_HASH)
@@ -394,9 +396,19 @@ async def init():
                 "alag authorized account session use karo."
             )
         seen_accounts.add(me.id)
+        _ALL_CLIENTS.append(c)
         q.put_nowait(c)
     _pool = q
     _ensure_mirror_recovery_task()
+
+
+def register_group_message_handler(callback):
+    """Register a read-only incoming-message listener on the shared authorized sessions."""
+    count = 0
+    for client in list(_ALL_CLIENTS):
+        client.add_event_handler(callback, events.NewMessage(incoming=True))
+        count += 1
+    return count
 
 
 def _release(key):

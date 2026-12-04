@@ -33,6 +33,7 @@ import mst_userbot as mst
 import instamart_mirror as instamart
 import zoner_ai
 import tg_ai_control_adapter as tg_ai_control
+import offers_automation
 
 logging.basicConfig(level=logging.INFO)
 # Telegram HTTP request URLs contain the bot API token; never emit them at INFO level.
@@ -2470,6 +2471,7 @@ async def panel_kb():
         [B("🧠 Central System", "p:central:all")],
         [B("🍽️ Service Manager", "p:mst"), B("📢 Broadcast", "p:bcast")],
         [B("🎛 TG AI Control", "p:tgai:home")],
+        [B("🛍️ Offer Automation", "p:offers_auto:home")],
         [B("🎁 Offer", "p:setting:offer")],
         [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
         [B("ℹ️ Help text", "p:setting:help"), B("📤 Export CSV", "p:csv")],
@@ -2481,6 +2483,8 @@ async def panel_cb(q, ctx, p):
     aid = q.from_user.id
     if act == "tgai":
         return await tg_ai_control.callback(q, ctx, p[2:], db, mst, ADMIN_PENDING)
+    if act == "offers_auto":
+        return await offers_automation.offers_automation.callback(q, p[2] if len(p) > 2 else "home")
     if act == "queuestatus":
         active = await db.fetchrow("SELECT user_id,customer_name,public_stage FROM dm_mirror_queue WHERE status='active' LIMIT 1")
         waiting = await db.fetch("SELECT user_id,customer_name FROM dm_mirror_queue WHERE status='waiting' ORDER BY joined_at,user_id")
@@ -3062,8 +3066,9 @@ async def main():
 
     try:
         await mst.init()
+        await offers_automation.offers_automation.init(db, mst, zoner_ai, app.bot)
     except Exception as e:
-        log.warning("MST userbot init nahi hua: %s", e)
+        log.warning("MST userbot / Offer Automation init nahi hua: %s", e)
 
     app.add_error_handler(telegram_error_handler)
     async with app:
