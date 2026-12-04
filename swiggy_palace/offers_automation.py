@@ -76,10 +76,19 @@ def _render(i, p):
     ]
     return "\n".join(str(x).strip() for x in variants[i] if x and str(x).strip())[:1000]
 
+def _message_text(message):
+    if isinstance(message, str):
+        return message
+    # Telethon Message exposes raw_text as the plain text payload. Some event
+    # wrappers expose .message as another Message object, so accept strings only.
+    for attr in ("raw_text", "text", "message"):
+        value = getattr(message, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
 def _source_urls(message):
-    text = message if isinstance(message, str) else (
-        getattr(message, "message", None) or getattr(message, "text", None) or ""
-    )
+    text = _message_text(message)
     found = URL_RE.findall(text)
     for entity in getattr(message, "entities", None) or []:
         url = getattr(entity, "url", None)
@@ -235,7 +244,7 @@ class OfferAutomation:
         msg = event.message
         if not msg or not getattr(event, "is_group", False) or getattr(msg, "out", False):
             return
-        source = (msg.message or msg.text or "").strip()
+        source = _message_text(msg).strip()
         urls = [u for u in _source_urls(msg) if _official_url(u)]
         if not source or not urls or not OFFER_HINTS.search(source):
             return
