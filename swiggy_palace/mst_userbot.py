@@ -603,7 +603,9 @@ class MstMirrorSession:
                     for ci, button in enumerate(row):
                         label = (getattr(button, "text", None) or "Open")[:60]
                         url = getattr(button, "url", None)
-                        row_items.append({"text": label, "url": url, "row": ri, "col": ci})
+                        web_app = getattr(button, "web_app", None)
+                        web_app_url = getattr(web_app, "url", None) or getattr(button, "web_app_url", None)
+                        row_items.append({"text": label, "url": url, "web_app_url": web_app_url, "row": ri, "col": ci})
                     if row_items:
                         buttons.append(row_items)
                 media_id = getattr(getattr(msg, "photo", None), "id", None)
@@ -613,7 +615,7 @@ class MstMirrorSession:
                     msg.edit_date.isoformat() if msg.edit_date else "",
                     msg.message or "",
                     str(media_id or ""),
-                    repr([[x["text"] + (x["url"] or "") for x in row] for row in buttons]),
+                    repr([[(x["text"], x.get("url"), x.get("web_app_url")) for x in row] for row in buttons]),
                 )
                 if self.seen.get(int(msg.id)) == fingerprint:
                     continue
@@ -647,6 +649,7 @@ class MstMirrorSession:
                 buttons.append([{
                     "text": (getattr(button, "text", None) or "Open")[:60],
                     "url": getattr(button, "url", None),
+                    "web_app_url": getattr(getattr(button, "web_app", None), "url", None) or getattr(button, "web_app_url", None),
                 } for button in row])
             media_id = getattr(getattr(msg, "photo", None), "id", None)
             if media_id is None:
@@ -655,7 +658,7 @@ class MstMirrorSession:
                 msg.edit_date.isoformat() if msg.edit_date else "",
                 msg.message or "",
                 str(media_id or ""),
-                repr([[x["text"] + (x["url"] or "") for x in row] for row in buttons]),
+                repr([[(x["text"], x.get("url"), x.get("web_app_url")) for x in row] for row in buttons]),
             )
             self.seen[int(msg.id)] = fingerprint
         # Resolve the configured username before sending so a typo, missing
