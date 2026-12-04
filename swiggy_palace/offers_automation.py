@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import re
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Mk
@@ -134,13 +135,15 @@ class OfferAutomation:
         self.db = None
         self.ai = None
         self.bot = None
+        self.mst = None
         self.enabled = False
+        self.backfill_task = None
         self.clients = 0
         self.sem = asyncio.Semaphore(3)
         self.tasks = set()
 
     async def init(self, db, mst, ai, bot):
-        self.db, self.ai, self.bot = db, ai, bot
+        self.db, self.ai, self.bot, self.mst = db, ai, bot, mst
         await db.execute("""
             CREATE TABLE IF NOT EXISTS dm_offer_automation(
               id INT PRIMARY KEY DEFAULT 1 CHECK(id=1),
@@ -169,6 +172,53 @@ class OfferAutomation:
         self.enabled = bool(await db.fetchval("SELECT enabled FROM dm_offer_automation WHERE id=1"))
         self.clients = mst.register_group_message_handler(self.on_group_message)
         log.info("Offer Automation initialized; enabled=%s; Telegram sessions=%s", self.enabled, self.clients)
+        if self.enabled:
+            self.backfill_task = asyncio.create_task(self.backfill_recent())
+
+    async def backfill_recent(self):
+        """Catch up on recent offers from the already-authorized MST user sessions."""
+        try:
+            clients = list(getattr(self.mst, "_ALL_CLIENTS", []) or [])
+            if not clients:
+                log.warning("Recent offer backfill skipped: no authorized MST session")
+                return
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=8)
+            client = clients[0]
+            history = []
+            scanned_groups = 0
+            async for dialog in client.iter_dialogs(limit=500):
+                if not getattr(dialog, "is_group", False):
+                    continue
+                scanned_groups += 1
+                if scanned_groups > 100:
+                    break
+                entity = dialog.entity
+                try:
+                    async for msg in client.iter_messages(entity, limit=200):
+                        sent_at = getattr(msg, "date", None)
+                        if sent_at is not None:
+                            if sent_at.tzinfo is None:
+                                sent_at = sent_at.replace(tzinfo=timezone.utc)
+                            if sent_at < cutoff:
+                                break
+                        if getattr(msg, "out", False) or not (getattr(msg, "message", None) or ""):
+                            continue
+                        history.append((msg, entity))
+                except Exception as exc:
+                    log.warning("Offer history scan skipped one group (%s)", type(exc).__name__)
+            history.sort(
+                key=lambda item: getattr(item[0], "date", None) or datetime.min.replace(tzinfo=timezone.utc),
+                reverse=True,
+            )
+            for start in range(0, len(history), 20):
+                batch = history[start:start + 20]
+                await asyncio.gather(*(self._process(_HistoryEvent(msg, entity)) for msg, entity in batch))
+            log.info(
+                "Recent offer backfill finished; groups=%s messages=%s window=8h",
+                min(scanned_groups, 100), len(history),
+            )
+        except Exception:
+            log.exception("Recent offer backfill failed")
 
     async def _process(self, event):
         msg = event.message
@@ -271,5 +321,16 @@ class OfferAutomation:
             await self.db.execute("UPDATE dm_offer_automation SET enabled=NOT enabled,updated_at=now() WHERE id=1")
             self.enabled = bool(await self.db.fetchval("SELECT enabled FROM dm_offer_automation WHERE id=1"))
         return await self.panel(q)
+
+class _HistoryEvent:
+    is_group = True
+
+    def __init__(self, message, chat):
+        self.message = message
+        self._chat = chat
+
+    async def get_chat(self):
+        return self._chat
+
 
 offers_automation = OfferAutomation()
