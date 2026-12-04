@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 from aiohttp import web
-from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Mk, ReplyKeyboardMarkup, Update
+from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Mk, KeyboardButton, ReplyKeyboardMarkup, Update, WebAppInfo
 from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -1848,13 +1848,37 @@ async def send_branded_mst_text(bot, uid, message):
         await bot.send_message(uid, formatted, disable_web_page_preview=False)
 
 
+async def configured_mini_app_url(bot, uid):
+    """Reuse this bot's already configured Telegram Mini App menu-button URL."""
+    for chat_id in (uid, None):
+        try:
+            if chat_id is None:
+                menu_button = await bot.get_chat_menu_button()
+            else:
+                menu_button = await bot.get_chat_menu_button(chat_id=chat_id)
+            web_app = getattr(menu_button, "web_app", None)
+            url = getattr(web_app, "url", None)
+            if isinstance(url, str) and url.startswith("https://"):
+                return url
+        except Exception:
+            log.debug("Could not read configured Mini App menu button for chat %s", chat_id)
+    return None
+
+
 async def deliver_mst_mirror(bot, uid, updates):
     """Brand every MST response while keeping provider choices on the persistent reply keyboard."""
     st = STATE.get(uid)
     if not st or st.get("s") != "mst_mirror":
         return
     if not updates:
-        return await bot.send_message(uid, "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━\nℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.")
+        mini_app_url = await configured_mini_app_url(bot, uid)
+        markup = None
+        if mini_app_url:
+            markup = ReplyKeyboardMarkup(
+                [[KeyboardButton("🛍️ Open Swiggy Mini App", web_app=WebAppInfo(url=mini_app_url))], ["⬅️ Main Menu"]],
+                resize_keyboard=True, is_persistent=True,
+            )
+        return await bot.send_message(uid, "✨ SWIGGY PALACE UPDATE\n━━━━━━━━━━━━━━━━━━━━\nℹ️ Koi naya update nahi hai. Neeche keyboard se option chunein.", reply_markup=markup)
     latest_buttons = []
     latest_button_message_id = None
     for item in updates[:8]:
@@ -1892,6 +1916,7 @@ async def deliver_mst_mirror(bot, uid, updates):
         if item.get("buttons"):
             latest_buttons = item["buttons"]
             latest_button_message_id = int(item["message_id"])
+    mini_app_url = await configured_mini_app_url(bot, uid)
     if latest_buttons:
         keyboard, mapping = [], {}
         for row in latest_buttons[:8]:
@@ -1900,20 +1925,32 @@ async def deliver_mst_mirror(bot, uid, updates):
                 label = (button.get("text") or "Continue").strip()[:60]
                 if not label:
                     continue
-                labels.append(label)
+                web_app_url = str(button.get("web_app_url") or "").strip()
+                labels.append(KeyboardButton(label, web_app=WebAppInfo(url=web_app_url)) if web_app_url.startswith("https://") else label)
                 mapping[label] = {
                     "message_id": latest_button_message_id,
                     "row": int(button.get("row", 0)),
                     "col": int(button.get("col", 0)),
                     "url": button.get("url"),
+                    "web_app_url": button.get("web_app_url"),
                 }
             if labels:
                 keyboard.append(labels)
+        if mini_app_url:
+            keyboard.append([KeyboardButton("🛍️ Open Swiggy Mini App", web_app=WebAppInfo(url=mini_app_url))])
         keyboard.append(["⬅️ Main Menu"])
         st["mirror_map"] = mapping
         await bot.send_message(
             uid, "✨ SWIGGY PALACE • OPTIONS\n👇 Neeche se option chunein.",
             reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
+        )
+    elif mini_app_url:
+        await bot.send_message(
+            uid, "✨ SWIGGY PALACE • OPTIONS\n👇 Neeche se option chunein.",
+            reply_markup=ReplyKeyboardMarkup(
+                [[KeyboardButton("🛍️ Open Swiggy Mini App", web_app=WebAppInfo(url=mini_app_url))], ["⬅️ Main Menu"]],
+                resize_keyboard=True, is_persistent=True,
+            )
         )
 
 
