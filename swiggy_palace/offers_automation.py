@@ -245,7 +245,9 @@ class OfferAutomation:
         if not msg or not getattr(event, "is_group", False) or getattr(msg, "out", False):
             return
         source = _message_text(msg).strip()
-        urls = [u for u in _source_urls(msg) if _official_url(u)]
+        # Accept offer links from official and unofficial domains alike.
+        # Keep URL parsing limited to explicit http(s) links in the source message.
+        urls = _source_urls(msg)
         if not source or not urls or not OFFER_HINTS.search(source):
             return
         async with self.sem:
