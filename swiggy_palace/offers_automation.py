@@ -76,7 +76,10 @@ def _render(i, p):
     return "\n".join(str(x).strip() for x in variants[i] if x and str(x).strip())[:1000]
 
 def _source_urls(message):
-    found = URL_RE.findall(message or "")
+    text = message if isinstance(message, str) else (
+        getattr(message, "message", None) or getattr(message, "text", None) or ""
+    )
+    found = URL_RE.findall(text)
     for entity in getattr(message, "entities", None) or []:
         url = getattr(entity, "url", None)
         if url:
@@ -124,7 +127,7 @@ def _valid_price(price, source):
     if not normalized:
         return ""
     source_numbers = {re.sub(r"[^0-9.]", "", x) for x in PRICE_RE.findall(source or "")}
-    return price if normalized in source_numbers else ""
+    return normalized if normalized in source_numbers else ""
 
 class OfferAutomation:
     def __init__(self):
