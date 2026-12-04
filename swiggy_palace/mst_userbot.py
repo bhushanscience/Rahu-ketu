@@ -82,9 +82,20 @@ def _now():
 def _find_button(msg, part):
     if not msg or not msg.buttons:
         return None
+    # MST Food Agent menu labels have changed over time. Match known
+    # equivalent labels while still requiring a real button on the reply.
+    aliases = {
+        BTN_ORDER_DIRECT.lower(): (
+            "order directly", "new order", "place order", "start new order", "order now"
+        ),
+        BTN_OFFER.lower(): ("restaurant coupon", "restaurant offers", "coupon"),
+        BTN_START.lower(): ("start order", "continue", "proceed"),
+    }
+    wanted = aliases.get((part or "").lower(), ((part or "").lower(),))
     for row in msg.buttons:
         for b in row:
-            if part.lower() in (b.text or "").lower():
+            label = (b.text or "").strip().lower()
+            if any(term in label for term in wanted):
                 return b
     return None
 
@@ -755,11 +766,18 @@ def _quarantine_mirror_client(client, reason, user_key=None, reset_sent=False):
 
 
 def _provider_home_visible(messages):
-    """Only the newest incoming provider message can confirm the root menu."""
+    """Recognize both legacy and refreshed MST home-menu layouts."""
     for msg in messages or []:
         if getattr(msg, "out", False) or getattr(msg, "action", None):
             continue
-        return bool(_find_button(msg, BTN_ORDER_DIRECT))
+        if _find_button(msg, BTN_ORDER_DIRECT):
+            return True
+        body = (getattr(msg, "message", "") or "").casefold()
+        buttons = [b for row in (getattr(msg, "buttons", None) or []) for b in row]
+        # New provider home replies with this prompt and a set of order-mode buttons.
+        if "choose how you would like to order" in body and buttons:
+            return True
+        return False
     return False
 
 
