@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 from aiohttp import web
-from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Mk, ReplyKeyboardMarkup, Update
+from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Mk, KeyboardButton, ReplyKeyboardMarkup, Update, WebAppInfo
 from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -1900,12 +1900,14 @@ async def deliver_mst_mirror(bot, uid, updates):
                 label = (button.get("text") or "Continue").strip()[:60]
                 if not label:
                     continue
-                labels.append(label)
+                web_app_url = str(button.get("web_app_url") or "").strip()
+                labels.append(KeyboardButton(label, web_app=WebAppInfo(url=web_app_url)) if web_app_url.startswith("https://") else label)
                 mapping[label] = {
                     "message_id": latest_button_message_id,
                     "row": int(button.get("row", 0)),
                     "col": int(button.get("col", 0)),
                     "url": button.get("url"),
+                    "web_app_url": button.get("web_app_url"),
                 }
             if labels:
                 keyboard.append(labels)
