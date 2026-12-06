@@ -386,6 +386,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     previous = previous_state.get("s")
     if previous_state.get("oid") and previous in ("fw_hub", "fw_addr", "fw_cart", "fw_qty"):
         await finish_reject(ctx.bot, int(previous_state["oid"]), "Customer restarted during Order Hub workflow")
+        STATE.pop(u.id, None)
     if previous == "mst_mirror":
         if previous_state.get("mirror_order_id"):
             await mirror_direct_finish(ctx.bot, u.id, "cancelled")
@@ -2502,12 +2503,10 @@ async def run_verify(bot, oid, verify_timeout=None):
         return await notify_admins(bot, "🟢 Payment verified\n" + card(n) + (f"\n\n💰 Palace charge collect karna hai: ₹{num(o['charge'])}" if (o["charge"] or 0) > 0 else ""),
                                    admin_kb(n))
     if res.get("error") in ("expired", "timeout"):
-        deadline = o.get("payment_deadline_at")
-        if res.get("error") == "timeout" and deadline and deadline > datetime.now(IST):
-            await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Deadline ke andar Paid dobara try karein.", reply_markup=qr_pay_kb(oid))
-            return
-        await finish_reject(bot, oid, "Payment not received/verified within 5 minutes; auto-rejected")
-        await notify_admins(bot, f"⏰ Order #{oid} 5-minute payment deadline ke andar verify nahi hua; order auto-rejected.")
+        reason = ("Payment verification step timed out after 45 seconds" if res.get("error") == "timeout" and o.get("payment_deadline_at") and o["payment_deadline_at"] > datetime.now(IST)
+                  else "Payment not received/verified within 5 minutes")
+        await finish_reject(bot, oid, reason)
+        await notify_admins(bot, f"⏰ Order #{oid} rejected: {reason}.")
         return
     await finish_reject(bot, oid, f"Payment verification returned an unexpected result: {customer_reason(res.get('text') or res.get('error') or 'unknown provider response')}")
     await notify_admins(bot, f"⚠️ Order #{oid} verification returned an unexpected result; only this order rejected: {res.get('text', '')[:200]}")
@@ -2635,8 +2634,11 @@ async def user_cb(q, ctx, p):
                     await bot.send_photo(uid, fid, caption=f"💝 Palace charge: ₹{num(charge)}\nIsko is QR par pay karein.")
                 else:
                     await bot.send_message(uid, f"💝 Palace charge ₹{num(charge)} admin ko alag se pay karna hai.")
-        except Exception:
+        except Exception as charge_error:
             log.exception("Palace charge QR send failed for order %s; Swiggy QR was already delivered", oid)
+            await finish_reject(bot, oid, f"Palace charge QR delivery error: {type(charge_error).__name__}: {str(charge_error)[:350]}")
+            await notify_admins(bot, f"Order #{oid}: Palace charge QR delivery failed; only this order rejected: {customer_reason(charge_error)}")
+            return
         await notify_admins(bot, f"✅ Order #{oid}: customer ne Pay Now dabaya; MST QR deliver hua. Swiggy ₹{num(o['price'])} | Palace charge ₹{num(charge)}")
         return
     if act == "agree":
