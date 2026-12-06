@@ -384,6 +384,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
     previous_state = STATE.get(u.id, {})
     previous = previous_state.get("s")
+    if previous_state.get("oid") and previous in ("fw_hub", "fw_addr", "fw_cart", "fw_qty"):
+        await finish_reject(ctx.bot, int(previous_state["oid"]), "Customer restarted during Order Hub workflow")
     if previous == "mst_mirror":
         if previous_state.get("mirror_order_id"):
             await mirror_direct_finish(ctx.bot, u.id, "cancelled")
@@ -1093,6 +1095,8 @@ async def menu_action(update, ctx, act):
     uid = m.from_user.id
     if act == "cancel":
         old = STATE.get(uid, {})
+        if old.get("oid") and old.get("s") in ("fw_hub", "fw_addr", "fw_cart", "fw_qty"):
+            await finish_reject(ctx.bot, int(old["oid"]), "Customer cancelled the order during Order Hub workflow")
         if old.get("s") == "mst_mirror":
             if old.get("mirror_order_id"):
                 await mirror_direct_finish(ctx.bot, uid, "cancelled")
@@ -1119,6 +1123,8 @@ async def menu_action(update, ctx, act):
         STATE.pop(uid, None)
         return await instamart_start(ctx.bot, uid)
     old = STATE.get(uid, {})
+    if old.get("oid") and old.get("s") in ("fw_hub", "fw_addr", "fw_cart", "fw_qty"):
+        await finish_reject(ctx.bot, int(old["oid"]), "Customer left the Order Hub workflow")
     if old.get("s") == "mst_mirror" and act in ("mst_mirror", "fireworld", "fireworld_mirror", "fireworld_direct"):
         return await m.reply_text("⏳ Aapka Swiggy Palace session already active hai. Pehle current session Cancel karein.")
     if old.get("s") == "mst_mirror" and act not in ("mst_mirror", "fireworld", "fireworld_mirror", "fireworld_direct"):
@@ -1772,14 +1778,14 @@ async def user_input(update, ctx, uid, t):
             u = link(t, "onelink", "swiggy")
             if not u:
                 return await reject_customer_step(ctx.bot, uid, st, "Invalid Swiggy address link")
-            STATE[uid] = {"s":"fw_cart","addr":u,"provider_bot":st["provider_bot"]}
+            STATE[uid] = {"s":"fw_cart","oid":st["oid"],"addr":u,"provider_bot":st["provider_bot"]}
             arm_customer_step_timeout(ctx.bot, uid)
             return await m.reply_text("🛒 Ab Swiggy Group Cart link bhejein (https://swig.gy/gc/...)")
         if s == "fw_cart":
             u = link(t, "swig.gy", "/gc/")
             if not u:
                 return await reject_customer_step(ctx.bot, uid, st, "Invalid Swiggy Group Cart link")
-            STATE[uid] = {"s":"fw_qty","addr":st["addr"],"cart":u,"provider_bot":st["provider_bot"]}
+            STATE[uid] = {"s":"fw_qty","oid":st["oid"],"addr":st["addr"],"cart":u,"provider_bot":st["provider_bot"]}
             arm_customer_step_timeout(ctx.bot, uid)
             return await m.reply_text("🔢 Quantity bhejein (1–999).")
         if not t.isdigit() or not (1 <= int(t) <= 999):
@@ -2353,7 +2359,10 @@ async def run_accept(bot, oid):
         ON CONFLICT(order_id) DO UPDATE SET status='running',
         attempts=dm_mst_tasks.attempts+1, last_error=NULL, started_at=now(), updated_at=now()""", oid)
     try:
-        info = await mst.quote_order(str(oid), o["cart_link"], o["addr_link"], quantity=int(o["qty"] or 1), target_bot=(o["provider_bot"] or mst.MST_BOT))
+        if mst.has_active_order(str(oid)):
+            info = await mst.complete_quote(str(oid), o["cart_link"], o["addr_link"], quantity=int(o["qty"] or 1))
+        else:
+            info = await mst.quote_order(str(oid), o["cart_link"], o["addr_link"], quantity=int(o["qty"] or 1), target_bot=(o["provider_bot"] or mst.MST_BOT))
         raw_amount = str(info.get("amount") or "").replace(",", "").strip()
         if not raw_amount:
             raise mst.MstError("MST quotation did not contain a clear payable amount")
