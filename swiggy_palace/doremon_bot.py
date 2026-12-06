@@ -351,9 +351,13 @@ async def refresh(q, oid):
 # ---------------- customer: start + menu ----------------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
-    previous = STATE.get(u.id, {}).get("s")
+    previous_state = STATE.get(u.id, {})
+    previous = previous_state.get("s")
     if previous == "mst_mirror":
-        await mirror_queue_finish(ctx.bot, u.id, "cancelled")
+        if previous_state.get("mirror_order_id"):
+            await mirror_direct_finish(ctx.bot, u.id, "cancelled")
+        else:
+            await mirror_queue_finish(ctx.bot, u.id, "cancelled")
     elif previous == "mst_waiting":
         await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'", u.id)
         STATE.pop(u.id, None)
@@ -886,7 +890,13 @@ async def mirror_process_customer_action(bot, uid, text, choice):
         if st:
             st["busy"] = False
         log.exception("Customer services menu action failed; action will not be replayed")
-        await mirror_retry_after_action_error(bot, uid, exc)
+        if st and st.get("mirror_order_id"):
+            await mirror_direct_fail(bot, uid, exc)
+        else:
+            if st and st.get("mirror_order_id"):
+            await mirror_direct_fail(bot, uid, exc)
+        else:
+            await mirror_retry_after_action_error(bot, uid, exc)
 
 
 async def mirror_process_media(bot, uid, message, obj, kind):
@@ -1031,7 +1041,11 @@ async def menu_action(update, ctx, act):
         return await m.reply_text("❌ Cancel ho gaya. Menu se naya option chuno.", reply_markup=await menu_keyboard())
     if act == "instamart":
         old_state = STATE.get(uid, {})
-        if old_state.get("s") == "mst_mirror": await mirror_queue_finish(ctx.bot, uid, "completed")
+        if old_state.get("s") == "mst_mirror":
+            if old_state.get("mirror_order_id"):
+                await mirror_direct_finish(ctx.bot, uid, "completed")
+            else:
+                await mirror_queue_finish(ctx.bot, uid, "completed")
         elif old_state.get("s") == "mst_waiting":
             await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now() WHERE user_id=$1 AND status='waiting'", uid)
         STATE.pop(uid, None)
@@ -1960,6 +1974,7 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not obj:
         return
     kind = "video" if m.video else "audio" if m.audio else "document"
+    st["_step_token"] = None
     st["busy"] = True
     await m.reply_text("⚡ File mil gayi. Upload aur provider processing background mein chal rahi hai; response isi chat mein aayega.")
     if st.get("s") == "instamart_mirror":
@@ -1980,6 +1995,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
         obj = m.photo[-1]
+        st["_step_token"] = None
         st["busy"] = True
         await m.reply_text("⚡ Photo mil gayi. Provider ko background mein bhej raha hoon; response isi chat mein aayega.")
         if st.get("s") == "instamart_mirror": spawn(instamart_process_media(ctx.bot, uid, m, obj))
@@ -2040,6 +2056,7 @@ async def deliver_mst_mirror(bot, uid, updates):
     if not st or st.get("s") != "mst_mirror":
         return
     if not updates:
+        arm_customer_step_timeout(bot, uid)
         mini_app_url = await configured_mini_app_url(bot, uid)
         markup = None
         if mini_app_url:
@@ -2121,6 +2138,7 @@ async def deliver_mst_mirror(bot, uid, updates):
                 resize_keyboard=True, is_persistent=True,
             )
         )
+    arm_customer_step_timeout(bot, uid)
 
 
 # ---------------- callbacks ----------------
@@ -2372,7 +2390,7 @@ async def qr_expiry_watch(bot, oid):
         return
     VERIFYING.add(oid)
     try:
-        await run_verify(bot, oid, verify_timeout=20)
+        await run_verify(bot, oid, verify_timeout=45)
     finally:
         VERIFYING.discard(oid)
 
@@ -2511,10 +2529,10 @@ async def user_cb(q, ctx, p):
                 reply_markup=pay_kb(oid),
             )
         except Exception as exc:
-            await db.execute("UPDATE dm_orders SET payment_stage='quoted' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'", oid)
             log.exception("Pay Now QR generation/delivery failed for order %s", oid)
-            await notify_admins(bot, f"⚠️ Order #{oid}: Pay Now QR delivery failed ({type(exc).__name__}).")
-            return await q.message.reply_text("❌ QR abhi send nahi ho paya. Reason: Due to technical glitch. Aap dobara Pay Now try kar sakte hain.")
+            await finish_reject(bot, oid, f"QR generation/delivery error: {type(exc).__name__}: {str(exc)[:400]}")
+            await notify_admins(bot, f"⚠️ Order #{oid}: QR generation/delivery failed: {type(exc).__name__}: {str(exc)[:350]}")
+            return
         # Start the five-minute deadline only after send_photo has confirmed delivery.
         await db.execute(
             "UPDATE dm_orders SET payment_stage='qr_sent',payment_qr_requested_at=now(),payment_deadline_at=now()+interval '5 minutes' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'",
@@ -2556,7 +2574,7 @@ async def user_cb(q, ctx, p):
             return await q.message.reply_text("Pehle Pay Now karke QR receive karein; uske baad Paid dabayein.")
         VERIFYING.add(oid)
         await q.message.reply_text("⏳ Payment verify ho raha hai. Kripya thoda wait karein...")
-        spawn(run_verify(bot, oid, verify_timeout=20))
+        spawn(run_verify(bot, oid, verify_timeout=45))
     elif act == "newqr":
         if o["status"] != "awaiting_payment" or o.get("payment_stage") != "qr_sent":
             return await q.message.reply_text("Order payment stage me nahi hai ya QR request pehle se process ho rahi hai.")
@@ -2570,10 +2588,10 @@ async def user_cb(q, ctx, p):
             info = await mst.regenerate_qr(str(oid))
             await bot.send_photo(uid, info["qr_bytes"], caption=f"🔄 Updated payment QR | Order #{oid}\n💰 Amount: ₹{info.get('amount')}\n⏳ QR deliver hone ke baad 5 minutes mein pay karein.", reply_markup=pay_kb(oid))
         except Exception as e:
-            await db.execute("UPDATE dm_orders SET payment_stage='qr_sent' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'", oid)
             log.exception("New QR generation/delivery failed for order %s",oid)
-            await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
-            return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
+            await finish_reject(bot, oid, f"New QR generation/delivery error: {type(e).__name__}: {str(e)[:400]}")
+            await notify_admins(bot,f"⚠️ Order #{oid}: New QR failed: {type(e).__name__}: {str(e)[:350]}")
+            return
         await db.execute("UPDATE dm_orders SET payment_stage='qr_sent',payment_qr_requested_at=now(),payment_deadline_at=now()+interval '5 minutes' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'", oid)
         spawn(qr_expiry_watch(bot, oid))
 
