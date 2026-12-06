@@ -112,6 +112,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_verified BOOLEAN NOT NULL D
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS tracking_shared_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_reminder_sent_at TIMESTAMPTZ;
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS interaction_type TEXT NOT NULL DEFAULT 'food_order';
+ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS provider_bot TEXT;
 CREATE TABLE IF NOT EXISTS dm_mirror_queue(user_id BIGINT PRIMARY KEY, order_id INT, customer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','active','cancelled','completed','failed')), position BIGINT, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), activated_at TIMESTAMPTZ, last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ);
 ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS provider_retry BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS provider_bot TEXT NOT NULL DEFAULT 'mstfoodagent';
@@ -132,7 +133,7 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🛒 Place Order", "📦 My Orders"],
-    ["🍽️ Order Services", "🔥 Fireworld"],
+    ["🪞 Swiggy Palace Mirror", "⚡ Swiggy Palace Direct"],
     ["🛍️ Instamart Order"],
     ["🎁 Offers", "💬 Support"],
     ["⭐ Rate Us", "💝 Tip"],
@@ -143,7 +144,7 @@ KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_f
 ACTION = {
     "🛒 Place Order": "new", "📦 My Orders": "mine", "🎁 Offers": "offer",
     "💬 Support": "support", "⭐ Rate Us": "rate", "💝 Tip": "tip",
-    "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🔥 Fireworld": "fireworld", "🛍️ Instamart Order": "instamart",
+    "📞 Contact": "contact", "ℹ️ Help": "help", "🪞 Swiggy Palace Mirror": "fireworld_mirror", "⚡ Swiggy Palace Direct": "fireworld_direct", "🛍️ Instamart Order": "instamart",
     "❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
@@ -177,6 +178,49 @@ def spawn(coro):
     t = asyncio.create_task(run())
     TASKS.add(t)
     t.add_done_callback(TASKS.discard)
+
+
+def arm_customer_step_timeout(bot, uid):
+    """Start a 45-second deadline from the instant a customer-facing step begins."""
+    uid = int(uid)
+    state = STATE.get(uid)
+    if not state:
+        return
+    token = str(asyncio.get_running_loop().time())
+    state["_step_token"] = token
+
+    async def expire_step():
+        await asyncio.sleep(45)
+        current = STATE.get(uid)
+        if not current or current.get("_step_token") != token or current.get("busy"):
+            return
+        step = current.get("s", "workflow")
+        STATE.pop(uid, None)
+        reason = f"Inactivity timeout: 45 seconds expired during {step} step"
+        if step == "mst_mirror" and current.get("mirror_order_id"):
+            oid = int(current["mirror_order_id"])
+            await db.execute("UPDATE dm_orders SET status='rejected',note=$2,done_at=now() WHERE id=$1 AND status IN ('processing','session','new')", oid, reason)
+            await event(oid, "Rejected: " + reason)
+            try:
+                await mst.mirror_close(str(uid))
+            except Exception:
+                log.exception("Mirror provider cleanup after inactivity failed for %s", uid)
+            try:
+                await bot.send_message(uid, f"❌ Swiggy Palace request reject ho gayi. Reason: {reason}", reply_markup=await menu_keyboard())
+            except Exception:
+                pass
+            return
+        oid = current.get("oid")
+        if oid:
+            await finish_reject(bot, int(oid), reason)
+        else:
+            oid = await db.fetchval("INSERT INTO dm_orders(user_id,status,interaction_type,note,done_at) VALUES($1,'rejected','food_order',$2,now()) RETURNING id", uid, reason)
+            await event(int(oid), "Rejected: " + reason)
+            try:
+                await bot.send_message(uid, f"❌ Order reject ho gaya. Reason: {reason}", reply_markup=await menu_keyboard())
+            except Exception:
+                pass
+    spawn(expire_step())
 
 
 def customer_name(o):
@@ -385,10 +429,14 @@ async def mirror_queue_join(uid, name, provider_bot=None):
 
 
 async def mirror_log(uid, direction, kind, body=None, file_id=None):
-    row = await db.fetchrow("SELECT order_id FROM dm_mirror_queue WHERE user_id=$1 ORDER BY joined_at DESC LIMIT 1", int(uid))
-    if not row or not row["order_id"]:
+    state = STATE.get(int(uid), {})
+    oid = state.get("mirror_order_id")
+    if not oid:
+        row = await db.fetchrow("SELECT order_id FROM dm_mirror_queue WHERE user_id=$1 ORDER BY joined_at DESC LIMIT 1", int(uid))
+        oid = row["order_id"] if row else None
+    if not oid:
         return
-    oid = int(row["order_id"])
+    oid = int(oid)
     await db.execute(
         "INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body,file_id) VALUES($1,$2,$3,$4,$5,$6)",
         oid, int(uid), direction, kind, str(body)[:3500] if body is not None else None, file_id,
@@ -538,6 +586,66 @@ async def _requeue_mirror_request(bot, uid, reason):
         f"⚠️ Customer {uid} ki Order Services request queue mein preserve hai. MST client recovery pending; customer reject/isolate nahi kiya gaya. Order: {order_id or 'N/A'}.",
     )
     return order_id
+
+
+async def mirror_direct_start(bot, uid, name, provider_bot):
+    """Start a provider mirror directly; do not create a customer waiting-list entry."""
+    existing = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND interaction_type='service_session' AND status IN ('session','processing') ORDER BY id DESC LIMIT 1", int(uid))
+    if existing:
+        return await bot.send_message(uid, f"⏳ Aapki Swiggy Palace session #{existing} already active hai. Pehle Cancel karein.")
+    oid = await db.fetchval("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type,provider_bot) VALUES($1,$2,'processing','service_session',$3) RETURNING id", int(uid), (name or "Customer")[:80], str(provider_bot).strip().lstrip("@"))
+    await event(int(oid), "Swiggy Palace Mirror session started")
+    STATE[int(uid)] = {"s":"mst_mirror","busy":True,"mirror_map":{},"provider_bot":provider_bot,"mirror_order_id":int(oid)}
+    try:
+        updates = await mst.mirror_start(str(uid), target_bot=provider_bot, wait_free=0)
+        current = STATE.get(int(uid))
+        if not current or current.get("mirror_order_id") != int(oid):
+            await mst.mirror_close(str(uid))
+            return
+        current["busy"] = False
+        await bot.send_message(uid, "✨ Swiggy Palace Mirror ready hai.", reply_markup=await menu_keyboard())
+        await deliver_mst_mirror(bot, uid, updates)
+    except Exception as exc:
+        STATE.pop(int(uid), None)
+        reason = f"{type(exc).__name__}: {str(exc)[:350]}"
+        await db.execute("UPDATE dm_orders SET status='rejected',note=$2,done_at=now() WHERE id=$1", int(oid), reason)
+        await event(int(oid), "Rejected: " + reason)
+        log.exception("Swiggy Palace Mirror start failed for order %s", oid)
+        await bot.send_message(uid, f"❌ Swiggy Palace request reject ho gayi. Reason: {reason}", reply_markup=await menu_keyboard())
+        await notify_admins(bot, f"Mirror request #{oid} rejected: {reason}")
+
+
+async def mirror_direct_finish(bot, uid, status="completed"):
+    state = STATE.get(int(uid), {})
+    oid = state.get("mirror_order_id")
+    try:
+        await mst.mirror_close(str(uid))
+    except Exception as exc:
+        log.warning("Provider cleanup after customer session end failed for %s: %s", uid, type(exc).__name__)
+    if oid:
+        await db.execute("UPDATE dm_orders SET status=$2,done_at=now() WHERE id=$1 AND status IN ('processing','session','new')", int(oid), status)
+        await event(int(oid), "Mirror session " + status)
+    STATE.pop(int(uid), None)
+    return True
+
+
+async def mirror_direct_fail(bot, uid, exc):
+    state = STATE.get(int(uid), {})
+    oid = state.get("mirror_order_id")
+    STATE.pop(int(uid), None)
+    try:
+        await mst.mirror_close(str(uid))
+    except Exception:
+        log.exception("Provider cleanup after mirror error failed for %s", uid)
+    reason = f"{type(exc).__name__}: {str(exc)[:350]}"
+    if oid:
+        await db.execute("UPDATE dm_orders SET status='rejected',note=$2,done_at=now() WHERE id=$1 AND status IN ('processing','session','new')", int(oid), reason)
+        await event(int(oid), "Rejected: " + reason)
+    try:
+        await bot.send_message(int(uid), f"❌ Swiggy Palace request reject ho gayi. Reason: {reason}", reply_markup=await menu_keyboard())
+    except Exception:
+        pass
+    await notify_admins(bot, f"Swiggy Palace Mirror request {oid or uid} rejected: {reason}")
 
 
 async def instamart_start(bot, uid):
@@ -908,7 +1016,10 @@ async def menu_action(update, ctx, act):
     if act == "cancel":
         old = STATE.get(uid, {})
         if old.get("s") == "mst_mirror":
-            await mirror_queue_finish(ctx.bot, uid, "cancelled")
+            if old.get("mirror_order_id"):
+                await mirror_direct_finish(ctx.bot, uid, "cancelled")
+            else:
+                await mirror_queue_finish(ctx.bot, uid, "cancelled")
         elif old.get("s") == "instamart_mirror":
             await instamart.mirror_close(str(uid))
         elif old.get("s") == "mst_waiting":
@@ -926,10 +1037,13 @@ async def menu_action(update, ctx, act):
         STATE.pop(uid, None)
         return await instamart_start(ctx.bot, uid)
     old = STATE.get(uid, {})
-    if old.get("s") == "mst_mirror" and act in ("mst_mirror", "fireworld"):
-        return await m.reply_text("⏳ Aapka service session already active hai. Pehle current session Cancel karein.")
-    if old.get("s") == "mst_mirror" and act not in ("mst_mirror", "fireworld"):
-        await mirror_queue_finish(ctx.bot, uid, "completed")
+    if old.get("s") == "mst_mirror" and act in ("mst_mirror", "fireworld", "fireworld_mirror", "fireworld_direct"):
+        return await m.reply_text("⏳ Aapka Swiggy Palace session already active hai. Pehle current session Cancel karein.")
+    if old.get("s") == "mst_mirror" and act not in ("mst_mirror", "fireworld", "fireworld_mirror", "fireworld_direct"):
+        if old.get("mirror_order_id"):
+            await mirror_direct_finish(ctx.bot, uid, "completed")
+        else:
+            await mirror_queue_finish(ctx.bot, uid, "completed")
     elif old.get("s") == "mst_waiting" and act not in ("mst_mirror", "fireworld"):
         await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'", uid)
         await mirror_queue_promote(ctx.bot)
@@ -937,7 +1051,15 @@ async def menu_action(update, ctx, act):
     ADMIN_PENDING.pop(uid, None)
     if act == "new":
         STATE[uid] = {"s": "cart"}
+        arm_customer_step_timeout(ctx.bot, uid)
         return await m.reply_text("🛒 Apna *Swiggy Group Cart link* bhejo\n(https://swig.gy/gc/...)", parse_mode="Markdown")
+    if act in ("mst_mirror", "fireworld_mirror"):
+        provider_bot = FIREWORLD_BOT if act == "fireworld_mirror" else mst.MST_BOT
+        return await mirror_direct_start(ctx.bot, uid, m.from_user.full_name, provider_bot)
+    if act == "fireworld_direct":
+        STATE[uid] = {"s":"fw_addr","provider_bot":FIREWORLD_BOT}
+        arm_customer_step_timeout(ctx.bot, uid)
+        return await m.reply_text("🧭 *Swiggy Palace Order Hub*\n\nPehle apna Swiggy delivery address link bhejein.", parse_mode="Markdown")
     if act in ("mst_mirror", "fireworld"):
         if old.get("s") == "mst_mirror" and old.get("busy"):
             return await m.reply_text("⏳ Menu load ho raha hai, ek pal ruk jaiye.")
@@ -1490,8 +1612,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await menu_action(update, ctx, "admin")
     # Canonical customer actions take priority over stale/custom DB labels.
     # This prevents an old "Support" menu mapping from hijacking Order Services.
-    if normalized_menu in {"orderservices", "orderservice"}:
-        menu_key = "mst_mirror"
+    if normalized_menu in {"orderservices", "orderservice", "swiggypalacemirror"}:
+        menu_key = "fireworld_mirror"
+    elif normalized_menu in {"swiggypalacedirect", "fireworlddirect"}:
+        menu_key = "fireworld_direct"
     elif normalized_menu in {"support", "supportticket", "customersupport"}:
         menu_key = "support"
     else:
@@ -1547,7 +1671,7 @@ async def user_input(update, ctx, uid, t):
         spawn(instamart_process_action(ctx.bot, uid, t, choice))
         return
     if s == "mst_mirror" and not st.get("busy"):
-        await db.execute("UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='active'", uid)
+        st["_step_token"] = None
     if s == "mst_waiting":
         # Check expiry before treating this incoming message as fresh activity.
         status, position = await mirror_queue_position(uid)
@@ -1570,26 +1694,62 @@ async def user_input(update, ctx, uid, t):
         return await m.reply_text("Aap waiting list mein hain. Position dekhne ke liye 🔄 Refresh Queue dabayein ya Cancel karein.")
     if s == "mst_mirror":
         if t == "⬅️ Main Menu":
-            await mirror_queue_finish(ctx.bot, uid, "completed")
+            if st.get("mirror_order_id"):
+                await mirror_direct_finish(ctx.bot, uid, "completed")
+            else:
+                await mirror_queue_finish(ctx.bot, uid, "completed")
             return await m.reply_text("Main menu open hai.", reply_markup=await menu_keyboard())
         if st.get("busy"):
             return await m.reply_text("⏳ Request process ho rahi hai. Ek pal ruk jaiye.")
         choice = st.get("mirror_map", {}).get(t)
+        st["_step_token"] = None
         st["busy"] = True
         await m.reply_text("⚡ Request mil gayi. Provider se response aa raha hai; update isi chat mein turant bhej diya jayega.")
         spawn(mirror_process_customer_action(ctx.bot, uid, t, choice))
         return
+    if s in ("fw_addr", "fw_cart", "fw_qty"):
+        if s == "fw_addr":
+            u = link(t, "onelink", "swiggy")
+            if not u:
+                return await m.reply_text("❌ Address link valid nahi hai. Swiggy address link dobara bhejein.")
+            STATE[uid] = {"s":"fw_cart","addr":u,"provider_bot":st["provider_bot"]}
+            arm_customer_step_timeout(ctx.bot, uid)
+            return await m.reply_text("🛒 Ab Swiggy Group Cart link bhejein (https://swig.gy/gc/...)")
+        if s == "fw_cart":
+            u = link(t, "swig.gy", "/gc/")
+            if not u:
+                return await m.reply_text("❌ Group Cart link valid nahi hai. Sahi Swiggy cart link bhejein.")
+            STATE[uid] = {"s":"fw_qty","addr":st["addr"],"cart":u,"provider_bot":st["provider_bot"]}
+            arm_customer_step_timeout(ctx.bot, uid)
+            return await m.reply_text("🔢 Quantity bhejein (1–999).")
+        if not t.isdigit() or not (1 <= int(t) <= 999):
+            return await m.reply_text("❌ Quantity 1 se 999 ke beech number honi chahiye.")
+        active = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active') ORDER BY id DESC LIMIT 1", uid)
+        if active:
+            STATE.pop(uid, None)
+            return await m.reply_text(f"❌ Naya order reject hua. Reason: Order #{active['id']} pehle se active hai.", reply_markup=await menu_keyboard())
+        dup = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')", uid, st["cart"])
+        if dup:
+            STATE.pop(uid, None)
+            return await m.reply_text(f"❌ Duplicate order reject hua. Reason: Cart order #{dup['id']} pehle se exist karta hai.", reply_markup=await menu_keyboard())
+        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"])
+        STATE.pop(uid, None)
+        await event(o["id"], "Swiggy Palace Direct order created")
+        await notify_admins(ctx.bot, card(o), admin_kb(o))
+        return await m.reply_text(f"✅ Swiggy Palace order #{o['id']} admin ko bhej diya gaya hai. Accept hone ke baad Order Hub checkout aur final amount generate karega.", reply_markup=await menu_keyboard())
     if s == "cart":
         u = link(t, "swig.gy", "/gc/")
         if not u:
             return await m.reply_text("❌ Ye Swiggy group cart link nahi lag raha. Dubara bhejo (https://swig.gy/gc/...)")
         STATE[uid] = {"s": "addr", "cart": u}
+        arm_customer_step_timeout(ctx.bot, uid)
         return await m.reply_text("📍 Ab *Swiggy Address link* bhejo\n(https://swiggy.onelink.me/...)", parse_mode="Markdown")
     if s == "addr":
         u = link(t, "onelink", "swiggy")
         if not u:
             return await m.reply_text("❌ Ye address link nahi lag raha. Dubara bhejo.")
         STATE[uid] = {"s": "qty", "cart": st["cart"], "addr": u}
+        arm_customer_step_timeout(ctx.bot, uid)
         return await m.reply_text("🔢 Quantity kitni hai? (number bhejo, normal order ke liye 1)")
     if s == "qty":
         if not t.isdigit() or not (1 <= int(t) <= 999):
@@ -2088,11 +2248,11 @@ async def finish_reject(bot, oid, reason):
         await mst.cancel_order(str(oid))
     except Exception:
         pass
-    await db.execute("UPDATE dm_orders SET status='rejected', done_at=now() WHERE id=$1", oid)
-    await db.execute("UPDATE dm_mst_tasks SET status='cancelled',updated_at=now() WHERE order_id=$1 AND status IN ('queued','dispatching','running','waiting_payment')", oid)
+    await db.execute("UPDATE dm_orders SET status='rejected',note=$2,done_at=now() WHERE id=$1", oid, str(reason)[:1000])
+    await db.execute("UPDATE dm_mst_tasks SET status='cancelled',last_error=$2,updated_at=now() WHERE order_id=$1 AND status IN ('queued','dispatching','running','waiting_payment')", oid, str(reason)[:1000])
     await event(oid, reason)
     try:
-        await bot.send_message(o["user_id"], f"❌ Order #{oid} reject/cancel ho gaya.")
+        await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: {str(reason)[:500]}", reply_markup=await menu_keyboard())
     except Exception:
         pass
 
@@ -2107,7 +2267,7 @@ async def run_accept(bot, oid):
         ON CONFLICT(order_id) DO UPDATE SET status='running',
         attempts=dm_mst_tasks.attempts+1, last_error=NULL, started_at=now(), updated_at=now()""", oid)
     try:
-        info = await mst.quote_order(str(oid), o["cart_link"], o["addr_link"], quantity=int(o["qty"] or 1))
+        info = await mst.quote_order(str(oid), o["cart_link"], o["addr_link"], quantity=int(o["qty"] or 1), target_bot=(o["provider_bot"] or mst.MST_BOT))
         raw_amount = str(info.get("amount") or "").replace(",", "").strip()
         if not raw_amount:
             raise mst.MstError("MST quotation did not contain a clear payable amount")
@@ -2124,9 +2284,9 @@ async def run_accept(bot, oid):
             oid, str(e)[:1000]
         )
         await db.execute("UPDATE dm_orders SET status='rejected',payment_stage='none',note='Due to technical glitch',done_at=now() WHERE id=$1 AND status='processing'", oid)
-        await event(oid, "Rejected: Due to technical glitch (quotation unavailable or unclear)")
+        await event(oid, "Rejected: " + str(e)[:500])
         try:
-            await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: Due to technical glitch.", reply_markup=await menu_keyboard())
+            await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: {str(e)[:500]}", reply_markup=await menu_keyboard())
         except Exception:
             log.warning("Could not notify customer about quotation failure for order %s", oid)
         await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) MST quotation failed/unclear: {type(e).__name__}: {str(e)[:400]}")
@@ -2141,20 +2301,20 @@ async def run_accept(bot, oid):
     charge = o["charge"] or 0
     await bot.send_message(
         o["user_id"],
-        f"🧾 ORDER QUOTATION · #{oid}\n━━━━━━━━━━━━━━━━\n🛒 Swiggy bill: ₹{num(price)}\n💝 Palace charge: ₹{num(charge)}\n\nPrice MSTagentbot se confirm hua hai. QR mangane ke liye Pay Now dabayein.",
+        f"🧾 ORDER QUOTATION · #{oid}\n━━━━━━━━━━━━━━━━\n🛒 Swiggy bill: ₹{num(price)}\n💝 Palace charge: ₹{num(charge)}\n\nFinal payable amount confirm ho gaya hai. QR mangane ke liye Pay Now dabayein.",
         reply_markup=pay_now_kb(oid),
     )
     spawn(quote_response_watch(bot, oid))
-    await notify_admins(bot, f"🧾 Order #{oid} ({customer_name(o)}): MST quotation ₹{num(price)} received. Customer ko Pay Now bheja gaya; 30-second response timer started; QR abhi generate/send nahi hua.")
+    await notify_admins(bot, f"🧾 Order #{oid} ({customer_name(o)}): quotation ₹{num(price)} received. Customer ko Pay Now bheja gaya; 45-second response timer started; QR abhi generate/send nahi hua.")
 
 
 async def quote_response_watch(bot, oid):
-    """Cancel an unpaid quotation if the customer does not respond within 30 seconds."""
-    await asyncio.sleep(30)
+    """Reject only this order if the customer does not respond within 45 seconds."""
+    await asyncio.sleep(45)
     claimed = await db.fetchrow(
         """UPDATE dm_orders
            SET status='rejected', payment_stage='quote_expired', done_at=now(),
-               note='Customer did not respond to quotation within 30 seconds'
+               note='Customer did not respond to quotation within 45 seconds'
            WHERE id=$1 AND status='awaiting_payment' AND payment_stage='quoted'
            RETURNING user_id""",
         oid,
@@ -2172,18 +2332,18 @@ async def quote_response_watch(bot, oid):
         "UPDATE dm_mst_tasks SET status='cancelled',last_error=$2,updated_at=now() WHERE order_id=$1",
         oid, None if cancel_confirmed else "MST Agent cancellation confirmation pending/recovery",
     )
-    await event(oid, "Quotation expired: customer did not respond within 30 seconds; MST Agent cancellation requested")
+    await event(oid, "Quotation expired: customer did not respond within 45 seconds; provider cancellation requested")
     try:
         await bot.send_message(
             claimed["user_id"],
-            f"⌛ Order #{oid} quotation ka 30 seconds mein response nahi mila, isliye order cancel kar diya gaya. Dobara order place kar sakte hain.",
+            f"⌛ Order #{oid} reject ho gaya. Reason: quotation step 45 seconds mein complete nahi hua.",
             reply_markup=await menu_keyboard(),
         )
     except Exception:
         log.warning("Could not notify customer about quote timeout for order %s", oid)
     await notify_admins(
         bot,
-        f"⌛ Order #{oid}: 30-second quotation response timeout. MST Agent cancel requested. "
+        f"⌛ Order #{oid}: 45-second quotation response timeout. Provider cancel requested. "
         + ("Provider reset confirmed." if cancel_confirmed else "Provider client recovery/quarantine required."),
     )
 
@@ -2225,8 +2385,8 @@ async def run_verify(bot, oid, verify_timeout=None):
         res = await mst.confirm_payment(str(oid), timeout=verify_timeout)
     except Exception as e:
         VERIFYING.discard(oid)
-        await bot.send_message(o["user_id"], "⚠️ Verify me dikkat aayi. Support se contact karo.")
-        return await notify_admins(bot, f"⚠️ Order #{oid} verify error: {e}")
+        await finish_reject(bot, oid, f"Payment verification error: {type(e).__name__}: {str(e)[:400]}")
+        return await notify_admins(bot, f"⚠️ Order #{oid} verify error; only this order rejected: {e}")
     VERIFYING.discard(oid)
     if res.get("ok"):
         await db.execute("UPDATE dm_mst_tasks SET status='completed', updated_at=now() WHERE order_id=$1", oid)
@@ -2384,6 +2544,7 @@ async def user_cb(q, ctx, p):
         if o["neg_count"] >= MAX_NEGOTIATIONS:
             return await q.message.reply_text("Negotiation limit khatam.")
         STATE[uid] = {"s": "offer", "oid": oid}
+        arm_customer_step_timeout(bot, uid)
         await q.message.reply_text(f"🤝 Aap Palace charge kitna dena chahte ho? (₹{num(o['charge'])} se kam, number bhejo)")
     elif act == "cancel":
         if o["status"] == "processing":
@@ -3038,7 +3199,9 @@ async def main():
                     "UPDATE dm_menu_items SET label=$2,row_no=$3,position=$4 WHERE key=$1 AND label=$5",
                     key, label, row_no, position, legacy,
                 )
-    await db.execute("UPDATE dm_menu_items SET label='🍽️ Order Services' WHERE key='mst_mirror' AND label IN ('Order Services','🍽️ Order Services')")
+    await db.execute("UPDATE dm_menu_items SET enabled=FALSE WHERE key IN ('mst_mirror','fireworld')")
+    await db.execute("UPDATE dm_menu_items SET label='🪞 Swiggy Palace Mirror' WHERE key='fireworld_mirror'")
+    await db.execute("UPDATE dm_menu_items SET label='⚡ Swiggy Palace Direct' WHERE key='fireworld_direct'")
     await db.execute("UPDATE dm_menu_items SET enabled=FALSE WHERE key='hist'")
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
