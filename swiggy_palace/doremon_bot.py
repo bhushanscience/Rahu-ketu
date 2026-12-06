@@ -927,7 +927,7 @@ async def menu_action(update, ctx, act):
         return await instamart_start(ctx.bot, uid)
     old = STATE.get(uid, {})
     if old.get("s") == "mst_mirror" and act in ("mst_mirror", "fireworld"):
-        return await m.reply_text("🍽️ Aapka Order Services session already active hai.")
+        return await m.reply_text("⏳ Aapka service session already active hai. Pehle current session Cancel karein.")
     if old.get("s") == "mst_mirror" and act not in ("mst_mirror", "fireworld"):
         await mirror_queue_finish(ctx.bot, uid, "completed")
     elif old.get("s") == "mst_waiting" and act not in ("mst_mirror", "fireworld"):
@@ -1552,7 +1552,8 @@ async def user_input(update, ctx, uid, t):
         # Check expiry before treating this incoming message as fresh activity.
         status, position = await mirror_queue_position(uid)
         if status == "active":
-            await mirror_queue_start(ctx.bot, uid)
+            provider_bot = await db.fetchval("SELECT provider_bot FROM dm_mirror_queue WHERE user_id=$1", uid)
+            await mirror_queue_start(ctx.bot, uid, provider_bot=provider_bot)
             return
         if status != "waiting":
             STATE.pop(uid, None)
