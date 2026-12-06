@@ -732,31 +732,11 @@ class MstMirrorSession:
         self.peer = await self.c.get_entity(self.target_bot)
         if not getattr(self.peer, "bot", False):
             raise MstError(f"Configured MST target @{self.target_bot} is not a Telegram bot")
-        # Retry startup if the provider is slow or temporarily misses the first
-        # /start. Keep retries bounded to avoid flooding or creating endless sessions.
-        retries = max(1, min(5, int(os.environ.get("MST_START_RETRIES", "3"))))
-        last_error = None
-        for attempt in range(1, retries + 1):
-            try:
-                await self.c.send_message(self.peer, "/start")
-                updates = await self._collect(timeout=STEP_TIMEOUT)
-                if updates:
-                    return updates
-                last_error = MstError(
-                    f"@{self.target_bot} ne /start attempt {attempt}/{retries} par reply nahi diya."
-                )
-            except Exception as exc:
-                last_error = exc
-                logging.getLogger(__name__).warning(
-                    "MST provider /start attempt %s/%s failed: %s",
-                    attempt, retries, type(exc).__name__,
-                )
-            if attempt < retries:
-                await asyncio.sleep(min(8, 2 ** attempt))
-        raise MstError(
-            f"@{self.target_bot} ne {retries} bounded /start attempts ke baad bhi reply nahi diya. "
-            "Request retry limit tak bheji gayi; provider unavailable ho sakta hai."
-        ) from last_error
+        await self.c.send_message(self.peer, "/start")
+        updates = await self._collect(timeout=STEP_TIMEOUT)
+        if not updates:
+            raise MstError(f"@{self.target_bot} did not respond to Order Hub start within 45 seconds")
+        return updates
 
     async def send_text(self, text):
         value = str(text or "").strip()
@@ -1017,7 +997,7 @@ async def mirror_close(user_key):
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)
                 _quarantine_mirror_client(session.c, exc, user_key=key, reset_sent=True, target_bot=session.target_bot)
-                raise MstError("Provider session cleanup unconfirmed; client quarantined and will be retried by recovery worker") from exc
+                raise MstError("Provider session cleanup could not be confirmed; this order is rejected") from exc
             _MIRROR_ACTIVE.pop(key, None)
             if _pool is not None:
                 _pool.put_nowait(session.c)
