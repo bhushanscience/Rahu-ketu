@@ -687,19 +687,7 @@ async def mirror_direct_fail(bot, uid, exc):
 
 
 async def fireworld_direct_start(bot, uid, name):
-    """Open Order Hub first, then collect address, cart and quantity without a queue."""
-    active = await db.fetchrow(
-        "SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active','session') ORDER BY id DESC LIMIT 1",
-        int(uid),
-    )
-    if active:
-        reason = f"Another active order #{active['id']} already exists"
-        rejected = await db.fetchval(
-            "INSERT INTO dm_orders(user_id,customer_name,provider_bot,status,interaction_type,note,done_at) VALUES($1,$2,$3,'rejected','food_order',$4,now()) RETURNING id",
-            int(uid), (name or "Customer")[:80], FIREWORLD_BOT, reason,
-        )
-        await event(int(rejected), "Rejected: " + reason)
-        return await bot.send_message(uid, f"❌ Order #{rejected} reject ho gaya. Reason: {reason}.", reply_markup=await menu_keyboard())
+    """Open Order Hub first; keep each customer's Direct orders independent."""
     oid = await db.fetchval(
         "INSERT INTO dm_orders(user_id,customer_name,provider_bot,status,interaction_type) VALUES($1,$2,$3,'processing','food_order') RETURNING id",
         int(uid), (name or "Customer")[:80], FIREWORLD_BOT,
@@ -1809,11 +1797,8 @@ async def user_input(update, ctx, uid, t):
             await finish_reject(ctx.bot, oid, f"Duplicate cart request; existing order #{dup['id']} is active")
             STATE.pop(uid, None)
             return
-        active = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND id<>$2 AND status IN ('new','processing','awaiting_payment','active','session') ORDER BY id DESC LIMIT 1", uid, oid)
-        if active:
-            await finish_reject(ctx.bot, oid, f"Another active order #{active['id']} already exists")
-            STATE.pop(uid, None)
-            return
+        # Another order by this customer must not reject this order.
+        # Duplicate-cart protection above remains in place.
         o = await db.fetchrow("UPDATE dm_orders SET cart_link=$2,addr_link=$3,qty=$4 WHERE id=$1 AND status='processing' RETURNING *", oid, st["cart"], st["addr"], int(t))
         STATE.pop(uid, None)
         if not o:
