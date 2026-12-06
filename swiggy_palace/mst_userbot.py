@@ -62,8 +62,8 @@ BTN_VERIFY = "Verify"
 BTN_NEW_QR = "Generate New QR"
 BTN_CANCEL = "Cancel"
 
-STEP_TIMEOUT = 25        # har step ka intezaar (sec)
-VERIFY_TIMEOUT = 330     # payment verify ka max intezaar (MST bot 5 min me auto-verify karta hai)
+STEP_TIMEOUT = 45        # each provider workflow step has a 45-second deadline
+VERIFY_TIMEOUT = 300     # payment verify ka max intezaar (MST bot 5 min me auto-verify karta hai)
 VERIFY_RETRY = 45        # itne sec baad Verify dubara dabao
 HOLD_MAX = 20 * 60       # account itni der se zyada order par atka na rahe
 MST_QUEUE_WAIT_SECONDS = max(60, int(os.environ.get("MST_QUEUE_WAIT_SECONDS", "900")))
@@ -113,18 +113,18 @@ def _urls(msg):
 class MstSession:
     def __init__(self, client, target_bot=None):
         self.c = client
-        self.target_bot = (target_bot or MST_BOT).strip().lstrip('@')
+        self.target_bot = (target_bot or self.target_bot).strip().lstrip('@')
         self.qr_msg_id = None
         self.quote_msg_id = None
         self.quote_text = ""
         self.timer = None
 
     async def _base(self):
-        m = await self.c.get_messages(MST_BOT, limit=1)
+        m = await self.c.get_messages(self.target_bot, limit=1)
         return m[0].id if m else 0
 
     async def _last_bot_text(self):
-        msgs = await self.c.get_messages(MST_BOT, limit=5)
+        msgs = await self.c.get_messages(self.target_bot, limit=5)
         for m in msgs:
             if not m.out and m.message:
                 return m.message[:300]
@@ -133,7 +133,7 @@ class MstSession:
     async def _wait(self, base, since, text_has=None, button=None, photo=False, timeout=STEP_TIMEOUT):
         end = time.time() + timeout
         while time.time() < end:
-            msgs = await self.c.get_messages(MST_BOT, limit=12)
+            msgs = await self.c.get_messages(self.target_bot, limit=12)
             for m in msgs:  # newest first
                 if m.out:
                     continue
@@ -170,10 +170,10 @@ class MstSession:
     async def _send_and_wait(self, text, **wait):
         base = await self._base()
         since = _now()
-        await self.c.send_message(MST_BOT, text)
+        await self.c.send_message(self.target_bot, text)
         return await self._wait(base, since, **wait)
 
-    async def _wait_for_quantity_or_sync(self, quantity, timeout=40):
+    async def _wait_for_quantity_or_sync(self, quantity, timeout=STEP_TIMEOUT):
         """Wait for the provider quantity step, select the exact requested quantity, then confirm Sync Cart."""
         quantity = int(quantity)
         if not 1 <= quantity <= 999:
@@ -184,7 +184,7 @@ class MstSession:
         deadline = time.time() + timeout
         prompt = None
         while time.time() < deadline:
-            messages = await self.c.get_messages(MST_BOT, limit=12)
+            messages = await self.c.get_messages(self.target_bot, limit=12)
             for msg in messages:
                 if msg.out:
                     continue
@@ -224,7 +224,7 @@ class MstSession:
                             if "Timeout" not in type(exc).__name__:
                                 raise
                     else:
-                        await self.c.send_message(MST_BOT, str(quantity))
+                        await self.c.send_message(self.target_bot, str(quantity))
 
                     # The next provider state must expose Sync Cart; this confirms
                     # that the selected quantity step was accepted before checkout.
@@ -262,15 +262,15 @@ class MstSession:
             raise MstError("Selected quantity must be between 1 and 999")
         base = await self._base()
         since = _now()
-        await self.c.send_message(MST_BOT, "/start")
+        await self.c.send_message(self.target_bot, "/start")
         m = await self._wait(base, since, button=BTN_ORDER_DIRECT)
         m = await self._click_and_wait(m, BTN_ORDER_DIRECT, button=BTN_OFFER)
         m = await self._click_and_wait(m, BTN_OFFER, button=BTN_START)
         m = await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
-        await self._send_and_wait(group_link, text_has=["Address Link"], timeout=40)
-        await self.c.send_message(MST_BOT, address_link)
+        await self._send_and_wait(group_link, text_has=["Address Link"], timeout=STEP_TIMEOUT)
+        await self.c.send_message(self.target_bot, address_link)
         m = await self._wait_for_quantity_or_sync(quantity, timeout=40)
-        m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=60)
+        m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=STEP_TIMEOUT)
         self.quote_msg_id = int(m.id)
         self.quote_text = m.message or ""
         amount = re.search(
@@ -289,7 +289,7 @@ class MstSession:
             return await self.regenerate()
         if not self.quote_msg_id:
             raise MstError("MST quotation session nahi mila")
-        quote_message = await self.c.get_messages(MST_BOT, ids=self.quote_msg_id)
+        quote_message = await self.c.get_messages(self.target_bot, ids=self.quote_msg_id)
         if not quote_message or not _find_button(quote_message, BTN_GEN_QR):
             raise MstError("MST quotation expired or Generate QR option unavailable")
         m = await self._click_and_wait(
@@ -307,7 +307,7 @@ class MstSession:
         return await self.generate_qr()
 
     async def regenerate(self):
-        msgs = await self.c.get_messages(MST_BOT, limit=12)
+        msgs = await self.c.get_messages(self.target_bot, limit=12)
         target = next((m for m in msgs if not m.out and _find_button(m, BTN_NEW_QR)), None)
         if not target:
             raise MstError("Generate New QR button nahi mila")
@@ -325,13 +325,13 @@ class MstSession:
         end = time.time() + (VERIFY_TIMEOUT if timeout is None else max(5, int(timeout)))
         while time.time() < end:
             if time.time() - last_click >= VERIFY_RETRY:
-                qm = await self.c.get_messages(MST_BOT, ids=self.qr_msg_id)
+                qm = await self.c.get_messages(self.target_bot, ids=self.qr_msg_id)
                 try:
                     await self._click(qm, BTN_VERIFY)
                 except Exception:
                     pass  # button hat chuka ho sakta hai (order confirm ho gaya)
                 last_click = time.time()
-            msgs = await self.c.get_messages(MST_BOT, limit=12)
+            msgs = await self.c.get_messages(self.target_bot, limit=12)
             for m in msgs:
                 if m.out:
                     continue
@@ -352,13 +352,13 @@ class MstSession:
     async def cancel(self):
         """Ask MST Agent to cancel the pending quotation and verify its home state."""
         try:
-            msgs = await self.c.get_messages(MST_BOT, limit=8)
+            msgs = await self.c.get_messages(self.target_bot, limit=8)
             target = next((m for m in msgs if not m.out and _find_button(m, BTN_CANCEL)), None)
             if target:
                 await self._click(target, BTN_CANCEL)
             else:
-                await self.c.send_message(MST_BOT, "/cancel")
-            if not await _wait_for_provider_home(self.c, peer=MST_BOT, timeout=20):
+                await self.c.send_message(self.target_bot, "/cancel")
+            if not await _wait_for_provider_home(self.c, peer=self.target_bot, timeout=20):
                 raise MstError("MST Agent did not confirm cancellation/reset; provider client quarantined")
             return True
         except Exception as exc:
@@ -430,16 +430,16 @@ def _release(key):
         _pool.put_nowait(s.c)
 
 
-async def quote_order(order_key, group_link, address_link, quantity=1, wait_free=MST_QUEUE_WAIT_SECONDS):
+async def quote_order(order_key, group_link, address_link, quantity=1, wait_free=0, target_bot=None):
     """Reserve one provider client and stop at the confirmed quotation, before QR generation."""
     await init()
     if order_key in _active:
         raise MstError("Is order ka MST session pehle se chal raha hai")
     try:
-        client = await asyncio.wait_for(_pool.get(), wait_free)
-    except asyncio.TimeoutError as exc:
-        raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo") from exc
-    session = MstSession(client)
+        client = _pool.get_nowait() if not wait_free else await asyncio.wait_for(_pool.get(), wait_free)
+    except (asyncio.TimeoutError, asyncio.QueueEmpty) as exc:
+        raise MstError("Koi authorized account abhi available nahi hai; is order ko abhi process nahi kiya ja sakta.") from exc
+    session = MstSession(client, target_bot=target_bot)
     try:
         info = await session.create_quote(group_link, address_link, quantity)
     except Exception:
@@ -461,15 +461,15 @@ async def generate_qr(order_key):
     return await session.generate_qr()
 
 
-async def start_order(order_key, group_link, address_link, quantity=1, wait_free=MST_QUEUE_WAIT_SECONDS):
+async def start_order(order_key, group_link, address_link, quantity=1, wait_free=0, target_bot=None):
     await init()
     if order_key in _active:
         raise MstError("Is order ka MST session pehle se chal raha hai")
     try:
-        client = await asyncio.wait_for(_pool.get(), wait_free)
-    except asyncio.TimeoutError:
-        raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo")
-    s = MstSession(client)
+        client = _pool.get_nowait() if not wait_free else await asyncio.wait_for(_pool.get(), wait_free)
+    except (asyncio.TimeoutError, asyncio.QueueEmpty) as exc:
+        raise MstError("Koi authorized account abhi available nahi hai; is order ko abhi process nahi kiya ja sakta.") from exc
+    s = MstSession(client, target_bot=target_bot)
     try:
         info = await s.create(group_link, address_link, quantity)
     except Exception:
@@ -890,17 +890,17 @@ async def mirror_start(user_key, wait_free=None, target_bot=None):
     key = str(user_key)
     if key in _MIRROR_ACTIVE:
         await mirror_close(key)
-    wait_seconds = MST_MIRROR_START_WAIT_SECONDS if wait_free is None else max(1, int(wait_free))
+    wait_seconds = 0 if wait_free is None else max(0, int(wait_free))
     try:
-        client = await asyncio.wait_for(_pool.get(), wait_seconds)
-    except asyncio.TimeoutError as exc:
+        client = _pool.get_nowait() if wait_seconds == 0 else await asyncio.wait_for(_pool.get(), wait_seconds)
+    except (asyncio.TimeoutError, asyncio.QueueEmpty) as exc:
         log = logging.getLogger(__name__)
         log.warning(
             "MST mirror pool exhausted; configured=%s idle=%s active_mirror=%s active_orders=%s quarantined=%s wait_seconds=%s",
             len(SESSION_STRINGS), _pool.qsize() if _pool is not None else 0,
             len(_MIRROR_ACTIVE), len(_active), len(_MIRROR_QUARANTINED), wait_seconds,
         )
-        raise MstError("MST provider session temporarily unavailable; request must retry") from exc
+        raise MstError("No authorized provider account is available right now.") from exc
     session = MstMirrorSession(client, target_bot=target_bot)
     _MIRROR_ACTIVE[key] = session
     try:
