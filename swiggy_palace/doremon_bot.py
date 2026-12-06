@@ -873,6 +873,7 @@ async def mirror_process_customer_action(bot, uid, text, choice):
             if st:
                 st["busy"] = False
             await bot.send_message(uid, "🔗 " + str(choice["url"]), disable_web_page_preview=True)
+            arm_customer_step_timeout(bot, uid)
             return
         if choice:
             updates = await mst.mirror_click(str(uid), choice["message_id"], choice["row"], choice["col"])
@@ -1746,11 +1747,12 @@ async def user_input(update, ctx, uid, t):
         if dup:
             STATE.pop(uid, None)
             return await m.reply_text(f"❌ Duplicate order reject hua. Reason: Cart order #{dup['id']} pehle se exist karta hai.", reply_markup=await menu_keyboard())
-        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"])
+        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot,status) VALUES($1,$2,$3,$4,$5,$6,$7,'processing') RETURNING *", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"])
         STATE.pop(uid, None)
-        await event(o["id"], "Swiggy Palace Direct order created")
-        await notify_admins(ctx.bot, card(o), admin_kb(o))
-        return await m.reply_text(f"✅ Swiggy Palace order #{o['id']} admin ko bhej diya gaya hai. Accept hone ke baad Order Hub checkout aur final amount generate karega.", reply_markup=await menu_keyboard())
+        await event(o["id"], "Swiggy Palace Direct order created; Order Hub checkout started")
+        await notify_admins(ctx.bot, "⚡ SWIGGY PALACE DIRECT ORDER\\n" + card(o), admin_kb(o))
+        spawn(run_accept(ctx.bot, int(o["id"])))
+        return await m.reply_text(f"✅ Swiggy Palace order #{o['id']} receive ho gaya. Order Hub checkout start ho raha hai; final amount yahin milega.", reply_markup=await menu_keyboard())
     if s == "cart":
         u = link(t, "swig.gy", "/gc/")
         if not u:
@@ -2317,11 +2319,16 @@ async def run_accept(bot, oid):
     )
     await event(oid, f"MST quotation received: Swiggy ₹{num(price)}; awaiting customer Pay Now")
     charge = o["charge"] or 0
-    await bot.send_message(
-        o["user_id"],
-        f"🧾 ORDER QUOTATION · #{oid}\n━━━━━━━━━━━━━━━━\n🛒 Swiggy bill: ₹{num(price)}\n💝 Palace charge: ₹{num(charge)}\n\nFinal payable amount confirm ho gaya hai. QR mangane ke liye Pay Now dabayein.",
-        reply_markup=pay_now_kb(oid),
-    )
+    try:
+        await bot.send_message(
+            o["user_id"],
+            f"🧾 ORDER QUOTATION · #{oid}\n━━━━━━━━━━━━━━━━\n🛒 Swiggy bill: ₹{num(price)}\n💝 Palace charge: ₹{num(charge)}\n\nFinal payable amount confirm ho gaya hai. QR mangane ke liye Pay Now dabayein.",
+            reply_markup=pay_now_kb(oid),
+        )
+    except Exception as send_error:
+        await finish_reject(bot, oid, f"Quotation message delivery error: {type(send_error).__name__}: {str(send_error)[:350]}")
+        await notify_admins(bot, f"Order #{oid}: quotation delivery failed: {type(send_error).__name__}: {str(send_error)[:350]}")
+        return
     spawn(quote_response_watch(bot, oid))
     await notify_admins(bot, f"🧾 Order #{oid} ({customer_name(o)}): quotation ₹{num(price)} received. Customer ko Pay Now bheja gaya; 45-second response timer started; QR abhi generate/send nahi hua.")
 
@@ -3326,8 +3333,7 @@ async def main():
             oid = int(item["order_id"])
             log.error("Order %s has a pre-restart MST payment session; manual payment reconciliation required", oid)
             await notify_admins(app.bot, f"⚠️ Order #{oid}: service restart ke baad service session recover nahi hua. Customer ko purane QR par dobara payment na karne dein; pehle payment verify karein, phir admin se fresh QR workflow karayein.")
-        spawn(mirror_queue_promote(app.bot))
-        spawn(mirror_queue_watchdog(app.bot))
+        # Customer order workflows run directly; no FIFO queue/watchdog is started.
         spawn(zoner_auto_reply_worker())
         spawn(telegram_schedule_worker())
         spawn(tgai_maintenance_worker())
