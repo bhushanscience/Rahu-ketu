@@ -713,6 +713,11 @@ async def fireworld_direct_start(bot, uid, name):
         if not current or current.get("oid") != int(oid):
             await mst.cancel_order(str(oid))
             return
+        current_order = await order(int(oid))
+        if not current_order or current_order["status"] != "processing":
+            STATE.pop(int(uid), None)
+            await mst.cancel_order(str(oid))
+            return
         current["s"] = "fw_addr"
         arm_customer_step_timeout(bot, uid)
         await bot.send_message(uid, "🧭 *Order Hub ready hai.*\n\nPehle apna Swiggy delivery address link bhejein.", parse_mode="Markdown")
@@ -2337,6 +2342,9 @@ async def finish_reject(bot, oid, reason):
     o = await order(oid)
     if not o or o["status"] in ("completed", "rejected"):
         return
+    current_state = STATE.get(int(o["user_id"]), {})
+    if current_state.get("oid") == int(oid):
+        STATE.pop(int(o["user_id"]), None)
     try:
         await mst.cancel_order(str(oid))
     except Exception:
@@ -2371,6 +2379,9 @@ async def run_accept(bot, oid):
         if price <= 0:
             raise mst.MstError("MST quotation amount is invalid")
     except Exception as e:
+        current_order = await order(oid)
+        if not current_order or current_order["status"] != "processing":
+            return
         try:
             await mst.cancel_order(str(oid))
         except Exception:
