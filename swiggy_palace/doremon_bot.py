@@ -180,6 +180,26 @@ def spawn(coro):
     t.add_done_callback(TASKS.discard)
 
 
+async def reject_customer_step(bot, uid, state, reason):
+    """Reject only the malformed/incomplete order; do not alter other customers' orders."""
+    uid = int(uid)
+    STATE.pop(uid, None)
+    oid = state.get("oid")
+    if oid:
+        await finish_reject(bot, int(oid), reason)
+        return
+    oid = await db.fetchval(
+        """INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,provider_bot,status,interaction_type,note,done_at)
+           VALUES($1,$2,$3,$4,$5,'rejected','food_order',$6,now()) RETURNING id""",
+        uid, state.get("cart"), state.get("addr"), state.get("qty"), state.get("provider_bot"), str(reason)[:1000],
+    )
+    await event(int(oid), "Rejected: " + str(reason)[:500])
+    try:
+        await bot.send_message(uid, f"❌ Order #{oid} reject ho gaya. Reason: {customer_reason(reason)}", reply_markup=await menu_keyboard())
+    except Exception:
+        pass
+
+
 def arm_customer_step_timeout(bot, uid):
     """Start a 45-second deadline from the instant a customer-facing step begins."""
     uid = int(uid)
@@ -1715,19 +1735,19 @@ async def user_input(update, ctx, uid, t):
         if s == "fw_addr":
             u = link(t, "onelink", "swiggy")
             if not u:
-                return await m.reply_text("❌ Address link valid nahi hai. Swiggy address link dobara bhejein.")
+                return await reject_customer_step(ctx.bot, uid, st, "Invalid Swiggy address link")
             STATE[uid] = {"s":"fw_cart","addr":u,"provider_bot":st["provider_bot"]}
             arm_customer_step_timeout(ctx.bot, uid)
             return await m.reply_text("🛒 Ab Swiggy Group Cart link bhejein (https://swig.gy/gc/...)")
         if s == "fw_cart":
             u = link(t, "swig.gy", "/gc/")
             if not u:
-                return await m.reply_text("❌ Group Cart link valid nahi hai. Sahi Swiggy cart link bhejein.")
+                return await reject_customer_step(ctx.bot, uid, st, "Invalid Swiggy Group Cart link")
             STATE[uid] = {"s":"fw_qty","addr":st["addr"],"cart":u,"provider_bot":st["provider_bot"]}
             arm_customer_step_timeout(ctx.bot, uid)
             return await m.reply_text("🔢 Quantity bhejein (1–999).")
         if not t.isdigit() or not (1 <= int(t) <= 999):
-            return await m.reply_text("❌ Quantity 1 se 999 ke beech number honi chahiye.")
+            return await reject_customer_step(ctx.bot, uid, st, "Invalid quantity; expected a number from 1 to 999")
         dup = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')", uid, st["cart"])
         if dup:
             STATE.pop(uid, None)
@@ -1751,20 +1771,20 @@ async def user_input(update, ctx, uid, t):
     if s == "cart":
         u = link(t, "swig.gy", "/gc/")
         if not u:
-            return await m.reply_text("❌ Ye Swiggy group cart link nahi lag raha. Dubara bhejo (https://swig.gy/gc/...)")
+            return await reject_customer_step(ctx.bot, uid, st, "Invalid Swiggy Group Cart link")
         STATE[uid] = {"s": "addr", "cart": u}
         arm_customer_step_timeout(ctx.bot, uid)
         return await m.reply_text("📍 Ab *Swiggy Address link* bhejo\n(https://swiggy.onelink.me/...)", parse_mode="Markdown")
     if s == "addr":
         u = link(t, "onelink", "swiggy")
         if not u:
-            return await m.reply_text("❌ Ye address link nahi lag raha. Dubara bhejo.")
+            return await reject_customer_step(ctx.bot, uid, st, "Invalid Swiggy address link")
         STATE[uid] = {"s": "qty", "cart": st["cart"], "addr": u}
         arm_customer_step_timeout(ctx.bot, uid)
         return await m.reply_text("🔢 Quantity kitni hai? (number bhejo, normal order ke liye 1)")
     if s == "qty":
         if not t.isdigit() or not (1 <= int(t) <= 999):
-            return await m.reply_text("Number bhejo, jaise 1")
+            return await reject_customer_step(ctx.bot, uid, st, "Invalid quantity; expected a number from 1 to 999")
         STATE.pop(uid)
         dup = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')",
                                 uid, st["cart"])
@@ -1808,11 +1828,11 @@ async def user_input(update, ctx, uid, t):
         try:
             x = float(t)
         except ValueError:
-            return await m.reply_text("Amount number me bhejo, jaise 10")
+            return await reject_customer_step(ctx.bot, uid, st, "Invalid offer amount; a numeric amount was required")
         if not o:
             return STATE.pop(uid, None)
         if x < 0 or x >= (o["charge"] or 0):
-            return await m.reply_text(f"Offer 0 se ₹{num(o['charge'])} ke beech hona chahiye.")
+            return await reject_customer_step(ctx.bot, uid, st, f"Offer amount must be between ₹0 and ₹{num(o['charge'])}")
         STATE.pop(uid)
         await db.execute("UPDATE dm_orders SET offer=$2, quote_state='negotiating', neg_count=neg_count+1 WHERE id=$1", o["id"], x)
         await event(o["id"], f"Customer offer ₹{x:g} (charge ₹{o['charge']:g})")
@@ -1824,7 +1844,7 @@ async def user_input(update, ctx, uid, t):
         field = st["f"]
         u = link(t, "swig.gy", "/gc/") if field == "cart_link" else link(t, "onelink", "swiggy")
         if not u:
-            return await m.reply_text("❌ Sahi link bhejo.")
+            return await reject_customer_step(ctx.bot, uid, st, "Invalid replacement link")
         STATE.pop(uid)
         await db.execute(f"UPDATE dm_orders SET {field}=$2 WHERE id=$1", st["oid"], u)
         await event(st["oid"], f"Customer ne {field} update kiya")
@@ -2438,8 +2458,8 @@ async def run_verify(bot, oid, verify_timeout=None):
         await finish_reject(bot, oid, "Payment not received/verified within 5 minutes; auto-rejected")
         await notify_admins(bot, f"⏰ Order #{oid} 5-minute payment deadline ke andar verify nahi hua; order auto-rejected.")
         return
-    await bot.send_message(o["user_id"], "⚠️ Payment abhi verify nahi hua. Thodi der baad Paid dabao ya Support se baat karo.", reply_markup=pay_kb(oid))
-    await notify_admins(bot, f"⚠️ Order #{oid} verify nahi hua: {res.get('text', '')[:200]}")
+    await finish_reject(bot, oid, f"Payment verification returned an unexpected result: {customer_reason(res.get('text') or res.get('error') or 'unknown provider response')}")
+    await notify_admins(bot, f"⚠️ Order #{oid} verification returned an unexpected result; only this order rejected: {res.get('text', '')[:200]}")
 
 
 async def user_cb(q, ctx, p):
