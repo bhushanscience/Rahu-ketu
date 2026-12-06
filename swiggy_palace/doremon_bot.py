@@ -3209,10 +3209,7 @@ async def main():
         if legacy_oid:
             await db.execute("UPDATE dm_orders SET status='rejected',note='Legacy waiting-list workflow disabled; start a fresh Swiggy Palace session',done_at=now() WHERE id=$1 AND status='session'", legacy_oid)
             await event(int(legacy_oid), "Rejected: legacy waiting-list workflow disabled")
-        try:
-            await app.bot.send_message(int(legacy["user_id"]), "❌ Purani waiting-list request close ho gayi hai. Reason: Swiggy Palace workflow update hua hai; nayi request direct start karein.", reply_markup=await menu_keyboard())
-        except Exception:
-            pass
+
     await tg_ai_control.init(db)
     for owner_id in OWNER_IDS:
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
@@ -3285,6 +3282,11 @@ async def main():
     app.add_error_handler(telegram_error_handler)
     async with app:
         await app.start()
+        for legacy in legacy_sessions:
+            try:
+                await app.bot.send_message(int(legacy["user_id"]), "❌ Purani waiting-list request close ho gayi hai. Reason: Swiggy Palace workflow update hua hai; nayi request direct start karein.", reply_markup=await menu_keyboard())
+            except Exception:
+                pass
         try:
             await app.bot.set_webhook(
                 url=webhook_url,
