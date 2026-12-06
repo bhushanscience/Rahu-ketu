@@ -569,6 +569,7 @@ class MstMirrorSession:
     def _safe_text(value):
         text = str(value or "")
         text = re.sub(r"(?i)@mstfoodagent", "support", text)
+        text = re.sub(r"(?i)@swiggybyworld5bot", "support", text)
         text = re.sub(r"(?i)\\bMST(?:\\s+Food)?\\s+Agent(?:\\s+Bot)?\\b", "Food Support", text)
         return text[:3900]
 
@@ -748,16 +749,19 @@ class MstMirrorSession:
             return await self._collect(timeout=10)
 
 
-def _quarantine_mirror_client(client, reason, user_key=None, reset_sent=False):
+def _quarantine_mirror_client(client, reason, user_key=None, reset_sent=False, target_bot=None):
     """Keep an uncertain client out of circulation until recovery verifies provider state."""
     existing = next((item for item in _MIRROR_QUARANTINED if item.get("client") is client), None)
     if existing:
         existing["reset_sent"] = bool(existing.get("reset_sent") or reset_sent)
+        if target_bot:
+            existing["target_bot"] = str(target_bot).strip().lstrip("@")
         return
     _MIRROR_QUARANTINED.append({
         "client": client,
         "reason": str(reason)[:240],
         "user_key": str(user_key) if user_key is not None else None,
+        "target_bot": str(target_bot or MST_BOT).strip().lstrip("@"),
         "attempts": 0,
         # A reset is issued at most once for this quarantine lifecycle.
         "reset_sent": bool(reset_sent),
@@ -811,9 +815,10 @@ async def _recover_one_mirror_client(record):
     if not await client.is_user_authorized():
         raise MstError("Quarantined Telegram session is no longer authorized")
 
-    peer = await client.get_entity(MST_BOT)
+    target_bot = str(record.get("target_bot") or MST_BOT).strip().lstrip("@")
+    peer = await client.get_entity(target_bot)
     if not getattr(peer, "bot", False):
-        raise MstError(f"Configured MST target @{MST_BOT} is not a Telegram bot")
+        raise MstError(f"Configured provider target @{target_bot} is not a Telegram bot")
 
     messages = await client.get_messages(peer, limit=12)
     if _provider_home_visible(messages):
@@ -880,7 +885,7 @@ async def _idle_close(user_key):
         logging.getLogger(__name__).exception("MST mirror idle cleanup failed; session remains quarantined")
 
 
-async def mirror_start(user_key, wait_free=None):
+async def mirror_start(user_key, wait_free=None, target_bot=None):
     await init()
     key = str(user_key)
     if key in _MIRROR_ACTIVE:
@@ -896,7 +901,7 @@ async def mirror_start(user_key, wait_free=None):
             len(_MIRROR_ACTIVE), len(_active), len(_MIRROR_QUARANTINED), wait_seconds,
         )
         raise MstError("MST provider session temporarily unavailable; request must retry") from exc
-    session = MstMirrorSession(client)
+    session = MstMirrorSession(client, target_bot=target_bot)
     _MIRROR_ACTIVE[key] = session
     try:
         updates = await session.start()
@@ -910,7 +915,7 @@ async def mirror_start(user_key, wait_free=None):
                 raise MstError("Provider home menu was not confirmed after partial-session cleanup")
             _pool.put_nowait(client)
         except Exception as cleanup_exc:
-            _quarantine_mirror_client(client, cleanup_exc, user_key=key, reset_sent=True)
+            _quarantine_mirror_client(client, cleanup_exc, user_key=key, reset_sent=True, target_bot=session.target_bot)
             raise MstError(
                 f"MST @{session.target_bot} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
                 f"cleanup also failed: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:240]}. "
@@ -970,7 +975,7 @@ async def mirror_close(user_key):
                     raise MstError("Provider home menu was not confirmed after session cleanup")
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)
-                _quarantine_mirror_client(session.c, exc, user_key=key, reset_sent=True)
+                _quarantine_mirror_client(session.c, exc, user_key=key, reset_sent=True, target_bot=session.target_bot)
                 raise MstError("Provider session cleanup unconfirmed; client quarantined and will be retried by recovery worker") from exc
             _MIRROR_ACTIVE.pop(key, None)
             if _pool is not None:
