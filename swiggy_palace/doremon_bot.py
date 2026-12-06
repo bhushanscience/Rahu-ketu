@@ -46,6 +46,9 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 OWNER_IDS = set(ADMIN_IDS)
 PORT = int(os.environ.get("PORT", "10000"))
+FIREWORLD_BOT = os.environ.get("FIREWORLD_BOT", "swiggybyworld5bot").strip().lstrip("@")
+if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", FIREWORLD_BOT):
+    raise RuntimeError("FIREWORLD_BOT must be a Telegram bot username")
 IST = ZoneInfo("Asia/Kolkata")
 MAX_NEGOTIATIONS = 3
 AUTO_DELIVER_MIN = 60
@@ -111,6 +114,7 @@ ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS rider_reminder_sent_at TIMESTAMPT
 ALTER TABLE dm_orders ADD COLUMN IF NOT EXISTS interaction_type TEXT NOT NULL DEFAULT 'food_order';
 CREATE TABLE IF NOT EXISTS dm_mirror_queue(user_id BIGINT PRIMARY KEY, order_id INT, customer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','active','cancelled','completed','failed')), position BIGINT, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), activated_at TIMESTAMPTZ, last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ);
 ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS provider_retry BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS provider_bot TEXT NOT NULL DEFAULT 'mstfoodagent';
 ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0;
 ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ;
 ALTER TABLE dm_mirror_queue ADD COLUMN IF NOT EXISTS last_error TEXT;
@@ -128,7 +132,8 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🛒 Place Order", "📦 My Orders"],
-    ["🍽️ Order Services", "🛍️ Instamart Order"],
+    ["🍽️ Order Services", "🔥 Fireworld"],
+    ["🛍️ Instamart Order"],
     ["🎁 Offers", "💬 Support"],
     ["⭐ Rate Us", "💝 Tip"],
     ["📞 Contact", "ℹ️ Help"],
@@ -138,7 +143,7 @@ KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_f
 ACTION = {
     "🛒 Place Order": "new", "📦 My Orders": "mine", "🎁 Offers": "offer",
     "💬 Support": "support", "⭐ Rate Us": "rate", "💝 Tip": "tip",
-    "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🛍️ Instamart Order": "instamart",
+    "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🔥 Fireworld": "fireworld", "🛍️ Instamart Order": "instamart",
     "❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
@@ -326,7 +331,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 
-async def mirror_queue_join(uid, name):
+async def mirror_queue_join(uid, name, provider_bot=None):
     """Persist a single active MST mirror lease and FIFO waiting list."""
     async with db.acquire() as conn:
         async with conn.transaction():
@@ -349,8 +354,8 @@ async def mirror_queue_join(uid, name):
                     row = {"status": "cancelled"}
             if row and row["status"] == "waiting":
                 await conn.execute(
-                    "UPDATE dm_mirror_queue SET last_activity_at=now() WHERE user_id=$1 AND status='waiting'",
-                    uid,
+                    "UPDATE dm_mirror_queue SET last_activity_at=now(),provider_bot=$2 WHERE user_id=$1 AND status='waiting'",
+                    uid, (provider_bot or mst.MST_BOT),
                 )
             if not row or row["status"] in ("cancelled", "completed", "failed"):
                 session_oid = await conn.fetchval(
@@ -358,8 +363,8 @@ async def mirror_queue_join(uid, name):
                     uid, (name or "Customer")[:80],
                 )
                 await conn.execute(
-                    "INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status,joined_at,last_activity_at) VALUES($1,$2,$3,'waiting',now(),now()) ON CONFLICT(user_id) DO UPDATE SET order_id=EXCLUDED.order_id,customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),ended_at=NULL,provider_retry=FALSE,retry_count=0,next_retry_at=NULL,last_error=NULL,retry_alerted=FALSE",
-                    uid, session_oid, (name or "Customer")[:80],
+                    "INSERT INTO dm_mirror_queue(user_id,order_id,customer_name,status,joined_at,last_activity_at,provider_bot) VALUES($1,$2,$3,'waiting',now(),now(),$4) ON CONFLICT(user_id) DO UPDATE SET order_id=EXCLUDED.order_id,customer_name=EXCLUDED.customer_name,status='waiting',joined_at=now(),last_activity_at=now(),provider_bot=EXCLUDED.provider_bot,ended_at=NULL,provider_retry=FALSE,retry_count=0,next_retry_at=NULL,last_error=NULL,retry_alerted=FALSE",
+                    uid, session_oid, (name or "Customer")[:80], (provider_bot or mst.MST_BOT),
                 )
                 await conn.execute("INSERT INTO dm_events(order_id,text) VALUES($1,'Order Services session started')", session_oid)
                 await conn.execute("INSERT INTO dm_order_interactions(order_id,user_id,direction,kind,body) VALUES($1,$2,'system','session','Joined Tatkal Waiting List')", session_oid, uid)
@@ -602,11 +607,12 @@ async def instamart_process_media(bot, uid, message, obj):
         if uid in STATE: STATE[uid]["busy"] = False
         await bot.send_message(uid, "⚠️ File Instamart tak nahi pahunchi. Dobara try karein.")
 
-async def mirror_queue_start(bot, uid):
+async def mirror_queue_start(bot, uid, provider_bot=None):
     uid = int(uid)
-    STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}}
+    provider_bot = (provider_bot or mst.MST_BOT).strip().lstrip("@")
+    STATE[uid] = {"s": "mst_mirror", "busy": True, "mirror_map": {}, "provider_bot": provider_bot}
     try:
-        updates = await mst.mirror_start(str(uid))
+        updates = await mst.mirror_start(str(uid), target_bot=provider_bot)
         if uid not in STATE:
             await mst.mirror_close(str(uid))
             return True
@@ -618,7 +624,7 @@ async def mirror_queue_start(bot, uid):
                WHERE user_id=$1 AND status='active'""",
             uid,
         )
-        await bot.send_message(uid, "🍽️ Aapki turn aa gayi. Services menu ready hai.", reply_markup=await menu_keyboard())
+        await bot.send_message(uid, ("🔥 Fireworld menu ready hai." if provider_bot.casefold() == FIREWORLD_BOT.casefold() else "🍽️ Aapki turn aa gayi. Services menu ready hai."), reply_markup=await menu_keyboard())
         await deliver_mst_mirror(bot, uid, updates)
         return True
     except Exception as exc:
@@ -678,7 +684,7 @@ async def mirror_queue_promote(bot):
             if active is not None:
                 return
             nxt = await conn.fetchrow(
-                """SELECT user_id,(next_retry_at IS NULL OR next_retry_at<=now()) AS ready
+                """SELECT user_id,provider_bot,(next_retry_at IS NULL OR next_retry_at<=now()) AS ready
                    FROM dm_mirror_queue WHERE status='waiting'
                    ORDER BY joined_at,user_id FOR UPDATE SKIP LOCKED LIMIT 1"""
             )
@@ -686,7 +692,7 @@ async def mirror_queue_promote(bot):
                 return
             uid = int(nxt["user_id"])
             await conn.execute("UPDATE dm_mirror_queue SET status='active',activated_at=now(),last_activity_at=now() WHERE user_id=$1", uid)
-    activated = await mirror_queue_start(bot, uid)
+    activated = await mirror_queue_start(bot, uid, provider_bot=nxt["provider_bot"])
     await mirror_queue_broadcast(bot)
 
 
@@ -920,11 +926,11 @@ async def menu_action(update, ctx, act):
         STATE.pop(uid, None)
         return await instamart_start(ctx.bot, uid)
     old = STATE.get(uid, {})
-    if old.get("s") == "mst_mirror" and act == "mst_mirror":
+    if old.get("s") == "mst_mirror" and act in ("mst_mirror", "fireworld"):
         return await m.reply_text("🍽️ Aapka Order Services session already active hai.")
-    if old.get("s") == "mst_mirror" and act != "mst_mirror":
+    if old.get("s") == "mst_mirror" and act not in ("mst_mirror", "fireworld"):
         await mirror_queue_finish(ctx.bot, uid, "completed")
-    elif old.get("s") == "mst_waiting" and act != "mst_mirror":
+    elif old.get("s") == "mst_waiting" and act not in ("mst_mirror", "fireworld"):
         await db.execute("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL WHERE user_id=$1 AND status='waiting'", uid)
         await mirror_queue_promote(ctx.bot)
     STATE.pop(uid, None)
@@ -932,10 +938,11 @@ async def menu_action(update, ctx, act):
     if act == "new":
         STATE[uid] = {"s": "cart"}
         return await m.reply_text("🛒 Apna *Swiggy Group Cart link* bhejo\n(https://swig.gy/gc/...)", parse_mode="Markdown")
-    if act == "mst_mirror":
+    if act in ("mst_mirror", "fireworld"):
         if old.get("s") == "mst_mirror" and old.get("busy"):
             return await m.reply_text("⏳ Menu load ho raha hai, ek pal ruk jaiye.")
-        status, position = await mirror_queue_join(uid, m.from_user.full_name)
+        provider_bot = FIREWORLD_BOT if act == "fireworld" else mst.MST_BOT
+        status, position = await mirror_queue_join(uid, m.from_user.full_name, provider_bot=provider_bot)
         if status == "blocked":
             await db.execute("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type,note) VALUES($1,$2,'rejected','service_session','Due to technical glitch')", uid, m.from_user.full_name[:80])
             await notify_admins(ctx.bot, f"⚠️ Order Services blocked for customer {uid}: provider safety lock is active.")
@@ -944,7 +951,7 @@ async def menu_action(update, ctx, act):
                 reply_markup=await menu_keyboard(),
             )
         if status == "active":
-            await mirror_queue_start(ctx.bot, uid)
+            await mirror_queue_start(ctx.bot, uid, provider_bot=provider_bot)
             return
         STATE[uid] = {"s": "mst_waiting"}
         await mirror_queue_broadcast(ctx.bot)
