@@ -256,17 +256,20 @@ class MstSession:
             "upi_intent": upi.group(0) if upi else None,
         }
 
-    async def create_quote(self, group_link, address_link, quantity=1):
-        quantity = int(quantity)
-        if not 1 <= quantity <= 999:
-            raise MstError("Selected quantity must be between 1 and 999")
+    async def open_order_hub(self):
+        """Open the provider Order Hub and stop at its Group Cart prompt."""
         base = await self._base()
         since = _now()
         await self.c.send_message(self.target_bot, "/start")
         m = await self._wait(base, since, button=BTN_ORDER_DIRECT)
         m = await self._click_and_wait(m, BTN_ORDER_DIRECT, button=BTN_OFFER)
         m = await self._click_and_wait(m, BTN_OFFER, button=BTN_START)
-        m = await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
+        return await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
+
+    async def finish_quote(self, group_link, address_link, quantity=1):
+        quantity = int(quantity)
+        if not 1 <= quantity <= 999:
+            raise MstError("Selected quantity must be between 1 and 999")
         await self._send_and_wait(group_link, text_has=["Address Link"], timeout=STEP_TIMEOUT)
         await self.c.send_message(self.target_bot, address_link)
         m = await self._wait_for_quantity_or_sync(quantity, timeout=STEP_TIMEOUT)
@@ -274,15 +277,19 @@ class MstSession:
         self.quote_msg_id = int(m.id)
         self.quote_text = m.message or ""
         amount = re.search(
-            r"(?:Final Payable Amount|Amount)\s*:\s*[₹Rs.\s]*([\d,]+(?:\.\d{1,2})?)",
+            r"(?:Final Payable Amount|Amount)\\s*:\\s*[₹Rs.\\s]*([\\d,]+(?:\\.\\d{1,2})?)",
             self.quote_text, re.IGNORECASE,
         )
-        order_id = re.search(r"Order ID:\s*(\d+)", self.quote_text, re.IGNORECASE)
+        order_id = re.search(r"Order ID:\\s*(\\d+)", self.quote_text, re.IGNORECASE)
         return {
             "amount": amount.group(1) if amount else None,
             "bill_text": self.quote_text,
             "order_id": order_id.group(1) if order_id else None,
         }
+
+    async def create_quote(self, group_link, address_link, quantity=1):
+        await self.open_order_hub()
+        return await self.finish_quote(group_link, address_link, quantity)
 
     async def generate_qr(self):
         if self.qr_msg_id:
@@ -451,6 +458,40 @@ async def quote_order(order_key, group_link, address_link, quantity=1, wait_free
         HOLD_MAX, lambda: asyncio.ensure_future(cancel_order(order_key))
     )
     return info
+
+
+async def open_order_hub(order_key, target_bot=None):
+    """Reserve one authorized account and open Order Hub immediately, without a wait queue."""
+    await init()
+    if order_key in _active:
+        raise MstError("Is order ka provider session pehle se chal raha hai")
+    try:
+        client = _pool.get_nowait()
+    except asyncio.QueueEmpty as exc:
+        raise MstError("Koi authorized account abhi available nahi hai; is order ko abhi process nahi kiya ja sakta.") from exc
+    session = MstSession(client, target_bot=target_bot)
+    try:
+        await session.open_order_hub()
+    except Exception:
+        if await session.cancel():
+            _pool.put_nowait(client)
+        raise
+    _active[order_key] = session
+    session.timer = asyncio.get_event_loop().call_later(
+        HOLD_MAX, lambda: asyncio.ensure_future(cancel_order(order_key))
+    )
+    return True
+
+
+async def complete_quote(order_key, group_link, address_link, quantity=1):
+    session = _active.get(order_key)
+    if not session:
+        raise MstError("Is order ka active Order Hub session nahi mila")
+    return await session.finish_quote(group_link, address_link, quantity)
+
+
+def has_active_order(order_key):
+    return order_key in _active
 
 
 async def generate_qr(order_key):
