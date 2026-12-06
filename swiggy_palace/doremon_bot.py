@@ -226,8 +226,11 @@ def arm_customer_step_timeout(bot, uid):
 def customer_reason(value):
     reason = str(value or "Unknown error")
     reason = re.sub(r"(?i)@?(?:mstfoodagent|swiggybyworld5bot)", "Order Hub", reason)
-    reason = re.sub(r"(?i)\\bMST(?:\\s+Food)?\\s+Agent(?:\\s+Bot)?\\b", "Order Hub", reason)
-    reason = re.sub(r"(?i)(?:BOT_TOKEN|API_HASH|SESSION_STRING)\\s*[:=]\\s*\\S+", "[hidden configuration]", reason)
+    reason = re.sub(r"(?i)\bMST(?:\s+Food)?\s+Agent(?:\s+Bot)?\b", "Order Hub", reason)
+    reason = re.sub(r"(?i)(?:BOT_TOKEN|API_HASH|SESSION_STRING)\s*[:=]\s*\S+", "[hidden configuration]", reason)
+    for internal_bot in (FIREWORLD_BOT, mst.MST_BOT):
+        if internal_bot:
+            reason = re.sub(re.escape(str(internal_bot)), "Order Hub", reason, flags=re.IGNORECASE)
     return reason[:500]
 
 
