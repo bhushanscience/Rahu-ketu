@@ -819,9 +819,8 @@ async def _wait_for_provider_home(client, peer=None, timeout=20):
 
 
 def mirror_is_quarantined(user_key):
-    """Return whether this specific customer's mirror lease is quarantined."""
-    key = str(user_key)
-    return any(str(item.get("user_key")) == key for item in _MIRROR_QUARANTINED)
+    """Customers are never isolated; only uncertain provider clients are held for safe reset."""
+    return False
 
 
 def mirror_pool_available():
