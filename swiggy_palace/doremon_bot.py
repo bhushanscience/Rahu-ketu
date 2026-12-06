@@ -893,9 +893,6 @@ async def mirror_process_customer_action(bot, uid, text, choice):
         if st and st.get("mirror_order_id"):
             await mirror_direct_fail(bot, uid, exc)
         else:
-            if st and st.get("mirror_order_id"):
-            await mirror_direct_fail(bot, uid, exc)
-        else:
             await mirror_retry_after_action_error(bot, uid, exc)
 
 
@@ -924,7 +921,10 @@ async def mirror_process_media(bot, uid, message, obj, kind):
         if st:
             st["busy"] = False
         log.exception("Customer service media relay failed; media will not be replayed automatically")
-        await mirror_retry_after_action_error(bot, uid, exc)
+        if st and st.get("mirror_order_id"):
+            await mirror_direct_fail(bot, uid, exc)
+        else:
+            await mirror_retry_after_action_error(bot, uid, exc)
 
 
 async def mirror_queue_watchdog(bot):
