@@ -113,7 +113,7 @@ def _urls(msg):
 class MstSession:
     def __init__(self, client, target_bot=None):
         self.c = client
-        self.target_bot = (target_bot or self.target_bot).strip().lstrip('@')
+        self.target_bot = (target_bot or MST_BOT).strip().lstrip('@')
         self.qr_msg_id = None
         self.quote_msg_id = None
         self.quote_text = ""
@@ -269,7 +269,7 @@ class MstSession:
         m = await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
         await self._send_and_wait(group_link, text_has=["Address Link"], timeout=STEP_TIMEOUT)
         await self.c.send_message(self.target_bot, address_link)
-        m = await self._wait_for_quantity_or_sync(quantity, timeout=40)
+        m = await self._wait_for_quantity_or_sync(quantity, timeout=STEP_TIMEOUT)
         m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=STEP_TIMEOUT)
         self.quote_msg_id = int(m.id)
         self.quote_text = m.message or ""
@@ -293,7 +293,7 @@ class MstSession:
         if not quote_message or not _find_button(quote_message, BTN_GEN_QR):
             raise MstError("MST quotation expired or Generate QR option unavailable")
         m = await self._click_and_wait(
-            quote_message, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=60
+            quote_message, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=STEP_TIMEOUT
         )
         info = self._qr_info(m, self.quote_text)
         if not info["amount"]:
@@ -363,7 +363,7 @@ class MstSession:
             return True
         except Exception as exc:
             active_key = next((k for k, v in _active.items() if v is self), None)
-            _quarantine_mirror_client(self.c, exc, user_key=active_key, reset_sent=True)
+            _quarantine_mirror_client(self.c, exc, user_key=active_key, reset_sent=True, target_bot=self.target_bot)
             return False
 
 
