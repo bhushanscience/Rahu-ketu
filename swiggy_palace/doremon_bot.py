@@ -336,6 +336,10 @@ async def mirror_queue_join(uid, name):
     async with db.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(773501)")
+            await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", uid)
+            food_order = await conn.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND interaction_type='food_order' AND status IN ('new','processing','awaiting_payment','active') ORDER BY id DESC LIMIT 1", uid)
+            if food_order:
+                return "existing_order", int(food_order["id"])
             row = await conn.fetchrow("SELECT status,last_activity_at FROM dm_mirror_queue WHERE user_id=$1", uid)
             # No global provider lock: an unhealthy MST client is quarantined individually.
             # Other healthy pooled clients must remain available to customer requests.
@@ -947,6 +951,8 @@ async def menu_action(update, ctx, act):
         if old.get("s") == "mst_mirror" and old.get("busy"):
             return await m.reply_text("⏳ Menu load ho raha hai, ek pal ruk jaiye.")
         status, position = await mirror_queue_join(uid, m.from_user.full_name)
+        if status == "existing_order":
+            return await m.reply_text(f"⚠️ Aapka Order #{position} pehle se process mein hai. Pehle uska status My Orders mein check karein.")
         if status == "blocked":
             await db.execute("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type,note) VALUES($1,$2,'rejected','service_session','Due to technical glitch')", uid, m.from_user.full_name[:80])
             await notify_admins(ctx.bot, f"⚠️ Order Services blocked for customer {uid}: provider safety lock is active.")
@@ -1618,12 +1624,19 @@ async def user_input(update, ctx, uid, t):
         if not t.isdigit() or not (1 <= int(t) <= 999):
             return await m.reply_text("Number bhejo, jaise 1")
         STATE.pop(uid)
-        dup = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')",
-                                uid, st["cart"])
-        if dup:
-            return await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
-        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",
-                              uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username)
+        async with db.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", uid)
+                dup = await conn.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND interaction_type='food_order' AND status IN ('new','processing','awaiting_payment','active') ORDER BY id DESC LIMIT 1", uid)
+                service = await conn.fetchrow("SELECT order_id FROM dm_mirror_queue WHERE user_id=$1 AND status IN ('waiting','active')", uid)
+                if dup or service:
+                    existing_id = int(dup or service["order_id"])
+                    o = None
+                else:
+                    o = await conn.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",
+                                            uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username)
+        if not o:
+            return await m.reply_text(f"⚠️ Aapka Order #{existing_id} pehle se active hai. Naya order uske complete hone ke baad place karein.")
         await event(o["id"], "Order bana")
         receive_mode = (await setting("order_receive_mode", "manual") or "manual").lower()
         if receive_mode == "auto" and o["quote_state"] not in ("quoted", "negotiating"):
