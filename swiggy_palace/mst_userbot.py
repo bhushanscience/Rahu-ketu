@@ -781,7 +781,8 @@ def _quarantine_mirror_client(client, reason, user_key=None, reset_sent=False, t
     _MIRROR_QUARANTINED.append({
         "client": client,
         "reason": str(reason)[:240],
-        "user_key": str(user_key) if user_key is not None else None,
+        # Customer identities are never quarantined; only uncertain provider clients are held.
+        "user_key": None,
         "target_bot": str(target_bot or MST_BOT).strip().lstrip("@"),
         "attempts": 0,
         # A reset is issued at most once for this quarantine lifecycle.
