@@ -553,7 +553,7 @@ _MIRROR_ACTIVE = {}
 _MIRROR_QUARANTINED = []
 _MIRROR_CLOSING = set()
 # Bot-side DB watchdog enforces the 45-second policy; this is a later safety fallback.
-_MIRROR_IDLE_SECONDS = 60
+_MIRROR_IDLE_SECONDS = 45
 
 
 class MstMirrorSession:
@@ -698,7 +698,7 @@ class MstMirrorSession:
         for attempt in range(1, retries + 1):
             try:
                 await self.c.send_message(self.peer, "/start")
-                updates = await self._collect(timeout=15)
+                updates = await self._collect(timeout=STEP_TIMEOUT)
                 if updates:
                     return updates
                 last_error = MstError(
@@ -746,7 +746,7 @@ class MstMirrorSession:
             if getattr(button, "url", None):
                 raise MstError("Ye external link option hai; link button se open karein")
             await msg.click(i=int(row), j=int(col))
-            return await self._collect(timeout=10)
+            return await self._collect(timeout=STEP_TIMEOUT)
 
 
 def _quarantine_mirror_client(client, reason, user_key=None, reset_sent=False, target_bot=None):
