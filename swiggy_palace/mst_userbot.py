@@ -311,7 +311,7 @@ class MstSession:
         target = next((m for m in msgs if not m.out and _find_button(m, BTN_NEW_QR)), None)
         if not target:
             raise MstError("Generate New QR button nahi mila")
-        m = await self._click_and_wait(target, BTN_NEW_QR, button=BTN_VERIFY, photo=True, timeout=60)
+        m = await self._click_and_wait(target, BTN_NEW_QR, button=BTN_VERIFY, photo=True, timeout=STEP_TIMEOUT)
         info = self._qr_info(m, "")
         info["qr_bytes"] = await m.download_media(bytes)
         return info
@@ -443,8 +443,8 @@ async def quote_order(order_key, group_link, address_link, quantity=1, wait_free
     try:
         info = await session.create_quote(group_link, address_link, quantity)
     except Exception:
-        await session.cancel()
-        _pool.put_nowait(client)
+        if await session.cancel():
+            _pool.put_nowait(client)
         raise
     _active[order_key] = session
     session.timer = asyncio.get_event_loop().call_later(
@@ -473,8 +473,8 @@ async def start_order(order_key, group_link, address_link, quantity=1, wait_free
     try:
         info = await s.create(group_link, address_link, quantity)
     except Exception:
-        await s.cancel()
-        _pool.put_nowait(client)
+        if await s.cancel():
+            _pool.put_nowait(client)
         raise
     _active[order_key] = s
     s.timer = asyncio.get_event_loop().call_later(
@@ -612,7 +612,7 @@ class MstMirrorSession:
             lambda: asyncio.create_task(_idle_close(key))
         )
 
-    async def _collect(self, timeout=10):
+    async def _collect(self, timeout=STEP_TIMEOUT):
         end = time.monotonic() + max(2, timeout)
         quiet_until = None
         updates = []
@@ -723,7 +723,7 @@ class MstMirrorSession:
             raise MstError("Message 1–3500 characters ka hona chahiye")
         async with self.lock:
             await self.c.send_message(self.peer or self.target_bot, value)
-            return await self._collect(timeout=10)
+            return await self._collect(timeout=STEP_TIMEOUT)
 
     async def send_media(self, data, caption="", filename="upload.jpg"):
         if not data:
@@ -732,7 +732,7 @@ class MstMirrorSession:
             stream = io.BytesIO(data)
             stream.name = filename[:100]
             await self.c.send_file(self.peer or self.target_bot, stream, caption=str(caption or "")[:900])
-            return await self._collect(timeout=12)
+            return await self._collect(timeout=STEP_TIMEOUT)
 
     async def click(self, message_id, row, col):
         async with self.lock:
@@ -919,7 +919,7 @@ async def mirror_start(user_key, wait_free=None, target_bot=None):
             raise MstError(
                 f"MST @{session.target_bot} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
                 f"cleanup also failed: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:240]}. "
-                "Client quarantined for safety."
+                "Provider account reset could not be confirmed; this order cannot continue."
             ) from cleanup_exc
         raise start_exc
 
