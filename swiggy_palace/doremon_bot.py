@@ -148,7 +148,7 @@ ACTION = {
     "❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
 }
 STATUS = {
-    "new": "🟡 Pending", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
+    "new": "🟡 Pending", "pending": "🕓 Waiting for current order", "processing": "⏳ Processing", "awaiting_payment": "💳 Payment",
     "active": "🟢 Active", "completed": "✅ Completed", "rejected": "❌ Rejected", "cancelled": "⚪ Cancelled",
 }
 
@@ -687,42 +687,74 @@ async def mirror_direct_fail(bot, uid, exc):
 
 
 async def fireworld_direct_start(bot, uid, name):
-    """Open Order Hub first, then collect address, cart and quantity without a queue."""
+    """Resume a saved pending Direct order, or create one without rejecting other orders."""
+    uid = int(uid)
     active = await db.fetchrow(
         "SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active','session') ORDER BY id DESC LIMIT 1",
-        int(uid),
+        uid,
     )
     if active:
-        reason = f"Another active order #{active['id']} already exists"
-        rejected = await db.fetchval(
-            "INSERT INTO dm_orders(user_id,customer_name,provider_bot,status,interaction_type,note,done_at) VALUES($1,$2,$3,'rejected','food_order',$4,now()) RETURNING id",
-            int(uid), (name or "Customer")[:80], FIREWORLD_BOT, reason,
+        pending = await db.fetchrow(
+            "SELECT id FROM dm_orders WHERE user_id=$1 AND provider_bot=$2 AND interaction_type='food_order' AND status='pending' ORDER BY id LIMIT 1",
+            uid, FIREWORLD_BOT,
         )
-        await event(int(rejected), "Rejected: " + reason)
-        return await bot.send_message(uid, f"❌ Order #{rejected} reject ho gaya. Reason: {reason}.", reply_markup=await menu_keyboard())
-    oid = await db.fetchval(
-        "INSERT INTO dm_orders(user_id,customer_name,provider_bot,status,interaction_type) VALUES($1,$2,$3,'processing','food_order') RETURNING id",
-        int(uid), (name or "Customer")[:80], FIREWORLD_BOT,
+        if pending:
+            return await bot.send_message(
+                uid,
+                f"⏳ Aapka Swiggy Palace order #{pending['id']} pending hai. "
+                f"Current order #{active['id']} complete/cancel hone ke baad Direct button dobara tap karein.",
+                reply_markup=await menu_keyboard(),
+            )
+        oid = await db.fetchval(
+            "INSERT INTO dm_orders(user_id,customer_name,provider_bot,status,interaction_type,note) VALUES($1,$2,$3,'pending','food_order',$4) RETURNING id",
+            uid, (name or "Customer")[:80], FIREWORLD_BOT, f"Waiting for customer order #{active['id']} to finish",
+        )
+        await event(int(oid), f"Saved as pending; customer order #{active['id']} is still active")
+        await notify_admins(bot, f"⏳ SWIGGY PALACE DIRECT ORDER PENDING\\nOrder #{oid} waits for customer order #{active['id']} to finish.")
+        return await bot.send_message(
+            uid,
+            f"⏳ Swiggy Palace order #{oid} pending mein save ho gaya. "
+            f"Current order #{active['id']} complete/cancel hone ke baad Direct button dobara tap karein.",
+            reply_markup=await menu_keyboard(),
+        )
+
+    pending = await db.fetchrow(
+        "SELECT id FROM dm_orders WHERE user_id=$1 AND provider_bot=$2 AND interaction_type='food_order' AND status='pending' ORDER BY id LIMIT 1",
+        uid, FIREWORLD_BOT,
     )
-    await event(int(oid), "Swiggy Palace Direct order created; opening Order Hub")
-    STATE[int(uid)] = {"s":"fw_hub","oid":int(oid),"provider_bot":FIREWORLD_BOT}
-    await notify_admins(bot, "⚡ SWIGGY PALACE DIRECT ORDER STARTED\\n" + card(await order(int(oid))), admin_kb(await order(int(oid))))
+    if pending:
+        oid = int(pending["id"])
+        await db.execute(
+            "UPDATE dm_orders SET status='processing',note=NULL,done_at=NULL WHERE id=$1 AND status='pending'",
+            oid,
+        )
+        await event(oid, "Pending Direct order resumed; opening Order Hub")
+    else:
+        oid = await db.fetchval(
+            "INSERT INTO dm_orders(user_id,customer_name,provider_bot,status,interaction_type) VALUES($1,$2,$3,'processing','food_order') RETURNING id",
+            uid, (name or "Customer")[:80], FIREWORLD_BOT,
+        )
+        await event(int(oid), "Swiggy Palace Direct order created; opening Order Hub")
+
+    STATE[uid] = {"s":"fw_hub","oid":int(oid),"provider_bot":FIREWORLD_BOT}
+    current_order = await order(int(oid))
+    await notify_admins(bot, "⚡ SWIGGY PALACE DIRECT ORDER STARTED\\n" + card(current_order), admin_kb(current_order))
     try:
         await mst.open_order_hub(str(oid), target_bot=FIREWORLD_BOT)
-        current = STATE.get(int(uid))
+        current = STATE.get(uid)
         if not current or current.get("oid") != int(oid):
             await mst.cancel_order(str(oid))
             return
         current_order = await order(int(oid))
         if not current_order or current_order["status"] != "processing":
-            STATE.pop(int(uid), None)
+            STATE.pop(uid, None)
             await mst.cancel_order(str(oid))
             return
         current["s"] = "fw_addr"
         arm_customer_step_timeout(bot, uid)
-        await bot.send_message(uid, "🧭 *Order Hub ready hai.*\n\nPehle apna Swiggy delivery address link bhejein.", parse_mode="Markdown")
+        await bot.send_message(uid, "🧭 *Order Hub ready hai.*\\n\\nPehle apna Swiggy delivery address link bhejein.", parse_mode="Markdown")
     except Exception as exc:
-        STATE.pop(int(uid), None)
+        STATE.pop(uid, None)
         await finish_reject(bot, int(oid), f"Order Hub error: {type(exc).__name__}: {str(exc)[:350]}")
         await notify_admins(bot, f"Order #{oid}: Order Hub open failed: {customer_reason(exc)}")
 
@@ -1809,11 +1841,8 @@ async def user_input(update, ctx, uid, t):
             await finish_reject(ctx.bot, oid, f"Duplicate cart request; existing order #{dup['id']} is active")
             STATE.pop(uid, None)
             return
-        active = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND id<>$2 AND status IN ('new','processing','awaiting_payment','active','session') ORDER BY id DESC LIMIT 1", uid, oid)
-        if active:
-            await finish_reject(ctx.bot, oid, f"Another active order #{active['id']} already exists")
-            STATE.pop(uid, None)
-            return
+        # Another order by this customer must not reject this order.
+        # Duplicate-cart protection above remains in place.
         o = await db.fetchrow("UPDATE dm_orders SET cart_link=$2,addr_link=$3,qty=$4 WHERE id=$1 AND status='processing' RETURNING *", oid, st["cart"], st["addr"], int(t))
         STATE.pop(uid, None)
         if not o:
