@@ -253,7 +253,7 @@ def admin_kb(o):
     rows = []
     if o["status"] == "new":
         rows += [[b("✅ Accept", "acc"), b("❌ Reject", "rej")], [b("💰 Set Charge", "chg")]]
-    elif o["status"] in ("awaiting_payment", "active"):
+    elif o["status"] in ("processing", "awaiting_payment", "active"):
         rows.append([b("❌ Reject", "rej")])
     rows += [
         [b("📝 Note", "note"), b("💬 Message user", "msg")],
@@ -594,7 +594,7 @@ async def _requeue_mirror_request(bot, uid, reason):
 
 async def mirror_direct_start(bot, uid, name, provider_bot):
     """Start a provider mirror directly; do not create a customer waiting-list entry."""
-    existing = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND interaction_type='service_session' AND status IN ('session','processing') ORDER BY id DESC LIMIT 1", int(uid))
+    existing = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active','session') ORDER BY id DESC LIMIT 1", int(uid))
     if existing:
         return await bot.send_message(uid, f"⏳ Aapki Swiggy Palace session #{existing} already active hai. Pehle Cancel karein.")
     oid = await db.fetchval("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type,provider_bot) VALUES($1,$2,'processing','service_session',$3) RETURNING id", int(uid), (name or "Customer")[:80], str(provider_bot).strip().lstrip("@"))
@@ -2303,7 +2303,7 @@ async def run_accept(bot, oid):
             "UPDATE dm_mst_tasks SET status='failed',last_error=$2,updated_at=now() WHERE order_id=$1",
             oid, str(e)[:1000]
         )
-        await db.execute("UPDATE dm_orders SET status='rejected',payment_stage='none',note='Due to technical glitch',done_at=now() WHERE id=$1 AND status='processing'", oid)
+        await db.execute("UPDATE dm_orders SET status='rejected',payment_stage='none',note=$2,done_at=now() WHERE id=$1 AND status='processing'", oid, str(e)[:1000])
         await event(oid, "Rejected: " + str(e)[:500])
         try:
             await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: {str(e)[:500]}", reply_markup=await menu_keyboard())
@@ -2414,6 +2414,10 @@ async def run_verify(bot, oid, verify_timeout=None):
         return await notify_admins(bot, f"⚠️ Order #{oid} verify error; only this order rejected: {e}")
     VERIFYING.discard(oid)
     if res.get("ok"):
+        deadline = o.get("payment_deadline_at")
+        if deadline and datetime.now(deadline.tzinfo) > deadline:
+            await finish_reject(bot, oid, "Payment verification completed after the 5-minute QR deadline")
+            return
         await db.execute("UPDATE dm_mst_tasks SET status='completed', updated_at=now() WHERE order_id=$1", oid)
         await db.execute("UPDATE dm_orders SET status='active', track=$2, activated_at=now() WHERE id=$1", oid, res.get("tracking_link"))
         await event(oid, "Payment verified, tracking mila")
@@ -3199,7 +3203,16 @@ async def main():
     global db
     db = await asyncpg.create_pool(DATABASE_URL.split("?")[0], ssl="require", min_size=1, max_size=5, statement_cache_size=0)
     await db.execute(SCHEMA)
-    await db.execute("UPDATE dm_mirror_queue SET status='waiting',activated_at=NULL,provider_retry=TRUE,next_retry_at=now(),last_activity_at=now(),last_error='Service restarted; provider session will be revalidated' WHERE status='active'")
+    legacy_sessions = await db.fetch("UPDATE dm_mirror_queue SET status='cancelled',ended_at=now(),provider_retry=FALSE,next_retry_at=NULL,last_error='Legacy FIFO disabled' WHERE status IN ('active','waiting') RETURNING user_id,order_id")
+    for legacy in legacy_sessions:
+        legacy_oid = legacy["order_id"]
+        if legacy_oid:
+            await db.execute("UPDATE dm_orders SET status='rejected',note='Legacy waiting-list workflow disabled; start a fresh Swiggy Palace session',done_at=now() WHERE id=$1 AND status='session'", legacy_oid)
+            await event(int(legacy_oid), "Rejected: legacy waiting-list workflow disabled")
+        try:
+            await app.bot.send_message(int(legacy["user_id"]), "❌ Purani waiting-list request close ho gayi hai. Reason: Swiggy Palace workflow update hua hai; nayi request direct start karein.", reply_markup=await menu_keyboard())
+        except Exception:
+            pass
     await tg_ai_control.init(db)
     for owner_id in OWNER_IDS:
         await db.execute("INSERT INTO dm_admins(user_id,added_by) VALUES($1,$1) ON CONFLICT(user_id) DO NOTHING", owner_id)
