@@ -2443,7 +2443,10 @@ async def user_cb(q, ctx, p):
             await db.execute("UPDATE dm_orders SET payment_stage='quoted' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'", oid)
             log.exception("Pay Now QR generation/delivery failed for order %s", oid)
             await notify_admins(bot, f"⚠️ Order #{oid}: Pay Now QR delivery failed ({type(exc).__name__}).")
-            return await q.message.reply_text("❌ QR abhi send nahi ho paya. Reason: Due to technical glitch. Aap dobara Pay Now try kar sakte hain.")
+            return await q.message.reply_text(
+                "❌ QR abhi generate nahi ho paya. Agar wallet balance kam hai to Add Money karein; approval ke baad dobara try karein.",
+                reply_markup=Mk([[Btn("➕ Add Money", callback_data="u:topup")], [Btn("🔄 Retry QR", callback_data=f"u:paynow:{oid}")]]),
+            )
         # Start the five-minute deadline only after send_photo has confirmed delivery.
         await db.execute(
             "UPDATE dm_orders SET payment_stage='qr_sent',payment_qr_requested_at=now(),payment_deadline_at=now()+interval '5 minutes' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'",
@@ -2501,7 +2504,10 @@ async def user_cb(q, ctx, p):
             await db.execute("UPDATE dm_orders SET payment_stage='qr_sent' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'", oid)
             log.exception("New QR generation/delivery failed for order %s",oid)
             await notify_admins(bot,f"⚠️ Order #{oid}: New QR generate nahi hua ({type(e).__name__}).")
-            return await q.message.reply_text("⚠️ Naya QR abhi generate nahi ho paya. Please Retry karein ya Support se contact karein.")
+            return await q.message.reply_text(
+                "⚠️ Naya QR abhi generate nahi ho paya. Wallet balance kam ho to Add Money karein, phir retry karein.",
+                reply_markup=Mk([[Btn("➕ Add Money", callback_data="u:topup")], [Btn("🔄 Retry QR", callback_data=f"u:newqr:{oid}")]]),
+            )
         await db.execute("UPDATE dm_orders SET payment_stage='qr_sent',payment_qr_requested_at=now(),payment_deadline_at=now()+interval '5 minutes' WHERE id=$1 AND status='awaiting_payment' AND payment_stage='qr_sending'", oid)
         spawn(qr_expiry_watch(bot, oid))
 
