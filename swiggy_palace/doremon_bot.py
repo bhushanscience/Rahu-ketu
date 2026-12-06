@@ -683,6 +683,42 @@ async def mirror_direct_fail(bot, uid, exc):
     await notify_admins(bot, f"Swiggy Palace Mirror request {oid or uid} rejected: {reason}")
 
 
+async def fireworld_direct_start(bot, uid, name):
+    """Open Order Hub first, then collect address, cart and quantity without a queue."""
+    active = await db.fetchrow(
+        "SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active','session') ORDER BY id DESC LIMIT 1",
+        int(uid),
+    )
+    if active:
+        reason = f"Another active order #{active['id']} already exists"
+        rejected = await db.fetchval(
+            "INSERT INTO dm_orders(user_id,customer_name,provider_bot,status,interaction_type,note,done_at) VALUES($1,$2,$3,'rejected','food_order',$4,now()) RETURNING id",
+            int(uid), (name or "Customer")[:80], FIREWORLD_BOT, reason,
+        )
+        await event(int(rejected), "Rejected: " + reason)
+        return await bot.send_message(uid, f"❌ Order #{rejected} reject ho gaya. Reason: {reason}.", reply_markup=await menu_keyboard())
+    oid = await db.fetchval(
+        "INSERT INTO dm_orders(user_id,customer_name,provider_bot,status,interaction_type) VALUES($1,$2,$3,'processing','food_order') RETURNING id",
+        int(uid), (name or "Customer")[:80], FIREWORLD_BOT,
+    )
+    await event(int(oid), "Swiggy Palace Direct order created; opening Order Hub")
+    STATE[int(uid)] = {"s":"fw_hub","oid":int(oid),"provider_bot":FIREWORLD_BOT}
+    await notify_admins(bot, "⚡ SWIGGY PALACE DIRECT ORDER STARTED\\n" + card(await order(int(oid))), admin_kb(await order(int(oid))))
+    try:
+        await mst.open_order_hub(str(oid), target_bot=FIREWORLD_BOT)
+        current = STATE.get(int(uid))
+        if not current or current.get("oid") != int(oid):
+            await mst.cancel_order(str(oid))
+            return
+        current["s"] = "fw_addr"
+        arm_customer_step_timeout(bot, uid)
+        await bot.send_message(uid, "🧭 *Order Hub ready hai.*\n\nPehle apna Swiggy delivery address link bhejein.", parse_mode="Markdown")
+    except Exception as exc:
+        STATE.pop(int(uid), None)
+        await finish_reject(bot, int(oid), f"Order Hub error: {type(exc).__name__}: {str(exc)[:350]}")
+        await notify_admins(bot, f"Order #{oid}: Order Hub open failed: {customer_reason(exc)}")
+
+
 async def instamart_start(bot, uid):
     STATE[uid] = {"s": "instamart_mirror", "busy": True, "mirror_map": {}}
     try:
@@ -1103,9 +1139,7 @@ async def menu_action(update, ctx, act):
         provider_bot = FIREWORLD_BOT if act in ("fireworld", "fireworld_mirror") else mst.MST_BOT
         return await mirror_direct_start(ctx.bot, uid, m.from_user.full_name, provider_bot)
     if act == "fireworld_direct":
-        STATE[uid] = {"s":"fw_addr","provider_bot":FIREWORLD_BOT}
-        arm_customer_step_timeout(ctx.bot, uid)
-        return await m.reply_text("🧭 *Swiggy Palace Order Hub*\n\nPehle apna Swiggy delivery address link bhejein.", parse_mode="Markdown")
+        return await fireworld_direct_start(ctx.bot, uid, m.from_user.full_name)
     if act == "mine":
         rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND interaction_type=$2 AND status=ANY($3) ORDER BY id DESC LIMIT 15", uid, "food_order", ["new","processing","awaiting_payment","active","completed","rejected","cancelled"])
         if not rows:
@@ -1731,6 +1765,8 @@ async def user_input(update, ctx, uid, t):
         await m.reply_text("⚡ Request mil gayi. Provider se response aa raha hai; update isi chat mein turant bhej diya jayega.")
         spawn(mirror_process_customer_action(ctx.bot, uid, t, choice))
         return
+    if s == "fw_hub":
+        return await m.reply_text("⏳ Order Hub open ho raha hai. Ready hote hi address link maanga jayega.")
     if s in ("fw_addr", "fw_cart", "fw_qty"):
         if s == "fw_addr":
             u = link(t, "onelink", "swiggy")
@@ -1755,19 +1791,25 @@ async def user_input(update, ctx, uid, t):
             rejected = await db.fetchval("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot,status,note,done_at) VALUES($1,$2,$3,$4,$5,$6,$7,'rejected',$8,now()) RETURNING id", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"], reason)
             await event(int(rejected), "Rejected: " + reason)
             return await m.reply_text(f"❌ Order #{rejected} reject hua. Reason: {reason}.", reply_markup=await menu_keyboard())
-        active = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active') ORDER BY id DESC LIMIT 1", uid)
-        if active:
+        oid = int(st["oid"])
+        dup = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND id<>$2 AND cart_link=$3 AND status IN ('new','processing','awaiting_payment','active')", uid, oid, st["cart"])
+        if dup:
+            await finish_reject(ctx.bot, oid, f"Duplicate cart request; existing order #{dup['id']} is active")
             STATE.pop(uid, None)
-            reason = f"Another active order #{active['id']} already exists"
-            rejected = await db.fetchval("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot,status,note,done_at) VALUES($1,$2,$3,$4,$5,$6,$7,'rejected',$8,now()) RETURNING id", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"], reason)
-            await event(int(rejected), "Rejected: " + reason)
-            return await m.reply_text(f"❌ Order #{rejected} reject hua. Reason: {reason}.", reply_markup=await menu_keyboard())
-        o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot,status) VALUES($1,$2,$3,$4,$5,$6,$7,'processing') RETURNING *", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"])
+            return
+        active = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND id<>$2 AND status IN ('new','processing','awaiting_payment','active','session') ORDER BY id DESC LIMIT 1", uid, oid)
+        if active:
+            await finish_reject(ctx.bot, oid, f"Another active order #{active['id']} already exists")
+            STATE.pop(uid, None)
+            return
+        o = await db.fetchrow("UPDATE dm_orders SET cart_link=$2,addr_link=$3,qty=$4 WHERE id=$1 AND status='processing' RETURNING *", oid, st["cart"], st["addr"], int(t))
         STATE.pop(uid, None)
-        await event(o["id"], "Swiggy Palace Direct order created; Order Hub checkout started")
+        if not o:
+            return await m.reply_text("❌ Order reject ho gaya. Reason: active Order Hub session nahi mila.", reply_markup=await menu_keyboard())
+        await event(oid, "Address, cart and quantity captured; checkout started")
         await notify_admins(ctx.bot, "⚡ SWIGGY PALACE DIRECT ORDER\\n" + card(o), admin_kb(o))
-        spawn(run_accept(ctx.bot, int(o["id"])))
-        return await m.reply_text(f"✅ Swiggy Palace order #{o['id']} receive ho gaya. Order Hub checkout start ho raha hai; final amount yahin milega.", reply_markup=await menu_keyboard())
+        spawn(run_accept(ctx.bot, oid))
+        return await m.reply_text(f"✅ Swiggy Palace order #{oid} receive ho gaya. Checkout aur final amount generate ho raha hai.", reply_markup=await menu_keyboard())
     if s == "cart":
         u = link(t, "swig.gy", "/gc/")
         if not u:
