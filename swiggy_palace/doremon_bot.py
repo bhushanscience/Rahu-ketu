@@ -1750,14 +1750,20 @@ async def user_input(update, ctx, uid, t):
             return await m.reply_text("🔢 Quantity bhejein (1–999).")
         if not t.isdigit() or not (1 <= int(t) <= 999):
             return await m.reply_text("❌ Quantity 1 se 999 ke beech number honi chahiye.")
-        active = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active') ORDER BY id DESC LIMIT 1", uid)
-        if active:
-            STATE.pop(uid, None)
-            return await m.reply_text(f"❌ Naya order reject hua. Reason: Order #{active['id']} pehle se active hai.", reply_markup=await menu_keyboard())
         dup = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')", uid, st["cart"])
         if dup:
             STATE.pop(uid, None)
-            return await m.reply_text(f"❌ Duplicate order reject hua. Reason: Cart order #{dup['id']} pehle se exist karta hai.", reply_markup=await menu_keyboard())
+            reason = f"Duplicate cart request; existing order #{dup['id']} is active"
+            rejected = await db.fetchval("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot,status,note,done_at) VALUES($1,$2,$3,$4,$5,$6,$7,'rejected',$8,now()) RETURNING id", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"], reason)
+            await event(int(rejected), "Rejected: " + reason)
+            return await m.reply_text(f"❌ Order #{rejected} reject hua. Reason: {reason}.", reply_markup=await menu_keyboard())
+        active = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active') ORDER BY id DESC LIMIT 1", uid)
+        if active:
+            STATE.pop(uid, None)
+            reason = f"Another active order #{active['id']} already exists"
+            rejected = await db.fetchval("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot,status,note,done_at) VALUES($1,$2,$3,$4,$5,$6,$7,'rejected',$8,now()) RETURNING id", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"], reason)
+            await event(int(rejected), "Rejected: " + reason)
+            return await m.reply_text(f"❌ Order #{rejected} reject hua. Reason: {reason}.", reply_markup=await menu_keyboard())
         o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,provider_bot,status) VALUES($1,$2,$3,$4,$5,$6,$7,'processing') RETURNING *", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, st["provider_bot"])
         STATE.pop(uid, None)
         await event(o["id"], "Swiggy Palace Direct order created; Order Hub checkout started")
@@ -1785,7 +1791,16 @@ async def user_input(update, ctx, uid, t):
         dup = await db.fetchval("SELECT id FROM dm_orders WHERE user_id=$1 AND cart_link=$2 AND status IN ('new','processing','awaiting_payment','active')",
                                 uid, st["cart"])
         if dup:
-            return await m.reply_text(f"⚠️ Ye cart ka order #{dup} pehle se chal raha hai.")
+            reason = f"Duplicate cart request; existing order #{dup} is active"
+            rejected = await db.fetchval("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,status,note,done_at) VALUES($1,$2,$3,$4,$5,$6,'rejected',$7,now()) RETURNING id", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, reason)
+            await event(int(rejected), "Rejected: " + reason)
+            return await m.reply_text(f"❌ Order #{rejected} reject hua. Reason: {reason}.", reply_markup=await menu_keyboard())
+        active = await db.fetchrow("SELECT id FROM dm_orders WHERE user_id=$1 AND status IN ('new','processing','awaiting_payment','active') ORDER BY id DESC LIMIT 1", uid)
+        if active:
+            reason = f"Another active order #{active['id']} already exists"
+            rejected = await db.fetchval("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username,status,note,done_at) VALUES($1,$2,$3,$4,$5,$6,'rejected',$7,now()) RETURNING id", uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username, reason)
+            await event(int(rejected), "Rejected: " + reason)
+            return await m.reply_text(f"❌ Order #{rejected} reject hua. Reason: {reason}.", reply_markup=await menu_keyboard())
         o = await db.fetchrow("INSERT INTO dm_orders(user_id,cart_link,addr_link,qty,customer_name,customer_username) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",
                               uid, st["cart"], st["addr"], int(t), m.from_user.full_name, m.from_user.username)
         await event(o["id"], "Order bana")
