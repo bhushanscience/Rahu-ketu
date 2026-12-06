@@ -277,10 +277,10 @@ class MstSession:
         self.quote_msg_id = int(m.id)
         self.quote_text = m.message or ""
         amount = re.search(
-            r"(?:Final Payable Amount|Amount)\\s*:\\s*[₹Rs.\\s]*([\\d,]+(?:\\.\\d{1,2})?)",
+            r"(?:Final Payable Amount|Amount)\s*:\s*[₹Rs.\s]*([\d,]+(?:\.\d{1,2})?)",
             self.quote_text, re.IGNORECASE,
         )
-        order_id = re.search(r"Order ID:\\s*(\\d+)", self.quote_text, re.IGNORECASE)
+        order_id = re.search(r"Order ID:\s*(\d+)", self.quote_text, re.IGNORECASE)
         return {
             "amount": amount.group(1) if amount else None,
             "bill_text": self.quote_text,
