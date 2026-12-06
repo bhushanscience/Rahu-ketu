@@ -1079,35 +1079,13 @@ async def menu_action(update, ctx, act):
         STATE[uid] = {"s": "cart"}
         arm_customer_step_timeout(ctx.bot, uid)
         return await m.reply_text("🛒 Apna *Swiggy Group Cart link* bhejo\n(https://swig.gy/gc/...)", parse_mode="Markdown")
-    if act in ("mst_mirror", "fireworld_mirror"):
-        provider_bot = FIREWORLD_BOT if act == "fireworld_mirror" else mst.MST_BOT
+    if act in ("mst_mirror", "fireworld", "fireworld_mirror"):
+        provider_bot = FIREWORLD_BOT if act in ("fireworld", "fireworld_mirror") else mst.MST_BOT
         return await mirror_direct_start(ctx.bot, uid, m.from_user.full_name, provider_bot)
     if act == "fireworld_direct":
         STATE[uid] = {"s":"fw_addr","provider_bot":FIREWORLD_BOT}
         arm_customer_step_timeout(ctx.bot, uid)
         return await m.reply_text("🧭 *Swiggy Palace Order Hub*\n\nPehle apna Swiggy delivery address link bhejein.", parse_mode="Markdown")
-    if act in ("mst_mirror", "fireworld"):
-        if old.get("s") == "mst_mirror" and old.get("busy"):
-            return await m.reply_text("⏳ Menu load ho raha hai, ek pal ruk jaiye.")
-        provider_bot = FIREWORLD_BOT if act == "fireworld" else mst.MST_BOT
-        status, position = await mirror_queue_join(uid, m.from_user.full_name, provider_bot=provider_bot)
-        if status == "blocked":
-            await db.execute("INSERT INTO dm_orders(user_id,customer_name,status,interaction_type,note) VALUES($1,$2,'rejected','service_session','Due to technical glitch')", uid, m.from_user.full_name[:80])
-            await notify_admins(ctx.bot, f"⚠️ Order Services blocked for customer {uid}: provider safety lock is active.")
-            return await m.reply_text(
-                "❌ Order Services request reject ho gayi. Reason: Due to technical glitch. Support se contact kar sakte hain.",
-                reply_markup=await menu_keyboard(),
-            )
-        if status == "active":
-            await mirror_queue_start(ctx.bot, uid, provider_bot=provider_bot)
-            return
-        STATE[uid] = {"s": "mst_waiting"}
-        await mirror_queue_broadcast(ctx.bot)
-        waiting_copy = await setting("copy_waiting_join", "🕒 Aap Waiting List mein add ho gaye hain.\n\nAapki position: {position}\n\nRequests ko order ke hisaab se handle kiya ja raha hai. Aapki baari aate hi yahin update milega.")
-        return await m.reply_text(
-            waiting_copy.format(position=position),
-            reply_markup=ReplyKeyboardMarkup([["🔄 Refresh Queue"], ["🔴 ❌ Cancel"]], resize_keyboard=True, is_persistent=True),
-        )
     if act == "mine":
         rows = await db.fetch("SELECT * FROM dm_orders WHERE user_id=$1 AND interaction_type=$2 AND status=ANY($3) ORDER BY id DESC LIMIT 15", uid, "food_order", ["new","processing","awaiting_payment","active","completed","rejected","cancelled"])
         if not rows:
