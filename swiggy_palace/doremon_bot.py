@@ -973,8 +973,11 @@ async def menu_action(update, ctx, act):
     if act == "hist":
         return await m.reply_text("📦 Aapke food orders aur unke updates ke liye My Orders kholein.", reply_markup=await menu_keyboard())
     if act == "offer":
-        return await m.reply_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
-                                  reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
+        rows = await db.fetch("SELECT id,product FROM dm_offer_posts WHERE status='posted' ORDER BY posted_at DESC NULLS LAST LIMIT 10")
+        if not rows:
+            return await m.reply_text("🎁 " + await setting("offer", "Abhi koi active offer available nahi hai."))
+        buttons = [[Btn((r["product"] or f"Offer #{r['id']}")[:55], callback_data=f"u:offeritem:{r['id']}")] for r in rows]
+        return await m.reply_text("🎁 Available offers — details dekhne ke liye select karein:", reply_markup=Mk(buttons))
     if act == "support":
         tid = await db.fetchval("INSERT INTO dm_tickets(user_id) VALUES($1) RETURNING id", uid)
         await db.execute("INSERT INTO dm_support_messages(ticket_id,sender_id,sender_type,body) VALUES($1,$2,'system','Support ticket opened')", tid, uid)
@@ -1846,7 +1849,12 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not row:
             return await m.reply_text("Ye top-up request ab available nahi hai.")
         await m.reply_text(f"✅ Payment proof #{topup_id} submit ho gaya. Admin verification ke baad wallet update hoga.")
-        await notify_admins(ctx.bot, f"👛 WALLET TOP-UP PROOF\\nRequest #{topup_id} · Customer {uid} · Amount ₹{float(row['amount']):.2f}", Mk([[Btn("✅ Approve", callback_data=f"a:wallet_topup:{topup_id}:approve"), Btn("❌ Reject", callback_data=f"a:wallet_topup:{topup_id}:reject")]]))
+        review_kb = Mk([[Btn("✅ Approve", callback_data=f"a:wallet_topup:{topup_id}:approve"), Btn("❌ Reject", callback_data=f"a:wallet_topup:{topup_id}:reject")]])
+        for admin_id in await all_admin_ids():
+            try:
+                await ctx.bot.send_photo(admin_id, m.photo[-1].file_id, caption=f"👛 WALLET TOP-UP PROOF\\nRequest #{topup_id} · Customer {uid} · Amount ₹{float(row['amount']):.2f}", reply_markup=review_kb)
+            except Exception:
+                log.warning("wallet top-up proof could not be sent to admin %s", admin_id)
     elif STATE.get(uid, {}).get("s") in ("mst_mirror", "instamart_mirror"):
         st = STATE[uid]
         if st.get("busy"):
@@ -2340,12 +2348,21 @@ async def user_cb(q, ctx, p):
             disable_web_page_preview=True,
         )
     if act == "offer":
-        try:
-            await q.edit_message_text("🎁 " + await setting("offer", "Aaj ka offer abhi set nahi hua."),
-                                      reply_markup=Mk([[Btn("🔄 Refresh", callback_data="u:offer:0")]]))
-        except BadRequest:
-            pass
-        return
+        rows = await db.fetch("SELECT id,product FROM dm_offer_posts WHERE status='posted' ORDER BY posted_at DESC NULLS LAST LIMIT 10")
+        if not rows:
+            return await q.message.reply_text("🎁 " + await setting("offer", "Abhi koi active offer available nahi hai."))
+        buttons = [[Btn((r["product"] or f"Offer #{r['id']}")[:55], callback_data=f"u:offeritem:{r['id']}")] for r in rows]
+        return await q.message.reply_text("🎁 Available offers — details dekhne ke liye select karein:", reply_markup=Mk(buttons))
+    if act == "offeritem":
+        offer_id = int(p[2])
+        offer = await db.fetchrow("SELECT product,offer_text FROM dm_offer_posts WHERE id=$1 AND status='posted'", offer_id)
+        if not offer:
+            return await q.message.reply_text("Ye offer ab available nahi hai.")
+        urls = re.findall(r"https?://[^\\s<>()]+", offer["offer_text"] or "")
+        official = next((u.rstrip(".,!?;:)]}") for u in urls if offers_automation._official_url(u)), None)
+        detail = (offer["offer_text"] or offer["product"] or "Offer details unavailable")[:2500]
+        keyboard = Mk([[Btn("🛍️ Open Offer", url=official)]]) if official else None
+        return await q.message.reply_text(f"🎁 {offer['product'] or 'Offer'}\\n\\n{detail}", reply_markup=keyboard, disable_web_page_preview=True)
     if act == "rate":
         await db.execute("INSERT INTO dm_reviews(user_id,stars) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET stars=$2, ts=now()", uid, int(p[2]))
         avg, n = await rating()
