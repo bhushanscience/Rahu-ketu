@@ -223,6 +223,14 @@ def arm_customer_step_timeout(bot, uid):
     spawn(expire_step())
 
 
+def customer_reason(value):
+    reason = str(value or "Unknown error")
+    reason = re.sub(r"(?i)@?(?:mstfoodagent|swiggybyworld5bot)", "Order Hub", reason)
+    reason = re.sub(r"(?i)\\bMST(?:\\s+Food)?\\s+Agent(?:\\s+Bot)?\\b", "Order Hub", reason)
+    reason = re.sub(r"(?i)(?:BOT_TOKEN|API_HASH|SESSION_STRING)\\s*[:=]\\s*\\S+", "[hidden configuration]", reason)
+    return reason[:500]
+
+
 def customer_name(o):
     name = o["customer_name"]
     username = o["customer_username"]
@@ -611,7 +619,7 @@ async def mirror_direct_start(bot, uid, name, provider_bot):
         await deliver_mst_mirror(bot, uid, updates)
     except Exception as exc:
         STATE.pop(int(uid), None)
-        reason = f"{type(exc).__name__}: {str(exc)[:350]}"
+        reason = customer_reason(f"{type(exc).__name__}: {str(exc)[:350]}")
         await db.execute("UPDATE dm_orders SET status='rejected',note=$2,done_at=now() WHERE id=$1", int(oid), reason)
         await event(int(oid), "Rejected: " + reason)
         log.exception("Swiggy Palace Mirror start failed for order %s", oid)
@@ -641,7 +649,7 @@ async def mirror_direct_fail(bot, uid, exc):
         await mst.mirror_close(str(uid))
     except Exception:
         log.exception("Provider cleanup after mirror error failed for %s", uid)
-    reason = f"{type(exc).__name__}: {str(exc)[:350]}"
+    reason = customer_reason(f"{type(exc).__name__}: {str(exc)[:350]}")
     if oid:
         await db.execute("UPDATE dm_orders SET status='rejected',note=$2,done_at=now() WHERE id=$1 AND status IN ('processing','session','new')", int(oid), reason)
         await event(int(oid), "Rejected: " + reason)
@@ -2272,7 +2280,7 @@ async def finish_reject(bot, oid, reason):
     await db.execute("UPDATE dm_mst_tasks SET status='cancelled',last_error=$2,updated_at=now() WHERE order_id=$1 AND status IN ('queued','dispatching','running','waiting_payment')", oid, str(reason)[:1000])
     await event(oid, reason)
     try:
-        await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: {str(reason)[:500]}", reply_markup=await menu_keyboard())
+        await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: {customer_reason(reason)}", reply_markup=await menu_keyboard())
     except Exception:
         pass
 
@@ -2303,10 +2311,10 @@ async def run_accept(bot, oid):
             "UPDATE dm_mst_tasks SET status='failed',last_error=$2,updated_at=now() WHERE order_id=$1",
             oid, str(e)[:1000]
         )
-        await db.execute("UPDATE dm_orders SET status='rejected',payment_stage='none',note=$2,done_at=now() WHERE id=$1 AND status='processing'", oid, str(e)[:1000])
+        await db.execute("UPDATE dm_orders SET status='rejected',payment_stage='none',note=$2,done_at=now() WHERE id=$1 AND status='processing'", oid, customer_reason(e))
         await event(oid, "Rejected: " + str(e)[:500])
         try:
-            await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: {str(e)[:500]}", reply_markup=await menu_keyboard())
+            await bot.send_message(o["user_id"], f"❌ Order #{oid} reject ho gaya. Reason: {customer_reason(e)}", reply_markup=await menu_keyboard())
         except Exception:
             log.warning("Could not notify customer about quotation failure for order %s", oid)
         await notify_admins(bot, f"⚠️ Order #{oid} ({customer_name(o)}) MST quotation failed/unclear: {type(e).__name__}: {str(e)[:400]}")
