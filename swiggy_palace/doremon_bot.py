@@ -75,6 +75,10 @@ ALTER TABLE dm_tickets ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS dm_support_messages(id BIGSERIAL PRIMARY KEY,ticket_id INT NOT NULL REFERENCES dm_tickets(id) ON DELETE CASCADE,sender_id BIGINT NOT NULL,sender_type TEXT NOT NULL CHECK(sender_type IN ('customer','admin','ai','system')),body TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS dm_support_messages_ticket_idx ON dm_support_messages(ticket_id,created_at);
 CREATE TABLE IF NOT EXISTS dm_reviews(user_id BIGINT PRIMARY KEY, stars INT, ts TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_customer_wallets(user_id BIGINT PRIMARY KEY REFERENCES dm_users(id) ON DELETE CASCADE,balance NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK(balance>=0),updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS dm_wallet_transactions(id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES dm_users(id),kind TEXT NOT NULL CHECK(kind IN ('topup','order_debit','adjustment')),amount NUMERIC(12,2) NOT NULL CHECK(amount>0),balance_after NUMERIC(12,2) NOT NULL,reference TEXT,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS dm_wallet_transactions_user_idx ON dm_wallet_transactions(user_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS dm_wallet_topups(id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES dm_users(id),amount NUMERIC(12,2) NOT NULL CHECK(amount>0),status TEXT NOT NULL DEFAULT 'awaiting_proof' CHECK(status IN ('awaiting_proof','pending','approved','rejected')),proof_file_id TEXT,created_at TIMESTAMPTZ NOT NULL DEFAULT now(),submitted_at TIMESTAMPTZ,reviewed_at TIMESTAMPTZ,reviewed_by BIGINT);
 CREATE TABLE IF NOT EXISTS dm_settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS dm_mst_tasks(
  order_id INT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'running', attempts INT NOT NULL DEFAULT 0,
@@ -128,6 +132,7 @@ CREATE INDEX IF NOT EXISTS dm_mst_activity_idx ON dm_mst_tasks(status,updated_at
 
 MENU = [
     ["🛒 Place Order", "📦 My Orders"],
+    ["👛 My Wallet"],
     ["🍽️ Order Services", "🛍️ Instamart Order"],
     ["🎁 Offers", "💬 Support"],
     ["⭐ Rate Us", "💝 Tip"],
@@ -136,7 +141,7 @@ MENU = [
 ]
 KB = ReplyKeyboardMarkup(MENU, resize_keyboard=True, is_persistent=True, input_field_placeholder="Choose an option")
 ACTION = {
-    "🛒 Place Order": "new", "📦 My Orders": "mine", "🎁 Offers": "offer",
+    "🛒 Place Order": "new", "📦 My Orders": "mine", "👛 My Wallet": "wallet", "🎁 Offers": "offer",
     "💬 Support": "support", "⭐ Rate Us": "rate", "💝 Tip": "tip",
     "📞 Contact": "contact", "ℹ️ Help": "help", "🍽️ Order Services": "mst_mirror", "🛍️ Instamart Order": "instamart",
     "❌ Cancel": "cancel", "🔴 🛠 Admin Panel": "admin",
@@ -929,6 +934,12 @@ async def menu_action(update, ctx, act):
         await mirror_queue_promote(ctx.bot)
     STATE.pop(uid, None)
     ADMIN_PENDING.pop(uid, None)
+    if act == "wallet":
+        row = await db.fetchrow("SELECT balance FROM dm_customer_wallets WHERE user_id=$1", uid)
+        balance = float(row["balance"]) if row else 0.0
+        tx = await db.fetch("SELECT kind,amount,balance_after FROM dm_wallet_transactions WHERE user_id=$1 ORDER BY id DESC LIMIT 8", uid)
+        history = "\\n".join(f"• {r['kind'].replace('_',' ').title()}: ₹{float(r['amount']):.2f} · Balance ₹{float(r['balance_after']):.2f}" for r in tx) or "Abhi koi transaction nahi hai."
+        return await m.reply_text(f"👛 MY WALLET\\nBalance: ₹{balance:.2f}\\n\\nRecent transactions:\\n{history}", reply_markup=Mk([[Btn("➕ Add Money", callback_data="u:topup")]]))
     if act == "new":
         STATE[uid] = {"s": "cart"}
         return await m.reply_text("🛒 Apna *Swiggy Group Cart link* bhejo\n(https://swig.gy/gc/...)", parse_mode="Markdown")
@@ -1517,6 +1528,23 @@ async def user_input(update, ctx, uid, t):
     m = update.message
     st = STATE[uid]
     s = st["s"]
+    if s == "wallet_topup_amount":
+        try:
+            amount = round(float(t.replace(",", "")), 2)
+        except ValueError:
+            return await m.reply_text("Amount number mein bhejein, jaise 100.")
+        if not (10 <= amount <= 50000):
+            return await m.reply_text("Top-up amount ₹10 se ₹50,000 ke beech hona chahiye.")
+        qr_id = await setting("mst_agentbot_wallet_qr")
+        if not qr_id:
+            STATE.pop(uid, None)
+            return await m.reply_text("Add Money abhi available nahi hai. Support se contact karein.", reply_markup=await menu_keyboard())
+        topup_id = await db.fetchval("INSERT INTO dm_wallet_topups(user_id,amount) VALUES($1,$2) RETURNING id", uid, amount)
+        STATE[uid] = {"s": "wallet_topup_proof", "topup_id": int(topup_id)}
+        await m.reply_photo(qr_id, caption=f"💳 Wallet top-up #{topup_id}\\nAmount: ₹{amount:.2f}\\nPayment karne ke baad screenshot isi chat mein bhejein. Balance admin verification ke baad hi add hoga.")
+        return
+    if s == "wallet_topup_proof":
+        return await m.reply_text("Payment screenshot photo ke roop mein bhejein. Approval ke baad hi wallet balance update hoga.")
     if s == "support_ticket":
         tid = int(st.get("ticket_id") or 0)
         ticket = await db.fetchrow("SELECT id,status FROM dm_tickets WHERE id=$1 AND user_id=$2", tid, uid)
@@ -1775,9 +1803,9 @@ async def admin_input(update, ctx, pend, t):
     if kind == "setting":
         await put_setting(pend[1], t)
         return await m.reply_text("✅ Save ho gaya.")
-    if kind == "qr":
+    if kind in ("qr", "mst_wallet_qr"):
         ADMIN_PENDING[m.from_user.id] = pend
-        return await m.reply_text("QR ki *photo* bhejo (text nahi).", parse_mode="Markdown")
+        return await m.reply_text("QR ki photo bhejo (text nahi).")
 
 
 async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1803,10 +1831,22 @@ async def on_mirror_media(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     uid = m.from_user.id
-    if await is_admin(uid) and ADMIN_PENDING.get(uid, ("",))[0] == "qr":
-        ADMIN_PENDING.pop(uid)
-        await put_setting("palace_qr", m.photo[-1].file_id)
-        await m.reply_text("✅ Palace QR save ho gaya.")
+    if await is_admin(uid) and ADMIN_PENDING.get(uid, ("",))[0] in ("qr", "mst_wallet_qr"):
+        pending_kind = ADMIN_PENDING.pop(uid)[0]
+        if pending_kind == "qr":
+            await put_setting("palace_qr", m.photo[-1].file_id)
+            await m.reply_text("✅ Palace QR save ho gaya.")
+        else:
+            await put_setting("mst_agentbot_wallet_qr", m.photo[-1].file_id)
+            await m.reply_text("✅ MST Agentbot wallet QR save ho gaya. Palace QR separate rahega.")
+    elif STATE.get(uid, {}).get("s") == "wallet_topup_proof":
+        st = STATE.pop(uid)
+        topup_id = int(st["topup_id"])
+        row = await db.fetchrow("UPDATE dm_wallet_topups SET proof_file_id=$2,status='pending',submitted_at=now() WHERE id=$1 AND user_id=$3 AND status='awaiting_proof' RETURNING amount", topup_id, m.photo[-1].file_id, uid)
+        if not row:
+            return await m.reply_text("Ye top-up request ab available nahi hai.")
+        await m.reply_text(f"✅ Payment proof #{topup_id} submit ho gaya. Admin verification ke baad wallet update hoga.")
+        await notify_admins(ctx.bot, f"👛 WALLET TOP-UP PROOF\\nRequest #{topup_id} · Customer {uid} · Amount ₹{float(row['amount']):.2f}", Mk([[Btn("✅ Approve", callback_data=f"a:wallet_topup:{topup_id}:approve"), Btn("❌ Reject", callback_data=f"a:wallet_topup:{topup_id}:reject")]]))
     elif STATE.get(uid, {}).get("s") in ("mst_mirror", "instamart_mirror"):
         st = STATE[uid]
         if st.get("busy"):
@@ -1971,6 +2011,28 @@ async def admin_cb(q, ctx, p):
     act = p[1]
     bot = ctx.bot
     aid = q.from_user.id
+    if act == "wallet_topup":
+        topup_id = int(p[2])
+        decision = p[3] if len(p) > 3 else "reject"
+        async with db.acquire() as conn:
+            async with conn.transaction():
+                topup = await conn.fetchrow("SELECT * FROM dm_wallet_topups WHERE id=$1 FOR UPDATE", topup_id)
+                if not topup or topup["status"] != "pending":
+                    return await q.message.reply_text("Ye top-up request pehle hi review ho chuki hai.")
+                if decision == "approve":
+                    await conn.execute("INSERT INTO dm_customer_wallets(user_id,balance) VALUES($1,0) ON CONFLICT(user_id) DO NOTHING", topup["user_id"])
+                    balance = await conn.fetchval("UPDATE dm_customer_wallets SET balance=balance+$2,updated_at=now() WHERE user_id=$1 RETURNING balance", topup["user_id"], topup["amount"])
+                    await conn.execute("INSERT INTO dm_wallet_transactions(user_id,kind,amount,balance_after,reference) VALUES($1,'topup',$2,$3,$4)", topup["user_id"], topup["amount"], balance, f"topup:{topup_id}")
+                    await conn.execute("UPDATE dm_wallet_topups SET status='approved',reviewed_at=now(),reviewed_by=$2 WHERE id=$1", topup_id, aid)
+                    credited_balance = float(balance)
+                else:
+                    await conn.execute("UPDATE dm_wallet_topups SET status='rejected',reviewed_at=now(),reviewed_by=$2 WHERE id=$1", topup_id, aid)
+                    credited_balance = None
+        if decision == "approve":
+            await bot.send_message(topup["user_id"], f"✅ Wallet top-up #{topup_id} approved. Added ₹{float(topup['amount']):.2f}.\\nNew balance: ₹{credited_balance:.2f}")
+            return await q.message.reply_text(f"Top-up #{topup_id} approved; wallet credited once.")
+        await bot.send_message(topup["user_id"], f"❌ Wallet top-up #{topup_id} approve nahi hua. Help ke liye Support se contact karein.")
+        return await q.message.reply_text(f"Top-up #{topup_id} rejected.")
     if act == "latepay":
         proof_id = int(p[2])
         decision = p[3] if len(p) > 3 else "reject"
@@ -2247,6 +2309,11 @@ async def user_cb(q, ctx, p):
     uid = q.from_user.id
     if p[0] == "m":
         return
+    if act == "topup":
+        if not await setting("mst_agentbot_wallet_qr"):
+            return await q.message.reply_text("Add Money abhi available nahi hai. Support se contact karein.")
+        STATE[uid] = {"s": "wallet_topup_amount"}
+        return await q.message.reply_text("Kitna amount add karna hai? ₹10–₹50,000 ke beech amount bhejein.")
     if act == "detail":
         oid = oid_from_callback(p)
         o = await order(oid)
@@ -2473,7 +2540,8 @@ async def panel_kb():
         [B("🎛 TG AI Control", "p:tgai:home")],
         [B("🛍️ Offer Automation", "p:offers_auto:home")],
         [B("🎁 Offer", "p:setting:offer")],
-        [B("🖼 Palace QR", "p:qr"), B("📞 Contact", "p:setting:contact")],
+        [B("🖼 Palace QR", "p:qr"), B("👛 MST Wallet QR", "p:mstwalletqr")],
+        [B("📞 Contact", "p:setting:contact")],
         [B("ℹ️ Help text", "p:setting:help"), B("📤 Export CSV", "p:csv")],
     ])
 
@@ -2796,6 +2864,9 @@ async def panel_cb(q, ctx, p):
     if act == "qr":
         ADMIN_PENDING[aid] = ("qr",)
         return await q.message.reply_text("Palace QR ki photo bhejo:")
+    if act == "mstwalletqr":
+        ADMIN_PENDING[aid] = ("mst_wallet_qr",)
+        return await q.message.reply_text("MST Agentbot wallet QR ki photo bhejo. Ye customer wallet top-up ke liye alag QR hai.")
     if act == "csv":
         rows = await db.fetch("SELECT * FROM dm_orders WHERE interaction_type='food_order' ORDER BY id")
         buf = io.StringIO()
