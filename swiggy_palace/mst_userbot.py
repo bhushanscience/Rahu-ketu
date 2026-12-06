@@ -62,8 +62,8 @@ BTN_VERIFY = "Verify"
 BTN_NEW_QR = "Generate New QR"
 BTN_CANCEL = "Cancel"
 
-STEP_TIMEOUT = 25        # har step ka intezaar (sec)
-VERIFY_TIMEOUT = 330     # payment verify ka max intezaar (MST bot 5 min me auto-verify karta hai)
+STEP_TIMEOUT = 45        # each provider workflow step has a 45-second deadline
+VERIFY_TIMEOUT = 300     # payment verify ka max intezaar (MST bot 5 min me auto-verify karta hai)
 VERIFY_RETRY = 45        # itne sec baad Verify dubara dabao
 HOLD_MAX = 20 * 60       # account itni der se zyada order par atka na rahe
 MST_QUEUE_WAIT_SECONDS = max(60, int(os.environ.get("MST_QUEUE_WAIT_SECONDS", "900")))
@@ -120,11 +120,11 @@ class MstSession:
         self.timer = None
 
     async def _base(self):
-        m = await self.c.get_messages(MST_BOT, limit=1)
+        m = await self.c.get_messages(self.target_bot, limit=1)
         return m[0].id if m else 0
 
     async def _last_bot_text(self):
-        msgs = await self.c.get_messages(MST_BOT, limit=5)
+        msgs = await self.c.get_messages(self.target_bot, limit=5)
         for m in msgs:
             if not m.out and m.message:
                 return m.message[:300]
@@ -133,7 +133,7 @@ class MstSession:
     async def _wait(self, base, since, text_has=None, button=None, photo=False, timeout=STEP_TIMEOUT):
         end = time.time() + timeout
         while time.time() < end:
-            msgs = await self.c.get_messages(MST_BOT, limit=12)
+            msgs = await self.c.get_messages(self.target_bot, limit=12)
             for m in msgs:  # newest first
                 if m.out:
                     continue
@@ -170,10 +170,10 @@ class MstSession:
     async def _send_and_wait(self, text, **wait):
         base = await self._base()
         since = _now()
-        await self.c.send_message(MST_BOT, text)
+        await self.c.send_message(self.target_bot, text)
         return await self._wait(base, since, **wait)
 
-    async def _wait_for_quantity_or_sync(self, quantity, timeout=40):
+    async def _wait_for_quantity_or_sync(self, quantity, timeout=STEP_TIMEOUT):
         """Wait for the provider quantity step, select the exact requested quantity, then confirm Sync Cart."""
         quantity = int(quantity)
         if not 1 <= quantity <= 999:
@@ -184,7 +184,7 @@ class MstSession:
         deadline = time.time() + timeout
         prompt = None
         while time.time() < deadline:
-            messages = await self.c.get_messages(MST_BOT, limit=12)
+            messages = await self.c.get_messages(self.target_bot, limit=12)
             for msg in messages:
                 if msg.out:
                     continue
@@ -224,7 +224,7 @@ class MstSession:
                             if "Timeout" not in type(exc).__name__:
                                 raise
                     else:
-                        await self.c.send_message(MST_BOT, str(quantity))
+                        await self.c.send_message(self.target_bot, str(quantity))
 
                     # The next provider state must expose Sync Cart; this confirms
                     # that the selected quantity step was accepted before checkout.
@@ -256,21 +256,24 @@ class MstSession:
             "upi_intent": upi.group(0) if upi else None,
         }
 
-    async def create_quote(self, group_link, address_link, quantity=1):
-        quantity = int(quantity)
-        if not 1 <= quantity <= 999:
-            raise MstError("Selected quantity must be between 1 and 999")
+    async def open_order_hub(self):
+        """Open the provider Order Hub and stop at its Group Cart prompt."""
         base = await self._base()
         since = _now()
-        await self.c.send_message(MST_BOT, "/start")
+        await self.c.send_message(self.target_bot, "/start")
         m = await self._wait(base, since, button=BTN_ORDER_DIRECT)
         m = await self._click_and_wait(m, BTN_ORDER_DIRECT, button=BTN_OFFER)
         m = await self._click_and_wait(m, BTN_OFFER, button=BTN_START)
-        m = await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
-        await self._send_and_wait(group_link, text_has=["Address Link"], timeout=40)
-        await self.c.send_message(MST_BOT, address_link)
-        m = await self._wait_for_quantity_or_sync(quantity, timeout=40)
-        m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=60)
+        return await self._click_and_wait(m, BTN_START, text_has=["Group Cart"])
+
+    async def finish_quote(self, group_link, address_link, quantity=1):
+        quantity = int(quantity)
+        if not 1 <= quantity <= 999:
+            raise MstError("Selected quantity must be between 1 and 999")
+        await self._send_and_wait(group_link, text_has=["Address Link"], timeout=STEP_TIMEOUT)
+        await self.c.send_message(self.target_bot, address_link)
+        m = await self._wait_for_quantity_or_sync(quantity, timeout=STEP_TIMEOUT)
+        m = await self._click_and_wait(m, BTN_SYNC, button=BTN_GEN_QR, timeout=STEP_TIMEOUT)
         self.quote_msg_id = int(m.id)
         self.quote_text = m.message or ""
         amount = re.search(
@@ -284,16 +287,20 @@ class MstSession:
             "order_id": order_id.group(1) if order_id else None,
         }
 
+    async def create_quote(self, group_link, address_link, quantity=1):
+        await self.open_order_hub()
+        return await self.finish_quote(group_link, address_link, quantity)
+
     async def generate_qr(self):
         if self.qr_msg_id:
             return await self.regenerate()
         if not self.quote_msg_id:
             raise MstError("MST quotation session nahi mila")
-        quote_message = await self.c.get_messages(MST_BOT, ids=self.quote_msg_id)
+        quote_message = await self.c.get_messages(self.target_bot, ids=self.quote_msg_id)
         if not quote_message or not _find_button(quote_message, BTN_GEN_QR):
             raise MstError("MST quotation expired or Generate QR option unavailable")
         m = await self._click_and_wait(
-            quote_message, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=60
+            quote_message, BTN_GEN_QR, button=BTN_VERIFY, photo=True, timeout=STEP_TIMEOUT
         )
         info = self._qr_info(m, self.quote_text)
         if not info["amount"]:
@@ -307,11 +314,11 @@ class MstSession:
         return await self.generate_qr()
 
     async def regenerate(self):
-        msgs = await self.c.get_messages(MST_BOT, limit=12)
+        msgs = await self.c.get_messages(self.target_bot, limit=12)
         target = next((m for m in msgs if not m.out and _find_button(m, BTN_NEW_QR)), None)
         if not target:
             raise MstError("Generate New QR button nahi mila")
-        m = await self._click_and_wait(target, BTN_NEW_QR, button=BTN_VERIFY, photo=True, timeout=60)
+        m = await self._click_and_wait(target, BTN_NEW_QR, button=BTN_VERIFY, photo=True, timeout=STEP_TIMEOUT)
         info = self._qr_info(m, "")
         info["qr_bytes"] = await m.download_media(bytes)
         return info
@@ -325,13 +332,13 @@ class MstSession:
         end = time.time() + (VERIFY_TIMEOUT if timeout is None else max(5, int(timeout)))
         while time.time() < end:
             if time.time() - last_click >= VERIFY_RETRY:
-                qm = await self.c.get_messages(MST_BOT, ids=self.qr_msg_id)
+                qm = await self.c.get_messages(self.target_bot, ids=self.qr_msg_id)
                 try:
                     await self._click(qm, BTN_VERIFY)
                 except Exception:
                     pass  # button hat chuka ho sakta hai (order confirm ho gaya)
                 last_click = time.time()
-            msgs = await self.c.get_messages(MST_BOT, limit=12)
+            msgs = await self.c.get_messages(self.target_bot, limit=12)
             for m in msgs:
                 if m.out:
                     continue
@@ -352,18 +359,18 @@ class MstSession:
     async def cancel(self):
         """Ask MST Agent to cancel the pending quotation and verify its home state."""
         try:
-            msgs = await self.c.get_messages(MST_BOT, limit=8)
+            msgs = await self.c.get_messages(self.target_bot, limit=8)
             target = next((m for m in msgs if not m.out and _find_button(m, BTN_CANCEL)), None)
             if target:
                 await self._click(target, BTN_CANCEL)
             else:
-                await self.c.send_message(MST_BOT, "/cancel")
-            if not await _wait_for_provider_home(self.c, peer=MST_BOT, timeout=20):
+                await self.c.send_message(self.target_bot, "/cancel")
+            if not await _wait_for_provider_home(self.c, peer=self.target_bot, timeout=20):
                 raise MstError("MST Agent did not confirm cancellation/reset; provider client quarantined")
             return True
         except Exception as exc:
             active_key = next((k for k, v in _active.items() if v is self), None)
-            _quarantine_mirror_client(self.c, exc, user_key=active_key, reset_sent=True)
+            _quarantine_mirror_client(self.c, exc, user_key=active_key, reset_sent=True, target_bot=self.target_bot)
             return False
 
 
@@ -430,27 +437,61 @@ def _release(key):
         _pool.put_nowait(s.c)
 
 
-async def quote_order(order_key, group_link, address_link, quantity=1, wait_free=MST_QUEUE_WAIT_SECONDS):
+async def quote_order(order_key, group_link, address_link, quantity=1, wait_free=0, target_bot=None):
     """Reserve one provider client and stop at the confirmed quotation, before QR generation."""
     await init()
     if order_key in _active:
         raise MstError("Is order ka MST session pehle se chal raha hai")
     try:
-        client = await asyncio.wait_for(_pool.get(), wait_free)
-    except asyncio.TimeoutError as exc:
-        raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo") from exc
-    session = MstSession(client)
+        client = _pool.get_nowait() if not wait_free else await asyncio.wait_for(_pool.get(), wait_free)
+    except (asyncio.TimeoutError, asyncio.QueueEmpty) as exc:
+        raise MstError("Koi authorized account abhi available nahi hai; is order ko abhi process nahi kiya ja sakta.") from exc
+    session = MstSession(client, target_bot=target_bot)
     try:
         info = await session.create_quote(group_link, address_link, quantity)
     except Exception:
-        await session.cancel()
-        _pool.put_nowait(client)
+        if await session.cancel():
+            _pool.put_nowait(client)
         raise
     _active[order_key] = session
     session.timer = asyncio.get_event_loop().call_later(
         HOLD_MAX, lambda: asyncio.ensure_future(cancel_order(order_key))
     )
     return info
+
+
+async def open_order_hub(order_key, target_bot=None):
+    """Reserve one authorized account and open Order Hub immediately, without a wait queue."""
+    await init()
+    if order_key in _active:
+        raise MstError("Is order ka provider session pehle se chal raha hai")
+    try:
+        client = _pool.get_nowait()
+    except asyncio.QueueEmpty as exc:
+        raise MstError("Koi authorized account abhi available nahi hai; is order ko abhi process nahi kiya ja sakta.") from exc
+    session = MstSession(client, target_bot=target_bot)
+    try:
+        await session.open_order_hub()
+    except Exception:
+        if await session.cancel():
+            _pool.put_nowait(client)
+        raise
+    _active[order_key] = session
+    session.timer = asyncio.get_event_loop().call_later(
+        HOLD_MAX, lambda: asyncio.ensure_future(cancel_order(order_key))
+    )
+    return True
+
+
+async def complete_quote(order_key, group_link, address_link, quantity=1):
+    session = _active.get(order_key)
+    if not session:
+        raise MstError("Is order ka active Order Hub session nahi mila")
+    return await session.finish_quote(group_link, address_link, quantity)
+
+
+def has_active_order(order_key):
+    return order_key in _active
 
 
 async def generate_qr(order_key):
@@ -461,20 +502,20 @@ async def generate_qr(order_key):
     return await session.generate_qr()
 
 
-async def start_order(order_key, group_link, address_link, quantity=1, wait_free=MST_QUEUE_WAIT_SECONDS):
+async def start_order(order_key, group_link, address_link, quantity=1, wait_free=0, target_bot=None):
     await init()
     if order_key in _active:
         raise MstError("Is order ka MST session pehle se chal raha hai")
     try:
-        client = await asyncio.wait_for(_pool.get(), wait_free)
-    except asyncio.TimeoutError:
-        raise MstError("Saare userbot accounts abhi busy hain, thodi der baad try karo")
-    s = MstSession(client)
+        client = _pool.get_nowait() if not wait_free else await asyncio.wait_for(_pool.get(), wait_free)
+    except (asyncio.TimeoutError, asyncio.QueueEmpty) as exc:
+        raise MstError("Koi authorized account abhi available nahi hai; is order ko abhi process nahi kiya ja sakta.") from exc
+    s = MstSession(client, target_bot=target_bot)
     try:
         info = await s.create(group_link, address_link, quantity)
     except Exception:
-        await s.cancel()
-        _pool.put_nowait(client)
+        if await s.cancel():
+            _pool.put_nowait(client)
         raise
     _active[order_key] = s
     s.timer = asyncio.get_event_loop().call_later(
@@ -553,7 +594,7 @@ _MIRROR_ACTIVE = {}
 _MIRROR_QUARANTINED = []
 _MIRROR_CLOSING = set()
 # Bot-side DB watchdog enforces the 45-second policy; this is a later safety fallback.
-_MIRROR_IDLE_SECONDS = 60
+_MIRROR_IDLE_SECONDS = 45
 
 
 class MstMirrorSession:
@@ -612,7 +653,7 @@ class MstMirrorSession:
             lambda: asyncio.create_task(_idle_close(key))
         )
 
-    async def _collect(self, timeout=10):
+    async def _collect(self, timeout=STEP_TIMEOUT):
         end = time.monotonic() + max(2, timeout)
         quiet_until = None
         updates = []
@@ -691,31 +732,11 @@ class MstMirrorSession:
         self.peer = await self.c.get_entity(self.target_bot)
         if not getattr(self.peer, "bot", False):
             raise MstError(f"Configured MST target @{self.target_bot} is not a Telegram bot")
-        # Retry startup if the provider is slow or temporarily misses the first
-        # /start. Keep retries bounded to avoid flooding or creating endless sessions.
-        retries = max(1, min(5, int(os.environ.get("MST_START_RETRIES", "3"))))
-        last_error = None
-        for attempt in range(1, retries + 1):
-            try:
-                await self.c.send_message(self.peer, "/start")
-                updates = await self._collect(timeout=15)
-                if updates:
-                    return updates
-                last_error = MstError(
-                    f"@{self.target_bot} ne /start attempt {attempt}/{retries} par reply nahi diya."
-                )
-            except Exception as exc:
-                last_error = exc
-                logging.getLogger(__name__).warning(
-                    "MST provider /start attempt %s/%s failed: %s",
-                    attempt, retries, type(exc).__name__,
-                )
-            if attempt < retries:
-                await asyncio.sleep(min(8, 2 ** attempt))
-        raise MstError(
-            f"@{self.target_bot} ne {retries} bounded /start attempts ke baad bhi reply nahi diya. "
-            "Request retry limit tak bheji gayi; provider unavailable ho sakta hai."
-        ) from last_error
+        await self.c.send_message(self.peer, "/start")
+        updates = await self._collect(timeout=STEP_TIMEOUT)
+        if not updates:
+            raise MstError(f"@{self.target_bot} did not respond to Order Hub start within 45 seconds")
+        return updates
 
     async def send_text(self, text):
         value = str(text or "").strip()
@@ -723,7 +744,7 @@ class MstMirrorSession:
             raise MstError("Message 1–3500 characters ka hona chahiye")
         async with self.lock:
             await self.c.send_message(self.peer or self.target_bot, value)
-            return await self._collect(timeout=10)
+            return await self._collect(timeout=STEP_TIMEOUT)
 
     async def send_media(self, data, caption="", filename="upload.jpg"):
         if not data:
@@ -732,7 +753,7 @@ class MstMirrorSession:
             stream = io.BytesIO(data)
             stream.name = filename[:100]
             await self.c.send_file(self.peer or self.target_bot, stream, caption=str(caption or "")[:900])
-            return await self._collect(timeout=12)
+            return await self._collect(timeout=STEP_TIMEOUT)
 
     async def click(self, message_id, row, col):
         async with self.lock:
@@ -746,7 +767,7 @@ class MstMirrorSession:
             if getattr(button, "url", None):
                 raise MstError("Ye external link option hai; link button se open karein")
             await msg.click(i=int(row), j=int(col))
-            return await self._collect(timeout=10)
+            return await self._collect(timeout=STEP_TIMEOUT)
 
 
 def _quarantine_mirror_client(client, reason, user_key=None, reset_sent=False, target_bot=None):
@@ -760,7 +781,8 @@ def _quarantine_mirror_client(client, reason, user_key=None, reset_sent=False, t
     _MIRROR_QUARANTINED.append({
         "client": client,
         "reason": str(reason)[:240],
-        "user_key": str(user_key) if user_key is not None else None,
+        # Customer identities are never quarantined; only uncertain provider clients are held.
+        "user_key": None,
         "target_bot": str(target_bot or MST_BOT).strip().lstrip("@"),
         "attempts": 0,
         # A reset is issued at most once for this quarantine lifecycle.
@@ -798,9 +820,8 @@ async def _wait_for_provider_home(client, peer=None, timeout=20):
 
 
 def mirror_is_quarantined(user_key):
-    """Return whether this specific customer's mirror lease is quarantined."""
-    key = str(user_key)
-    return any(str(item.get("user_key")) == key for item in _MIRROR_QUARANTINED)
+    """Customers are never isolated; only uncertain provider clients are held for safe reset."""
+    return False
 
 
 def mirror_pool_available():
@@ -890,17 +911,17 @@ async def mirror_start(user_key, wait_free=None, target_bot=None):
     key = str(user_key)
     if key in _MIRROR_ACTIVE:
         await mirror_close(key)
-    wait_seconds = MST_MIRROR_START_WAIT_SECONDS if wait_free is None else max(1, int(wait_free))
+    wait_seconds = 0 if wait_free is None else max(0, int(wait_free))
     try:
-        client = await asyncio.wait_for(_pool.get(), wait_seconds)
-    except asyncio.TimeoutError as exc:
+        client = _pool.get_nowait() if wait_seconds == 0 else await asyncio.wait_for(_pool.get(), wait_seconds)
+    except (asyncio.TimeoutError, asyncio.QueueEmpty) as exc:
         log = logging.getLogger(__name__)
         log.warning(
             "MST mirror pool exhausted; configured=%s idle=%s active_mirror=%s active_orders=%s quarantined=%s wait_seconds=%s",
             len(SESSION_STRINGS), _pool.qsize() if _pool is not None else 0,
             len(_MIRROR_ACTIVE), len(_active), len(_MIRROR_QUARANTINED), wait_seconds,
         )
-        raise MstError("MST provider session temporarily unavailable; request must retry") from exc
+        raise MstError("No authorized provider account is available right now.") from exc
     session = MstMirrorSession(client, target_bot=target_bot)
     _MIRROR_ACTIVE[key] = session
     try:
@@ -919,7 +940,7 @@ async def mirror_start(user_key, wait_free=None, target_bot=None):
             raise MstError(
                 f"MST @{session.target_bot} startup failed: {type(start_exc).__name__}: {str(start_exc)[:240]}; "
                 f"cleanup also failed: {type(cleanup_exc).__name__}: {str(cleanup_exc)[:240]}. "
-                "Client quarantined for safety."
+                "Provider account reset could not be confirmed; this order cannot continue."
             ) from cleanup_exc
         raise start_exc
 
@@ -976,7 +997,7 @@ async def mirror_close(user_key):
             except Exception as exc:
                 _MIRROR_ACTIVE.pop(key, None)
                 _quarantine_mirror_client(session.c, exc, user_key=key, reset_sent=True, target_bot=session.target_bot)
-                raise MstError("Provider session cleanup unconfirmed; client quarantined and will be retried by recovery worker") from exc
+                raise MstError("Provider session cleanup could not be confirmed; this order is rejected") from exc
             _MIRROR_ACTIVE.pop(key, None)
             if _pool is not None:
                 _pool.put_nowait(session.c)
