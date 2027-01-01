@@ -1,4 +1,5 @@
 name: ZoNer Shop checks
+# Covers the isolated Shop completion branch and pull requests targeting main.
 
 on:
   push:
