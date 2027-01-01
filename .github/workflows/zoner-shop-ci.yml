@@ -30,7 +30,7 @@ jobs:
       - name: Install runtime dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest
+          pip install -r requirements.txt -r swiggy_palace/requirements.txt pytest
       - name: Compile Shop and integrated modules
         run: python -m compileall -q bot.py swiggy_palace
       - name: Import root bot with test-only settings
