@@ -168,7 +168,8 @@ async def panel_kb() -> InlineKeyboardMarkup:
         [B("👥 All Users", "a:users", P), B("💰 All Wallets", "a:wallets", S)],
         [B("✏️ Edit Wallet", "a:editwallet", P), B("🎁 Bulk Reward", "a:bulk", S)],
         [B("⏳ Active Rewards", "a:rewards", P), B("🔍 Search User", "a:search", S)],
-        [B("📥 Upload Stock", "a:uploadstock", S), B("📢 Broadcast", "a:broadcast", S)],
+        [B("📥 Upload Stock", "a:uploadstock", S), B("📦 Stock Manager", "a:stockmgr", P)],
+        [B("📢 Broadcast", "a:broadcast", S)],
         [B("🛍 Products", "a:products", S), B("🤝 Referrals", "a:refs", S)],
         [B("👑 Admins", "a:admins", P), B("📸 Screenshots", "a:shots", P)],
         [B("📜 History", "a:history", P), B("📈 Revenue", "a:revenue", P)],
@@ -261,6 +262,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("await", None)
+    context.user_data.pop("stock_upload_count", None)
     await update.message.reply_text("Cancelled.", reply_markup=main_menu(update.effective_user.id))
 
 
@@ -394,7 +396,13 @@ async def u_wallet(update, context, args):
         sign = "➕" if x["amount"] > 0 else "➖"
         lines.append(f"{sign} {money(abs(x['amount']))} • {escape(x['kind'])} • {escape(x['reference'] or '')} • {x['created_at']:%d %b %H:%M}")
     body = "\n".join(lines) if lines else "No Shop wallet transactions recorded yet."
-    await show(update, f"💰 <b>My Wallet</b>\nBalance: <b>{money(row['wallet'])}</b>\n\n<b>Recent transactions</b>\n{body}", BACK_MENU)
+    deposits = await pool.fetch(
+        "SELECT id,amount,status,created_at FROM payments WHERE user_id=$1 ORDER BY id DESC LIMIT 5", uid)
+    deposit_body = "\n".join(
+        f"#{x['id']} • {money(x['amount'])} • {escape(x['status'])} • {x['created_at']:%d %b}"
+        for x in deposits) or "No top-ups submitted yet."
+    await show(update, f"💰 <b>My Wallet</b>\nBalance: <b>{money(row['wallet'])}</b>\n\n"
+                       f"<b>Recent transactions</b>\n{body}\n\n<b>Recent top-ups</b>\n{deposit_body}", BACK_MENU)
 
 
 @uact
@@ -565,8 +573,10 @@ async def a_uploadstock(update, context, args):
 
 @aact
 async def a_us(update, context, args):
-    await ask(update, context, "stock", "📥 Send the stock now: text with <b>one item per line</b>, "
-              "or a <code>.txt</code> file.", extra=int(args[0]))
+    context.user_data.pop("stock_upload_count", None)
+    await ask(update, context, "stock", "📥 Send stock as blank-line-separated paragraphs "
+              "(one paragraph = one item), or send one <code>.txt</code> file per item. "
+              "Send more messages/files as needed, then use <code>/done</code>.", extra=int(args[0]))
 
 
 @aact
@@ -598,6 +608,8 @@ async def a_pm(update, context, args):
     kb = InlineKeyboardMarkup([
         [B("⛔ Disable" if p["active"] else "✅ Enable", f"a:ptog:{pid}", D if p["active"] else S),
          B("💰 Change Price", f"a:pprice:{pid}", P)],
+        [B("✏️ Edit Details", f"a:pedit:{pid}", P),
+         B("🗄 Archive", f"a:pdelete:{pid}", D)],
         [B("⬅️ Back", "a:products", P)]])
     await show(update, f"<b>{escape(p['name'])}</b>\n{escape(p['description'] or '')}\n"
                        f"Category: {escape(p['category'])}\nPrice: {money(p['price'])}", kb)
@@ -610,8 +622,67 @@ async def a_ptog(update, context, args):
 
 
 @aact
+async def a_pedit(update, context, args):
+    pid = int(args[0])
+    p = await pool.fetchrow("SELECT id FROM products WHERE id=$1", pid)
+    if not p:
+        return await show(update, "Product not found.", BACK_ADMIN)
+    await ask(update, context, "pedit",
+              "Send: <code>name | description | category</code>", extra=pid)
+
+
+@aact
+async def a_pdelete(update, context, args):
+    pid = int(args[0])
+    name = await pool.fetchval(
+        "UPDATE products SET active=FALSE WHERE id=$1 RETURNING name", pid)
+    if not name:
+        return await show(update, "Product not found.", BACK_ADMIN)
+    await show(update, f"🗄 Product <b>{escape(name)}</b> archived. "
+                       "Existing orders and stock records are preserved.", BACK_ADMIN)
+
+
+@aact
 async def a_pprice(update, context, args):
     await ask(update, context, "pprice", "💰 New price:", extra=int(args[0]))
+
+
+@aact
+async def a_stockmgr(update, context, args):
+    rows = await pool.fetch(
+        "SELECT p.id,p.name,COUNT(s.id) FILTER (WHERE NOT s.sold) AS available,"
+        "COUNT(s.id) FILTER (WHERE s.sold) AS sold FROM products p "
+        "LEFT JOIN stock s ON s.product_id=p.id GROUP BY p.id ORDER BY p.id")
+    kb = [[B(f"{r['name']} • {r['available']} available • {r['sold']} sold",
+             f"a:stocklist:{r['id']}", P)] for r in rows]
+    kb.append([B("⬅️ Back to Panel", "a:panel", P)])
+    await show(update, "📦 <b>Stock Manager</b>\nSelect a product:", InlineKeyboardMarkup(kb))
+
+
+@aact
+async def a_stocklist(update, context, args):
+    pid = int(args[0])
+    name = await pool.fetchval("SELECT name FROM products WHERE id=$1", pid)
+    if not name:
+        return await show(update, "Product not found.", BACK_ADMIN)
+    rows = await pool.fetch(
+        "SELECT id,content FROM stock WHERE product_id=$1 AND NOT sold ORDER BY id DESC LIMIT 15", pid)
+    kb = [[B(f"🗑 Remove stock #{r['id']}", f"a:stockdel:{r['id']}:{pid}", D)] for r in rows]
+    kb.append([B("⬅️ Back to Stock Manager", "a:stockmgr", P)])
+    preview = "\n".join(f"#{r['id']}: {escape(r['content'][:90])}" for r in rows)
+    await show(update, f"📦 <b>{escape(name)}</b>\nLatest {len(rows)} unsold items (max 15):\n\n"
+                       f"{preview or 'No unsold stock.'}", InlineKeyboardMarkup(kb))
+
+
+@aact
+async def a_stockdel(update, context, args):
+    sid, pid = int(args[0]), int(args[1])
+    deleted = await pool.fetchval(
+        "DELETE FROM stock WHERE id=$1 AND product_id=$2 AND NOT sold RETURNING id", sid, pid)
+    if deleted is None:
+        return await update.callback_query.answer(
+            "Missing or already sold; no change made.", show_alert=True)
+    await a_stocklist(update, context, [str(pid)])
 
 
 @aact
@@ -673,21 +744,35 @@ async def a_pay(update, context, args):
     decision, pid = args[0], int(args[1])
     q = update.callback_query
     status = "approved" if decision == "ok" else "rejected"
-    row = await pool.fetchrow(
-        "UPDATE payments SET status=$1 WHERE id=$2 AND status='pending' RETURNING user_id, amount", status, pid)
-    if not row:
-        return await q.answer("Already handled.", show_alert=True)
-    uid, amount = row["user_id"], row["amount"]
+    ref = None
+    bonus = Decimal("0")
+    async with pool.acquire() as c:
+        async with c.transaction():
+            claimed = await c.fetchrow(
+                "UPDATE payments SET status=$1 WHERE id=$2 AND status='pending' "
+                "RETURNING user_id,amount", status, pid)
+            if not claimed:
+                return await q.answer("Already handled.", show_alert=True)
+            uid, amount = claimed["user_id"], claimed["amount"]
+            if decision == "ok":
+                updated = await c.fetchval(
+                    "UPDATE users SET wallet=wallet+$1 WHERE user_id=$2 RETURNING user_id", amount, uid)
+                if updated is None:
+                    raise RuntimeError(f"Payment #{pid} references missing user {uid}")
+                await c.execute(
+                    "INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) "
+                    "VALUES($1,$2,'deposit',$3)", uid, amount, f"Payment #{pid}")
+                ref = await c.fetchval(
+                    "UPDATE users SET ref_paid=TRUE WHERE user_id=$1 AND NOT ref_paid "
+                    "AND referred_by IS NOT NULL RETURNING referred_by", uid)
+                if ref:
+                    bonus = Decimal(await get_setting("ref_bonus"))
+                    await c.execute("UPDATE users SET wallet=wallet+$1 WHERE user_id=$2", bonus, ref)
+                    await c.execute(
+                        "INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) "
+                        "VALUES($1,$2,'referral_bonus',$3)", ref, bonus, f"Referral for user {uid}")
     if decision == "ok":
-        await pool.execute("UPDATE users SET wallet=wallet+$1 WHERE user_id=$2", amount, uid)
-        await pool.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'deposit',$3)", uid, amount, f"Payment #{pid}")
-        ref = await pool.fetchval(
-            "UPDATE users SET ref_paid=TRUE WHERE user_id=$1 AND NOT ref_paid AND referred_by IS NOT NULL "
-            "RETURNING referred_by", uid)
         if ref:
-            bonus = Decimal(await get_setting("ref_bonus"))
-            await pool.execute("UPDATE users SET wallet=wallet+$1 WHERE user_id=$2", bonus, ref)
-            await pool.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'referral_bonus',$3)", ref, bonus, f"Referral for user {uid}")
             await safe_send(context.bot, ref, f"🎁 Referral bonus {money(bonus)} credited!")
         await safe_send(context.bot, uid, f"✅ Payment approved. {money(amount)} added to your wallet.")
     else:
@@ -724,12 +809,32 @@ async def a_revenue(update, context, args):
 @aact
 async def a_orders(update, context, args):
     rows = await pool.fetch(
-        "SELECT o.id, o.user_id, o.qty, o.amount, o.created_at, p.name FROM orders o "
-        "LEFT JOIN products p ON p.id=o.product_id ORDER BY o.id DESC LIMIT 15")
-    text = "📋 <b>Latest orders</b>\n\n" + ("\n".join(
-        f"#{r['id']} • <code>{r['user_id']}</code> • {escape(r['name'] or '-')} ×{r['qty']} • "
-        f"{money(r['amount'])} • {r['created_at']:%d %b %H:%M}" for r in rows) or "None yet.")
-    await show(update, text, BACK_ADMIN)
+        "SELECT o.id, o.amount, p.name FROM orders o LEFT JOIN products p ON p.id=o.product_id "
+        "ORDER BY o.id DESC LIMIT 15")
+    kb = [[B(f"#{r['id']} • {r['name'] or '-'} • {money(r['amount'])}",
+             f"a:order:{r['id']}", P)] for r in rows]
+    kb.append([B("⬅️ Back to Panel", "a:panel", P)])
+    await show(update, "📋 <b>Latest orders</b>\nSelect an order:", InlineKeyboardMarkup(kb))
+
+
+@aact
+async def a_order(update, context, args):
+    oid = int(args[0])
+    row = await pool.fetchrow(
+        "SELECT o.*,p.name AS product_name,u.username,u.first_name FROM orders o "
+        "LEFT JOIN products p ON p.id=o.product_id LEFT JOIN users u ON u.user_id=o.user_id "
+        "WHERE o.id=$1", oid)
+    if not row:
+        return await show(update, "Order not found.", BACK_ADMIN)
+    body = (f"📋 <b>Order #{row['id']}</b>\n\n"
+            f"Customer: {escape(row['first_name'] or '')} @{escape(row['username'] or '-')}\n"
+            f"User ID: <code>{row['user_id']}</code>\n"
+            f"Product: {escape(row['product_name'] or '-')}\nQuantity: {row['qty']}\n"
+            f"Amount: {money(row['amount'])}\nStatus: {escape(row['status'] or 'unknown')}\n"
+            f"Created: {row['created_at']:%d %b %Y %H:%M}\n\n"
+            "Delivered stock is not automatically reversed or refunded.")
+    await show(update, body, InlineKeyboardMarkup([
+        [B("⬅️ All Orders", "a:orders", P)], [B("⬅️ Back to Panel", "a:panel", P)]]))
 
 
 @aact
@@ -791,6 +896,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     scope, action, *args = q.data.split(":")
     uid = update.effective_user.id
     if scope == "a":
+        if action == "usdone":
+            if not is_admin(uid):
+                return await q.answer("Admins only.", show_alert=True)
+            count = context.user_data.pop("stock_upload_count", 0)
+            context.user_data.pop("await", None)
+            await q.answer("Stock upload finished.")
+            return await show(update, f"✅ Stock upload finished. Added {count} item(s).", BACK_ADMIN)
         if not is_admin(uid):
             return await q.answer("Admins only.", show_alert=True)
         if action in OWNER_ONLY and uid != OWNER_ID:
@@ -880,13 +992,23 @@ async def w_editwallet(update, context, extra):
     try:
         uid_s, amt_s = update.message.text.split()
         amt = parse_amount(amt_s, allow_negative=True)
-        new = await pool.fetchval(
-            "UPDATE users SET wallet=wallet+$1 WHERE user_id=$2 AND wallet+$1>=0 RETURNING wallet", amt, int(uid_s))
-        assert amt is not None and new is not None
+        if amt is None:
+            raise ValueError("invalid amount")
+        async with pool.acquire() as c:
+            async with c.transaction():
+                new = await c.fetchval(
+                    "UPDATE users SET wallet=wallet+$1 WHERE user_id=$2 AND wallet+$1>=0 RETURNING wallet",
+                    amt, int(uid_s))
+                if new is None:
+                    raise ValueError("unknown user or insufficient balance")
+                await c.execute(
+                    "INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) "
+                    "VALUES($1,$2,'admin_adjustment',$3)",
+                    int(uid_s), amt, f"Admin {update.effective_user.id}")
     except Exception:
-        return await update.message.reply_text("❌ Failed (bad input, unknown user, or balance would go negative).",
-                                               reply_markup=BACK_ADMIN)
-    await pool.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'admin_adjustment',$3)", int(uid_s), amt, f"Admin {update.effective_user.id}")
+        context.user_data["await"] = ("editwallet", None)
+        return await update.message.reply_text(
+            "❌ Failed (bad input, unknown user, or balance would go negative).", reply_markup=BACK_ADMIN)
     await update.message.reply_text(f"✅ New balance: {money(new)}", reply_markup=BACK_ADMIN)
     await safe_send(context.bot, int(uid_s), f"💰 Your wallet was updated by admin. Balance: {money(new)}")
 
@@ -894,15 +1016,22 @@ async def w_editwallet(update, context, extra):
 async def w_bulk(update, context, extra):
     amt = parse_amount(update.message.text or "")
     if not amt:
+        context.user_data["await"] = ("bulk", None)
         return await update.message.reply_text("❌ Invalid amount.", reply_markup=BACK_ADMIN)
-    rows = await pool.fetch("SELECT user_id FROM users WHERE NOT banned")
     n = 0
-    for row in rows:
-        await pool.execute("UPDATE users SET wallet=wallet+$1 WHERE user_id=$2", amt, row["user_id"])
-        await pool.execute("INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) VALUES($1,$2,'bulk_reward',$3)", row["user_id"], amt, f"Admin {update.effective_user.id}")
-        n += 1
-    await pool.execute("INSERT INTO rewards(amount,users_count,by_admin) VALUES($1,$2,$3)",
-                       amt, n, update.effective_user.id)
+    async with pool.acquire() as c:
+        async with c.transaction():
+            rows = await c.fetch("SELECT user_id FROM users WHERE NOT banned FOR UPDATE")
+            for row in rows:
+                await c.execute("UPDATE users SET wallet=wallet+$1 WHERE user_id=$2", amt, row["user_id"])
+                await c.execute(
+                    "INSERT INTO shop_wallet_transactions(user_id,amount,kind,reference) "
+                    "VALUES($1,$2,'bulk_reward',$3)",
+                    row["user_id"], amt, f"Admin {update.effective_user.id}")
+                n += 1
+            await c.execute(
+                "INSERT INTO rewards(amount,users_count,by_admin) VALUES($1,$2,$3)",
+                amt, n, update.effective_user.id)
     await update.message.reply_text(f"🎁 Credited {money(amt)} to {n} users.", reply_markup=BACK_ADMIN)
 
 
@@ -926,19 +1055,38 @@ async def w_stock(update, context, pid):
     m = update.message
     if m.document:
         if m.document.file_size > 5_000_000:
-            return await m.reply_text("File too large (max 5 MB).")
+            context.user_data["await"] = ("stock", pid)
+            return await m.reply_text("File too large (max 5 MB). Send another file or /done.")
         data = bytes(await (await m.document.get_file()).download_as_bytearray())
-        text = data.decode("utf-8", errors="ignore")
+        content = data.decode("utf-8", errors="ignore").strip()
+        items = [content] if content else []
     else:
-        text = m.text or ""
-    if m.document:
-        items = [text.strip()] if text.strip() else []
-    else:
-        items = [part.strip() for part in __import__("re").split(r"\n\s*\n+", text.strip()) if part.strip()]
+        raw = m.text or ""
+        items = [part.strip() for part in __import__("re").split(r"\n\s*\n+", raw.strip()) if part.strip()]
     if not items:
-        return await m.reply_text("No items found.", reply_markup=BACK_ADMIN)
-    await pool.executemany("INSERT INTO stock(product_id,content) VALUES($1,$2)", [(pid, i) for i in items])
-    await m.reply_text(f"✅ Added {len(items)} items.", reply_markup=BACK_ADMIN)
+        context.user_data["await"] = ("stock", pid)
+        return await m.reply_text("No items found. Send another message or /done.")
+    # Ignore duplicates within this upload and items already present for the product.
+    unique_items = list(dict.fromkeys(items))
+    async with pool.acquire() as c:
+        async with c.transaction():
+            existing = await c.fetch(
+                "SELECT content FROM stock WHERE product_id=$1 AND content=ANY($2::text[])",
+                pid, unique_items)
+            existing_content = {row["content"] for row in existing}
+            new_items = [item for item in unique_items if item not in existing_content]
+            if new_items:
+                await c.executemany(
+                    "INSERT INTO stock(product_id,content) VALUES($1,$2)",
+                    [(pid, item) for item in new_items])
+    total = context.user_data.get("stock_upload_count", 0) + len(new_items)
+    context.user_data["stock_upload_count"] = total
+    context.user_data["await"] = ("stock", pid)
+    skipped = len(items) - len(new_items)
+    await m.reply_text(
+        f"✅ Added {len(new_items)} new item(s); skipped {skipped} duplicate(s).\n"
+        f"📦 Session total: {total}.\nSend another text/file or use /done to finish.",
+        reply_markup=InlineKeyboardMarkup([[B("✅ Finish Upload", "a:usdone", S)]]))
 
 
 async def w_broadcast(update, context, extra):
@@ -972,9 +1120,23 @@ async def w_padd(update, context, extra):
     await update.message.reply_text("✅ Product added. Now upload stock.", reply_markup=BACK_ADMIN)
 
 
+async def w_pedit(update, context, pid):
+    parts = [part.strip() for part in (update.message.text or "").split("|", 2)]
+    if len(parts) != 3 or not parts[0]:
+        context.user_data["await"] = ("pedit", pid)
+        return await update.message.reply_text("❌ Format: name | description | category")
+    changed = await pool.fetchval(
+        "UPDATE products SET name=$1,description=$2,category=$3 WHERE id=$4 RETURNING id",
+        parts[0][:120], parts[1][:1000], parts[2][:80], pid)
+    await update.message.reply_text(
+        "✅ Product details updated." if changed else "❌ Product not found.",
+        reply_markup=BACK_ADMIN)
+
+
 async def w_pprice(update, context, pid):
     price = parse_amount(update.message.text or "")
     if not price:
+        context.user_data["await"] = ("pprice", pid)
         return await update.message.reply_text("❌ Invalid price.", reply_markup=BACK_ADMIN)
     await pool.execute("UPDATE products SET price=$1 WHERE id=$2", price, pid)
     await update.message.reply_text("✅ Price updated.", reply_markup=BACK_ADMIN)
@@ -1027,15 +1189,28 @@ def text_setter(key):
 AWAIT = {
     "topup_amount": w_topup_amount, "topup_shot": w_topup_shot, "editwallet": w_editwallet,
     "bulk": w_bulk, "search": w_search, "stock": w_stock, "broadcast": w_broadcast,
-    "padd": w_padd, "pprice": w_pprice, "refset": w_refset, "custom_qty": w_custom_qty, "adm_add": w_adm_add,
+    "padd": w_padd, "pedit": w_pedit, "pprice": w_pprice, "refset": w_refset, "custom_qty": w_custom_qty, "adm_add": w_adm_add,
     "adm_rm": w_adm_rm, "setqr": w_setqr, "setsupport": text_setter("support"),
     "setchannels": text_setter("channels"), "settext": text_setter("welcome"),
 }
 ADMIN_AWAIT = set(AWAIT) - {"topup_amount", "topup_shot", "custom_qty"}
 
 
+async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    aw = context.user_data.get("await")
+    if not aw or aw[0] != "stock":
+        return await update.message.reply_text("No stock upload session is active.")
+    count = context.user_data.pop("stock_upload_count", 0)
+    context.user_data.pop("await", None)
+    await update.message.reply_text(
+        f"✅ Stock upload finished. Added {count} item(s) in this session.",
+        reply_markup=BACK_ADMIN)
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    aw = context.user_data.pop("await", None)
+    aw = context.user_data.get("await")
+    if aw and aw[0] != "stock":
+        context.user_data.pop("await", None)
     uid = update.effective_user.id
     if not aw and await doremon.should_handle_text(update):
         return
@@ -1112,6 +1287,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("done", done))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(
         (filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND & filters.ChatType.PRIVATE,
