@@ -262,6 +262,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("await", None)
+    context.user_data.pop("stock_upload_count", None)
     await update.message.reply_text("Cancelled.", reply_markup=main_menu(update.effective_user.id))
 
 
@@ -572,8 +573,10 @@ async def a_uploadstock(update, context, args):
 
 @aact
 async def a_us(update, context, args):
-    await ask(update, context, "stock", "📥 Send the stock now: text with <b>one item per line</b>, "
-              "or a <code>.txt</code> file.", extra=int(args[0]))
+    context.user_data.pop("stock_upload_count", None)
+    await ask(update, context, "stock", "📥 Send stock as blank-line-separated paragraphs "
+              "(one paragraph = one item), or send one <code>.txt</code> file per item. "
+              "Send more messages/files as needed, then use <code>/done</code>.", extra=int(args[0]))
 
 
 @aact
@@ -679,7 +682,6 @@ async def a_stockdel(update, context, args):
     if deleted is None:
         return await update.callback_query.answer(
             "Missing or already sold; no change made.", show_alert=True)
-    await update.callback_query.answer("Unsold stock removed.")
     await a_stocklist(update, context, [str(pid)])
 
 
