@@ -1,0 +1,43 @@
+name: ZoNer Shop checks
+
+on:
+  push:
+    branches:
+      - "feat/zoner-shop-completion-*"
+    paths:
+      - "bot.py"
+      - "tests/**"
+      - ".github/workflows/zoner-shop-ci.yml"
+      - "requirements.txt"
+      - "swiggy_palace/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - "bot.py"
+      - "tests/**"
+      - ".github/workflows/zoner-shop-ci.yml"
+      - "requirements.txt"
+      - "swiggy_palace/**"
+
+jobs:
+  shop-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - name: Compile Shop and integrated modules
+        run: python -m compileall -q bot.py swiggy_palace
+      - name: Import root bot with test-only settings
+        env:
+          BOT_TOKEN: "123456:TEST_TOKEN"
+          DATABASE_URL: "postgresql://test:test@127.0.0.1:5432/test"
+          OWNER_ID: "1"
+        run: python -c "import bot; print('ZONER_SHOP_IMPORT_OK')"
+      - name: Run Shop regression checks
+        run: pytest -q tests
