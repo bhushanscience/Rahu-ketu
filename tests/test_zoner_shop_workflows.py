@@ -32,6 +32,8 @@ def test_stock_upload_supports_multiple_messages_and_explicit_finish():
     source = function_source("w_stock")
     assert 'context.user_data["await"] = ("stock", pid)' in source
     assert 'context.user_data["stock_upload_count"]' in source
+    assert "dict.fromkeys(items)" in source
+    assert "existing_content" in source
     assert "blank-line-separated" in function_source("a_us") or "Send stock as blank-line-separated" in TEXT
     assert "CommandHandler(\"done\", done)" in TEXT
 
