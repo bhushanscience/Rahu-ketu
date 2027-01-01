@@ -1066,16 +1066,26 @@ async def w_stock(update, context, pid):
     if not items:
         context.user_data["await"] = ("stock", pid)
         return await m.reply_text("No items found. Send another message or /done.")
+    # Ignore duplicates within this upload and items already present for the product.
+    unique_items = list(dict.fromkeys(items))
     async with pool.acquire() as c:
         async with c.transaction():
-            await c.executemany(
-                "INSERT INTO stock(product_id,content) VALUES($1,$2)", [(pid, item) for item in items])
-    total = context.user_data.get("stock_upload_count", 0) + len(items)
+            existing = await c.fetch(
+                "SELECT content FROM stock WHERE product_id=$1 AND content=ANY($2::text[])",
+                pid, unique_items)
+            existing_content = {row["content"] for row in existing}
+            new_items = [item for item in unique_items if item not in existing_content]
+            if new_items:
+                await c.executemany(
+                    "INSERT INTO stock(product_id,content) VALUES($1,$2)",
+                    [(pid, item) for item in new_items])
+    total = context.user_data.get("stock_upload_count", 0) + len(new_items)
     context.user_data["stock_upload_count"] = total
     context.user_data["await"] = ("stock", pid)
+    skipped = len(items) - len(new_items)
     await m.reply_text(
-        f"✅ Added {len(items)} item(s). Session total: {total}.\n"
-        "Send another text/file or use /done to finish.",
+        f"✅ Added {len(new_items)} new item(s); skipped {skipped} duplicate(s).\n"
+        f"📦 Session total: {total}.\nSend another text/file or use /done to finish.",
         reply_markup=InlineKeyboardMarkup([[B("✅ Finish Upload", "a:usdone", S)]]))
 
 
