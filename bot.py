@@ -11,6 +11,7 @@ import csv
 import io
 import logging
 import os
+import re
 import time
 from decimal import Decimal, InvalidOperation
 from html import escape
@@ -205,11 +206,12 @@ async def pre_process(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     now = time.monotonic()
-    hits = context.bot_data.setdefault("hits", {})
-    recent = [t for t in hits.get(user.id, []) if now - t < 10] + [now]
-    hits[user.id] = recent
-    if len(recent) > 10:
-        raise ApplicationHandlerStop
+    if not is_admin(user.id):
+        hits = context.bot_data.setdefault("hits", {})
+        recent = [t for t in hits.get(user.id, []) if now - t < 10] + [now]
+        hits[user.id] = recent
+        if len(recent) > 10:
+            raise ApplicationHandlerStop
 
     banned = await pool.fetchval(
         "INSERT INTO users(user_id,username,first_name) VALUES($1,$2,$3) "
@@ -237,6 +239,7 @@ async def pre_process(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     context.user_data.pop("await", None)
+    context.user_data.pop("stock_session", None)
     if context.args and context.args[0].startswith("ref_"):
         try:
             ref = int(context.args[0][4:])
@@ -263,7 +266,17 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("await", None)
-    await update.message.reply_text("Cancelled.", reply_markup=main_menu(update.effective_user.id))
+    sess = context.user_data.pop("stock_session", None)
+    msg = f"Cancelled. Discarded {len(sess['items'])} unsaved stock item(s)." if sess and sess.get("items") else "Cancelled."
+    await update.message.reply_text(msg, reply_markup=main_menu(update.effective_user.id))
+
+
+async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.user_data.get("stock_session"):
+        return await update.message.reply_text("No active stock upload session.", reply_markup=BACK_ADMIN)
+    await finalize_stock_session(update, context)
 
 
 # --------------------------------------------------------------------------- #
@@ -464,6 +477,7 @@ async def a_noop(update, context, args):
 @aact
 async def a_panel(update, context, args):
     context.user_data.pop("await", None)
+    context.user_data.pop("stock_session", None)
     await show(update, "🛠 <b>Admin Panel</b>", await panel_kb())
 
 
@@ -557,8 +571,96 @@ async def a_ban(update, context, args):
     await update.callback_query.answer("Banned" if flag else "Unbanned", show_alert=True)
 
 
+STOCK_MODES = {
+    "line": ("📄 One item per line", "Each non-empty line becomes 1 stock item (text & files)."),
+    "para": ("¶ One item per paragraph", "Separate multi-line items with a blank line (text & files)."),
+    "file": ("📁 Whole file / message = 1 item", "Each uploaded file or message becomes 1 stock item."),
+    "sep": ("✂️ Split by --- separator", "Put <code>---</code> on its own line between items (best for paragraphs with blank lines)."),
+}
+
+
+def decode_stock_bytes(data: bytes) -> str:
+    """Decode uploaded text files cleanly (UTF-8 BOM, UTF-16 BOM, Latin-1 fallback)."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def parse_stock_items(text: str, mode: str) -> list[str]:
+    """Split raw stock text into items according to the chosen upload mode."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if mode == "line":
+        return [line.strip() for line in normalized.split("\n") if line.strip()]
+    if mode == "para":
+        return [part.strip() for part in re.split(r"\n[ \t]*\n+", normalized.strip()) if part.strip()]
+    if mode == "sep":
+        return [part.strip() for part in re.split(r"(?m)^[ \t]*---+[ \t]*$", normalized) if part.strip()]
+    stripped = normalized.strip()
+    return [stripped] if stripped else []
+
+
+def is_binary_stock_file(doc, data: bytes) -> bool:
+    mime = (getattr(doc, "mime_type", None) or "").lower()
+    if mime.startswith(("image/", "video/", "audio/")) or mime in {"application/pdf", "application/zip", "application/x-rar-compressed", "application/gzip"}:
+        return True
+    if not data.startswith((b"\xff\xfe", b"\xfe\xff")) and b"\x00" in data[:8192]:
+        return True
+    return False
+
+
+def stock_session_kb(pid: int, count: int) -> InlineKeyboardMarkup:
+    save_label = f"✅ Save ({count})" if count else "✅ Save (0)"
+    return InlineKeyboardMarkup([
+        [B(save_label, "a:usave", S)],
+        [B("🔁 Change mode", f"a:us:{pid}", P), B("❌ Cancel", "a:ucancel", D)],
+    ])
+
+
+async def finalize_stock_session(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sess = context.user_data.get("stock_session")
+    if not sess:
+        return await show(update, "No active stock upload session.", BACK_ADMIN)
+    items = sess.get("items") or []
+    if not items:
+        if update.callback_query:
+            return await update.callback_query.answer("No items uploaded yet.", show_alert=True)
+        return await show(update, "⚠️ No items uploaded yet. Send text/files or tap Cancel.", stock_session_kb(sess["pid"], 0))
+    if sess.get("saving"):
+        if update.callback_query:
+            await update.callback_query.answer("Saving…")
+        return
+    sess["saving"] = True
+    try:
+        async with pool.acquire() as c:
+            async with c.transaction():
+                await c.executemany(
+                    "INSERT INTO stock(product_id,content) VALUES($1,$2)",
+                    [(sess["pid"], item) for item in items],
+                )
+    except Exception:
+        sess["saving"] = False
+        raise
+    context.user_data.pop("stock_session", None)
+    if (context.user_data.get("await") or (None, None))[0] == "stock":
+        context.user_data.pop("await", None)
+    mode_label = STOCK_MODES.get(sess["mode"], (sess["mode"], ""))[0]
+    await show(
+        update,
+        f"✅ <b>Added {len(items)} item(s)</b> to <b>{escape(sess['name'])}</b>\n"
+        f"Mode: {mode_label}\n"
+        f"Batch: {sess['files']} file(s), {sess['messages']} message(s)",
+        BACK_ADMIN,
+    )
+
+
 @aact
 async def a_uploadstock(update, context, args):
+    context.user_data.pop("stock_session", None)
+    if (context.user_data.get("await") or (None, None))[0] == "stock":
+        context.user_data.pop("await", None)
     rows = await pool.fetch("SELECT id, name FROM products ORDER BY id")
     if not rows:
         return await show(update, "Add a product first.", BACK_ADMIN)
@@ -568,8 +670,73 @@ async def a_uploadstock(update, context, args):
 
 @aact
 async def a_us(update, context, args):
-    await ask(update, context, "stock", "📥 Send the stock now: text with <b>one item per line</b>, "
-              "or a <code>.txt</code> file.", extra=int(args[0]))
+    pid = int(args[0])
+    p = await pool.fetchrow("SELECT id, name FROM products WHERE id=$1", pid)
+    if not p:
+        return await show(update, "Product not found.", BACK_ADMIN)
+    context.user_data.pop("stock_session", None)
+    if (context.user_data.get("await") or (None, None))[0] == "stock":
+        context.user_data.pop("await", None)
+    kb = [
+        [B(STOCK_MODES["line"][0], f"a:um:{pid}:line", S)],
+        [B(STOCK_MODES["para"][0], f"a:um:{pid}:para", P)],
+        [B(STOCK_MODES["sep"][0], f"a:um:{pid}:sep", P)],
+        [B(STOCK_MODES["file"][0], f"a:um:{pid}:file", P)],
+        [B("⬅️ Back", "a:uploadstock", D)],
+    ]
+    await show(
+        update,
+        f"📥 <b>Upload Stock: {escape(p['name'])}</b>\n\n"
+        "Choose how items should be split.\n"
+        "You can send <b>multiple files or messages</b> in one batch, then tap <b>Save</b>.",
+        InlineKeyboardMarkup(kb),
+    )
+
+
+@aact
+async def a_um(update, context, args):
+    pid, mode = int(args[0]), args[1]
+    if mode not in STOCK_MODES:
+        return await show(update, "Invalid upload mode.", BACK_ADMIN)
+    p = await pool.fetchrow("SELECT id, name FROM products WHERE id=$1", pid)
+    if not p:
+        return await show(update, "Product not found.", BACK_ADMIN)
+    context.user_data["stock_session"] = {
+        "pid": pid,
+        "name": p["name"],
+        "mode": mode,
+        "items": [],
+        "files": 0,
+        "messages": 0,
+        "status_msg_id": None,
+        "saving": False,
+    }
+    context.user_data["await"] = ("stock", pid)
+    label, desc = STOCK_MODES[mode]
+    await show(
+        update,
+        f"📥 <b>Batch Upload Active — {escape(p['name'])}</b>\n"
+        f"Mode: <b>{label}</b>\n{desc}\n\n"
+        "Send as many text messages or files as you want.\n"
+        "When finished, tap <b>✅ Save</b> (or send /done).\n"
+        "<i>/cancel to discard this batch</i>",
+        stock_session_kb(pid, 0),
+    )
+
+
+@aact
+async def a_usave(update, context, args):
+    await finalize_stock_session(update, context)
+
+
+@aact
+async def a_ucancel(update, context, args):
+    sess = context.user_data.pop("stock_session", None)
+    if (context.user_data.get("await") or (None, None))[0] == "stock":
+        context.user_data.pop("await", None)
+    dropped = len(sess["items"]) if sess else 0
+    msg = f"❌ Upload cancelled. Discarded {dropped} unsaved item(s)." if dropped else "❌ Upload cancelled."
+    await show(update, msg, BACK_ADMIN)
 
 
 @aact
@@ -944,21 +1111,61 @@ async def w_search(update, context, extra):
 
 async def w_stock(update, context, pid):
     m = update.message
+    sess = context.user_data.get("stock_session")
+    if not sess or sess.get("pid") != pid:
+        context.user_data.pop("await", None)
+        return await m.reply_text("⚠️ Upload session expired. Open Upload Stock again.", reply_markup=BACK_ADMIN)
+
+    mode = sess["mode"]
+    source_label = ""
     if m.document:
-        if m.document.file_size > 5_000_000:
-            return await m.reply_text("File too large (max 5 MB).")
+        fname = m.document.file_name or "file"
+        if (m.document.file_size or 0) > 5_000_000:
+            return await m.reply_text(f"⚠️ <b>{escape(fname)}</b> skipped (max 5 MB).", parse_mode=HTML)
         data = bytes(await (await m.document.get_file()).download_as_bytearray())
-        text = data.decode("utf-8", errors="ignore")
+        if is_binary_stock_file(m.document, data):
+            return await m.reply_text(f"⚠️ <b>{escape(fname)}</b> skipped (unsupported binary/media file).", parse_mode=HTML)
+        text = decode_stock_bytes(data)
+        items = parse_stock_items(text, mode)
+        if not items:
+            return await m.reply_text(f"⚠️ <b>{escape(fname)}</b> has no usable text items.", parse_mode=HTML)
+        sess["files"] += 1
+        source_label = f"file <code>{escape(fname)}</code>"
+    elif m.photo:
+        return await m.reply_text("⚠️ Photos can't be added as stock. Send text or text files (e.g. .txt).")
     else:
         text = m.text or ""
-    if m.document:
-        items = [text.strip()] if text.strip() else []
-    else:
-        items = [part.strip() for part in __import__("re").split(r"\n\s*\n+", text.strip()) if part.strip()]
-    if not items:
-        return await m.reply_text("No items found.", reply_markup=BACK_ADMIN)
-    await pool.executemany("INSERT INTO stock(product_id,content) VALUES($1,$2)", [(pid, i) for i in items])
-    await m.reply_text(f"✅ Added {len(items)} items.", reply_markup=BACK_ADMIN)
+        items = parse_stock_items(text, mode)
+        if not items:
+            return await m.reply_text("⚠️ No items found in that message.")
+        sess["messages"] += 1
+        source_label = "text message"
+
+    sess["items"].extend(items)
+    total = len(sess["items"])
+    sample = items[-1].replace("\n", " ↵ ")
+    if len(sample) > 60:
+        sample = sample[:57] + "..."
+    label = STOCK_MODES[mode][0]
+
+    old_mid = sess.get("status_msg_id")
+    if old_mid:
+        try:
+            await context.bot.delete_message(m.chat_id, old_mid)
+        except TelegramError:
+            pass
+
+    status_msg = await m.reply_text(
+        f"📥 <b>+{len(items)} item(s)</b> from {source_label}\n"
+        f"Product: <b>{escape(sess['name'])}</b>\n"
+        f"Mode: {label}\n"
+        f"Batch total: <b>{total}</b> ({sess['files']} file(s), {sess['messages']} message(s))\n"
+        f"Latest preview: <code>{escape(sample)}</code>\n\n"
+        "Send more files/messages, or tap <b>✅ Save</b> (or /done).",
+        parse_mode=HTML,
+        reply_markup=stock_session_kb(pid, total),
+    )
+    sess["status_msg_id"] = getattr(status_msg, "message_id", None)
 
 
 async def w_broadcast(update, context, extra):
@@ -1060,13 +1267,17 @@ ADMIN_AWAIT = set(AWAIT) - {"topup_amount", "topup_shot", "custom_qty"}
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    aw = context.user_data.pop("await", None)
+    aw = context.user_data.get("await")
     uid = update.effective_user.id
     if not aw:
         return await update.message.reply_text("Use the menu 👇", reply_markup=main_menu(uid))
     kind, extra = aw
     if kind in ADMIN_AWAIT and not is_admin(uid):
+        context.user_data.pop("await", None)
+        context.user_data.pop("stock_session", None)
         return
+    if kind != "stock":
+        context.user_data.pop("await", None)
     await AWAIT[kind](update, context, extra)
     raise ApplicationHandlerStop
 
@@ -1166,6 +1377,7 @@ def main():
     app.add_handler(TypeHandler(Update, pre_process), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("done", done_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(
