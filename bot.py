@@ -16,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from html import escape
 
 import asyncpg
+from aiohttp import web
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
@@ -43,6 +44,7 @@ log = logging.getLogger("zoner")
 
 pool: asyncpg.Pool = None  # set in post_init
 POLLING_LOCK_CONN: asyncpg.Connection | None = None
+HEALTH_RUNNER: web.AppRunner | None = None
 # Stable PostgreSQL advisory-lock key shared by all unified bot instances.
 POLLING_LOCK_ID = 82720270102
 ADMINS: set[int] = set()
@@ -1077,8 +1079,12 @@ async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --------------------------------------------------------------------------- #
+async def health_check(request):
+    return web.json_response({"status": "ok", "service": "zoner-shop"})
+
+
 async def post_init(app: Application):
-    global pool, POLLING_LOCK_CONN
+    global pool, POLLING_LOCK_CONN, HEALTH_RUNNER
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
     POLLING_LOCK_CONN = await pool.acquire()
     locked = await POLLING_LOCK_CONN.fetchval("SELECT pg_try_advisory_lock($1)", POLLING_LOCK_ID)
@@ -1091,6 +1097,12 @@ async def post_init(app: Application):
     try:
         await pool.execute(SCHEMA)
         ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
+        health_app = web.Application()
+        health_app.router.add_get("/health", health_check)
+        HEALTH_RUNNER = web.AppRunner(health_app)
+        await HEALTH_RUNNER.setup()
+        site = web.TCPSite(HEALTH_RUNNER, "0.0.0.0", int(os.getenv("PORT", "10000")))
+        await site.start()
         await app.bot.set_my_commands([
             BotCommand("start", "Main menu"),
             BotCommand("admin", "Admin panel"),
@@ -1107,7 +1119,10 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
-    global pool, POLLING_LOCK_CONN
+    global pool, POLLING_LOCK_CONN, HEALTH_RUNNER
+    if HEALTH_RUNNER is not None:
+        await HEALTH_RUNNER.cleanup()
+        HEALTH_RUNNER = None
     if POLLING_LOCK_CONN is not None:
         try:
             await POLLING_LOCK_CONN.execute("SELECT pg_advisory_unlock($1)", POLLING_LOCK_ID)
