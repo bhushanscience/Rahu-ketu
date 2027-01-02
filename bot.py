@@ -1079,40 +1079,66 @@ async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --------------------------------------------------------------------------- #
+BOT_READY = False
+
+
 async def health_check(request):
-    return web.json_response({"status": "ok", "service": "zoner-shop"})
+    return web.json_response({
+        "status": "ok" if BOT_READY else "starting",
+        "service": "zoner-shop",
+    })
 
 
 async def post_init(app: Application):
-    global pool, POLLING_LOCK_CONN, HEALTH_RUNNER
+    global pool, POLLING_LOCK_CONN, HEALTH_RUNNER, BOT_READY
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
-    POLLING_LOCK_CONN = await pool.acquire()
-    locked = await POLLING_LOCK_CONN.fetchval("SELECT pg_try_advisory_lock($1)", POLLING_LOCK_ID)
-    if not locked:
-        await pool.release(POLLING_LOCK_CONN)
-        POLLING_LOCK_CONN = None
-        await pool.close()
-        pool = None
-        raise RuntimeError("Another ZoNer Shop process already owns this database polling lock.")
     try:
-        await pool.execute(SCHEMA)
-        ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
+        # Start the HTTP listener before acquiring the Telegram polling lock.
+        # During Render's rolling deploy, the old instance owns the lock until
+        # Render sees this instance healthy and shuts the old instance down.
         health_app = web.Application()
         health_app.router.add_get("/health", health_check)
         HEALTH_RUNNER = web.AppRunner(health_app)
         await HEALTH_RUNNER.setup()
         site = web.TCPSite(HEALTH_RUNNER, "0.0.0.0", int(os.getenv("PORT", "10000")))
         await site.start()
+
+        POLLING_LOCK_CONN = await pool.acquire()
+        for attempt in range(180):
+            locked = await POLLING_LOCK_CONN.fetchval(
+                "SELECT pg_try_advisory_lock($1)", POLLING_LOCK_ID
+            )
+            if locked:
+                break
+            if attempt == 0:
+                log.info("Waiting for previous ZoNer Shop instance to release polling lock during deployment.")
+            await asyncio.sleep(2)
+        else:
+            raise RuntimeError("Timed out waiting for the previous ZoNer Shop polling process to stop.")
+
+        await pool.execute(SCHEMA)
+        ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
         await app.bot.set_my_commands([
             BotCommand("start", "Main menu"),
             BotCommand("admin", "Admin panel"),
             BotCommand("cancel", "Cancel current action"),
         ])
+        BOT_READY = True
         log.info("ZoNer Shop ready; isolated polling lock acquired.")
     except Exception:
-        await POLLING_LOCK_CONN.execute("SELECT pg_advisory_unlock($1)", POLLING_LOCK_ID)
-        await pool.release(POLLING_LOCK_CONN)
-        POLLING_LOCK_CONN = None
+        BOT_READY = False
+        if POLLING_LOCK_CONN is not None:
+            try:
+                await POLLING_LOCK_CONN.execute(
+                    "SELECT pg_advisory_unlock($1)", POLLING_LOCK_ID
+                )
+            except Exception:
+                log.exception("Could not release ZoNer Shop polling lock after startup failure.")
+            await pool.release(POLLING_LOCK_CONN)
+            POLLING_LOCK_CONN = None
+        if HEALTH_RUNNER is not None:
+            await HEALTH_RUNNER.cleanup()
+            HEALTH_RUNNER = None
         await pool.close()
         pool = None
         raise
