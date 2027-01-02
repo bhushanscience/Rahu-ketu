@@ -15,8 +15,6 @@ import time
 from decimal import Decimal, InvalidOperation
 from html import escape
 
-from swiggy_palace import doremon_bot as doremon
-
 import asyncpg
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
@@ -46,7 +44,7 @@ log = logging.getLogger("zoner")
 pool: asyncpg.Pool = None  # set in post_init
 POLLING_LOCK_CONN: asyncpg.Connection | None = None
 # Stable PostgreSQL advisory-lock key shared by all unified bot instances.
-POLLING_LOCK_ID = 72620261203
+POLLING_LOCK_ID = 82720270102
 ADMINS: set[int] = set()
 
 # colours: primary = blue, success = green, danger = red  (Bot API 9.4+)
@@ -104,6 +102,7 @@ DEFAULTS = {
     "support": os.getenv("DEFAULT_SUPPORT", "Not set"),
     "channels": "Not set",
     "ref_bonus": "10",
+    "min_deposit": "10",
 }
 
 
@@ -154,7 +153,7 @@ def main_menu(uid: int) -> InlineKeyboardMarkup:
         [B("🆘 Support", "u:support", P), B("ℹ️ Help", "u:help", P)],
     ]
     if is_admin(uid):
-        rows.append([B("🌑 Central System", "d:admin", D), B("🛠 Shop Admin", "a:panel", D)])
+        rows.append([B("🛠 Shop Admin", "a:panel", D)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -175,6 +174,7 @@ async def panel_kb() -> InlineKeyboardMarkup:
         [B("📋 All Orders", "a:orders", P), B("📊 CSV Export", "a:csv", P)],
         [B("🖼 Change QR", "a:setqr", P), B("🆘 Support ID", "a:setsupport", P)],
         [B("📢 Channels/Groups", "a:setchannels", P), B("✏️ Edit Texts", "a:settext", S)],
+        [B("💳 Minimum Deposit", "a:min_deposit", S)],
         [B("🔓 Admin Withdraw (Free)", "a:free", S)],
         [B("❌ Close Panel", "a:close", D)],
     ])
@@ -444,7 +444,8 @@ async def u_help(update, context, args):
 
 @uact
 async def u_addfunds(update, context, args):
-    await ask(update, context, "topup_amount", f"💳 Enter the amount to add (in {CUR}):")
+    minimum = Decimal(await get_setting("min_deposit"))
+    await ask(update, context, "topup_amount", f"💳 Enter deposit amount (minimum {money(minimum)}):")
 
 
 # --------------------------------------------------------------------------- #
@@ -749,6 +750,12 @@ async def a_csv(update, context, args):
 
 
 @aact
+async def a_min_deposit(update, context, args):
+    current = await get_setting("min_deposit")
+    await ask(update, context, "min_deposit", f"Current minimum deposit: {money(current)}\nSend the new minimum amount:")
+
+
+@aact
 async def a_setqr(update, context, args):
     await ask(update, context, "setqr", "🖼 Send the new payment QR as a <b>photo</b>:")
 
@@ -786,8 +793,6 @@ async def a_freeb(update, context, args):
 # --------------------------------------------------------------------------- #
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if q.data.startswith("d:"):
-        return await doremon.cb(update, context)
     scope, action, *args = q.data.split(":")
     uid = update.effective_user.id
     if scope == "a":
@@ -833,9 +838,13 @@ async def safe_send(bot, chat_id, text):
 
 async def w_topup_amount(update, context, extra):
     amt = parse_amount(update.message.text or "")
+    minimum = Decimal(await get_setting("min_deposit"))
     if not amt:
         context.user_data["await"] = ("topup_amount", None)
         return await update.message.reply_text("Please send a valid amount, e.g. 100")
+    if amt < minimum:
+        context.user_data["await"] = ("topup_amount", None)
+        return await update.message.reply_text(f"❌ Minimum deposit is {money(minimum)}. Please enter a higher amount.")
     context.user_data["await"] = ("topup_shot", amt)
     qr = await pool.fetchval("SELECT value FROM settings WHERE key='qr'")
     cap = f"Pay <b>{money(amt)}</b>, then send the <b>payment screenshot</b> here.\n<i>/cancel to abort</i>"
@@ -843,6 +852,15 @@ async def w_topup_amount(update, context, extra):
         await update.message.reply_photo(qr, caption=cap, parse_mode=HTML)
     else:
         await update.message.reply_text(cap + "\n\n⚠️ QR not set yet, contact support.", parse_mode=HTML)
+
+
+async def w_min_deposit(update, context, extra):
+    amt = parse_amount(update.message.text or "")
+    if not amt:
+        context.user_data["await"] = ("min_deposit", None)
+        return await update.message.reply_text("❌ Send a valid positive amount, e.g. 50.", reply_markup=BACK_ADMIN)
+    await set_setting("min_deposit", str(amt))
+    await update.message.reply_text(f"✅ Minimum deposit updated to {money(amt)}.", reply_markup=BACK_ADMIN)
 
 
 async def w_custom_qty(update, context, pid):
@@ -992,7 +1010,11 @@ async def w_adm_add(update, context, extra):
     t = (update.message.text or "").strip()
     if not t.isdigit():
         return await update.message.reply_text("❌ Send a numeric user ID.", reply_markup=BACK_ADMIN)
-    await doremon.sync_admin(int(t), True, update.effective_user.id)
+    target = int(t)
+    if target == OWNER_ID:
+        return await update.message.reply_text("Owner already has full access.", reply_markup=BACK_ADMIN)
+    await pool.execute("INSERT INTO admins(user_id) VALUES($1) ON CONFLICT DO NOTHING", target)
+    ADMINS.add(target)
     await update.message.reply_text("✅ Admin added.", reply_markup=BACK_ADMIN)
 
 
@@ -1003,9 +1025,10 @@ async def w_adm_rm(update, context, extra):
     target = int(t)
     if target == OWNER_ID:
         return await update.message.reply_text("❌ Owner ko admin list se remove nahi kar sakte.", reply_markup=BACK_ADMIN)
-    removed = await doremon.sync_admin(target, False, update.effective_user.id)
-    if not removed:
+    result = await pool.execute("DELETE FROM admins WHERE user_id=$1", target)
+    if result.endswith("0"):
         return await update.message.reply_text("Ye ID additional admin list me nahi mili.", reply_markup=BACK_ADMIN)
+    ADMINS.discard(target)
     await update.message.reply_text("✅ Admin removed.", reply_markup=BACK_ADMIN)
 
 
@@ -1028,7 +1051,7 @@ AWAIT = {
     "topup_amount": w_topup_amount, "topup_shot": w_topup_shot, "editwallet": w_editwallet,
     "bulk": w_bulk, "search": w_search, "stock": w_stock, "broadcast": w_broadcast,
     "padd": w_padd, "pprice": w_pprice, "refset": w_refset, "custom_qty": w_custom_qty, "adm_add": w_adm_add,
-    "adm_rm": w_adm_rm, "setqr": w_setqr, "setsupport": text_setter("support"),
+    "adm_rm": w_adm_rm, "setqr": w_setqr, "min_deposit": w_min_deposit, "setsupport": text_setter("support"),
     "setchannels": text_setter("channels"), "settext": text_setter("welcome"),
 }
 ADMIN_AWAIT = set(AWAIT) - {"topup_amount", "topup_shot", "custom_qty"}
@@ -1037,10 +1060,6 @@ ADMIN_AWAIT = set(AWAIT) - {"topup_amount", "topup_shot", "custom_qty"}
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     aw = context.user_data.pop("await", None)
     uid = update.effective_user.id
-    if not aw and await doremon.should_handle_text(update):
-        return
-    if not aw and doremon.should_handle_media(update):
-        return
     if not aw:
         return await update.message.reply_text("Use the menu 👇", reply_markup=main_menu(uid))
     kind, extra = aw
@@ -1068,18 +1087,16 @@ async def post_init(app: Application):
         POLLING_LOCK_CONN = None
         await pool.close()
         pool = None
-        raise RuntimeError("Another unified Rahu Ketu bot process already owns this database polling lock.")
+        raise RuntimeError("Another ZoNer Shop process already owns this database polling lock.")
     try:
         await pool.execute(SCHEMA)
         ADMINS.update(r["user_id"] for r in await pool.fetch("SELECT user_id FROM admins"))
         await app.bot.set_my_commands([
-            BotCommand("start", "Main menu"), BotCommand("swiggy", "Swiggy order menu"),
-            BotCommand("refund", "Request order refund"), BotCommand("cancelorder", "Request order cancellation"),
-            BotCommand("rate", "Rate a completed order"), BotCommand("tip", "Request a tip"),
-            BotCommand("admin", "Admin panel"), BotCommand("cancel", "Cancel current action"),
+            BotCommand("start", "Main menu"),
+            BotCommand("admin", "Admin panel"),
+            BotCommand("cancel", "Cancel current action"),
         ])
-        await doremon.initialize_shared(app, OWNER_ID, ADMINS)
-        log.info("Unified Rahu Ketu bot ready; single-poller lock acquired.")
+        log.info("ZoNer Shop ready; isolated polling lock acquired.")
     except Exception:
         await POLLING_LOCK_CONN.execute("SELECT pg_advisory_unlock($1)", POLLING_LOCK_ID)
         await pool.release(POLLING_LOCK_CONN)
@@ -1091,18 +1108,15 @@ async def post_init(app: Application):
 
 async def post_shutdown(app: Application):
     global pool, POLLING_LOCK_CONN
-    try:
-        await doremon.shutdown_shared()
-    finally:
-        if POLLING_LOCK_CONN is not None:
-            try:
-                await POLLING_LOCK_CONN.execute("SELECT pg_advisory_unlock($1)", POLLING_LOCK_ID)
-            finally:
-                await pool.release(POLLING_LOCK_CONN)
-                POLLING_LOCK_CONN = None
-        if pool is not None:
-            await pool.close()
-            pool = None
+    if POLLING_LOCK_CONN is not None:
+        try:
+            await POLLING_LOCK_CONN.execute("SELECT pg_advisory_unlock($1)", POLLING_LOCK_ID)
+        finally:
+            await pool.release(POLLING_LOCK_CONN)
+            POLLING_LOCK_CONN = None
+    if pool is not None:
+        await pool.close()
+        pool = None
 
 
 def main():
